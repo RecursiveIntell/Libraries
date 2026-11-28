@@ -1,15 +1,15 @@
 use serde_json::json;
 use stack_ids::{AttemptId, ClaimVersionId, ScopeKey, TraceCtx, TrialId};
-use verification_adjudication::{adjudicate_case, RollbackScopeV1, VerificationDisposition};
+use verification_adjudication::{RollbackScopeV1, VerificationDisposition, adjudicate_case};
 use verification_calibration::CalibrationSnapshot;
 use verification_control::{
-    schedule_check_plan, BudgetLineage, CaseRegion, CheckMethod, CheckPlan, ControlReceipt,
-    DegradationMarker, PromotionClass, QueueHop, ReversibilityClass, VerificationAttempt,
-    VerificationAttemptState, VerificationCase, VerificationCaseClass,
+    BudgetLineage, CaseRegion, CheckMethod, CheckPlan, ControlReceipt, DegradationMarker,
+    PromotionClass, QueueHop, ReversibilityClass, VerificationAttempt, VerificationAttemptState,
+    VerificationCase, VerificationCaseClass, schedule_check_plan,
 };
 use verification_policy::{
-    evaluate_policy, ApprovalRecord, ApprovalRequirement, ApprovalScope, AutonomyCeiling,
-    MethodPolicy, PolicySnapshot,
+    ApprovalRecord, ApprovalRequirement, ApprovalScope, AutonomyCeiling, MethodPolicy,
+    PolicySnapshot, evaluate_policy,
 };
 
 fn complete_citation() -> verification_policy::V25CitationContext {
@@ -122,15 +122,15 @@ fn build_policy(approval_requirement: ApprovalRequirement) -> PolicySnapshot {
 fn build_approval(case: &VerificationCase, plan: &CheckPlan) -> ApprovalRecord {
     ApprovalRecord::new(
         "policy-1",
-        None,
-        None,
+        Some(case.case_id.clone()),
+        Some(plan.plan_id.clone()),
         ApprovalScope {
             namespace: case.region.namespace.clone(),
             target_key: Some(case.region.target_key.clone()),
             method: Some(plan.method),
             promotion_class: Some(plan.promotion_class),
-            expires_at: None,
-            reusable: true,
+            expires_at: Some("2026-03-12T00:10:00Z".into()),
+            reusable: false,
         },
         "operator",
         // The policy is evaluated at case detection (00:00:00), so this
@@ -215,9 +215,11 @@ fn happy_path_is_promotion_eligible() {
         false,
     );
 
-    assert!(policy_decision
-        .issue_execution_permit(&case, &plan, &[])
-        .is_ok());
+    assert!(
+        policy_decision
+            .issue_execution_permit(&case, &plan, &[])
+            .is_ok()
+    );
     assert!(!scheduler.promotion_blocked);
     assert_eq!(
         result.disposition,
@@ -259,9 +261,11 @@ fn missing_required_approval_blocks_execution_and_promotion() {
 
     assert!(policy_decision.approval_required);
     assert!(!policy_decision.approval_satisfied);
-    assert!(policy_decision
-        .issue_execution_permit(&case, &plan, &[])
-        .is_err());
+    assert!(
+        policy_decision
+            .issue_execution_permit(&case, &plan, &[])
+            .is_err()
+    );
     assert_eq!(result.disposition, VerificationDisposition::PendingApproval);
     assert!(!result.promotion_decision.promotable);
 }
@@ -304,9 +308,11 @@ fn calibration_drift_forces_advisory_only_even_with_approval() {
         false,
     );
 
-    assert!(policy_decision
-        .issue_execution_permit(&case, &plan, &[approval])
-        .is_ok());
+    assert!(
+        policy_decision
+            .issue_execution_permit(&case, &plan, &[approval])
+            .is_ok()
+    );
     assert!(calibration.forces_advisory_only);
     assert_eq!(result.disposition, VerificationDisposition::AdvisoryOnly);
     assert!(!result.promotion_decision.promotable);
@@ -365,9 +371,11 @@ fn refuted_currently_promoted_case_requires_rollback() {
         true,
     );
 
-    assert!(policy_decision
-        .issue_execution_permit(&case, &plan, &[approval])
-        .is_ok());
+    assert!(
+        policy_decision
+            .issue_execution_permit(&case, &plan, &[approval])
+            .is_ok()
+    );
     assert!(scheduler.promotion_blocked);
     assert_eq!(result.disposition, VerificationDisposition::Refuted);
     assert!(result.refutation_decision.refuted);

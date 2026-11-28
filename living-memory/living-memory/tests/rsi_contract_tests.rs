@@ -332,6 +332,144 @@ async fn symlink_source_refuses_before_backend_dispatch() {
     assert_eq!(backend.commands.load(Ordering::SeqCst), 0);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SourceMutation {
+    FrozenModify,
+    FrozenAdd,
+    FrozenDelete,
+    #[cfg(unix)]
+    FrozenSymlinkReplace,
+    OriginalModify,
+    OriginalAtomicReplace,
+}
+
+// Deterministic TOCTOU hook through the public backend trait: the Nth workspace
+// preparation first mutates source after admission and freeze, then delegates.
+// Commands are counted but not executed, so this witness never shares a Cargo
+// target directory with the real-execution tests.
+struct MutatingHost {
+    inner: CountedHost,
+    original: PathBuf,
+    mutation: SourceMutation,
+    trigger_prepare: usize,
+}
+#[async_trait]
+impl ExecutionBackend for MutatingHost {
+    fn kind(&self) -> ExecutionBackendKind {
+        self.inner.kind()
+    }
+    async fn prepare_workspace(&self, frozen: &Path) -> ForgeResult<Workspace> {
+        if self.inner.prepared.load(Ordering::SeqCst) + 1 == self.trigger_prepare {
+            let changed = "pub fn add(a: i32, b: i32) -> i32 {\n    a * b\n}\n";
+            match self.mutation {
+                SourceMutation::FrozenModify => {
+                    std::fs::write(frozen.join("src/lib.rs"), changed).unwrap()
+                }
+                SourceMutation::FrozenAdd => {
+                    std::fs::write(frozen.join("src/extra.rs"), "pub fn x() {}\n").unwrap()
+                }
+                SourceMutation::FrozenDelete => {
+                    std::fs::remove_file(frozen.join("src/lib.rs")).unwrap()
+                }
+                #[cfg(unix)]
+                SourceMutation::FrozenSymlinkReplace => {
+                    std::fs::remove_file(frozen.join("src/lib.rs")).unwrap();
+                    std::os::unix::fs::symlink("/dev/null", frozen.join("src/lib.rs")).unwrap();
+                }
+                SourceMutation::OriginalModify => {
+                    std::fs::write(self.original.join("src/lib.rs"), changed).unwrap()
+                }
+                SourceMutation::OriginalAtomicReplace => {
+                    let replacement = self.original.join("src/lib.rs.replacement");
+                    std::fs::write(&replacement, changed).unwrap();
+                    std::fs::rename(replacement, self.original.join("src/lib.rs")).unwrap();
+                }
+            }
+        }
+        self.inner.prepare_workspace(frozen).await
+    }
+    async fn run_command(
+        &self,
+        workspace: &Path,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        timeout: u64,
+    ) -> ForgeResult<CommandOutput> {
+        let _ = (workspace, program, args, env, timeout);
+        self.inner.commands.fetch_add(1, Ordering::SeqCst);
+        Ok(CommandOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+            duration_ms: 0,
+        })
+    }
+    async fn collect_logs(
+        &self,
+        fmt: &CommandOutput,
+        clippy: &CommandOutput,
+        test: &CommandOutput,
+    ) -> ForgeResult<LogBundle> {
+        self.inner.collect_logs(fmt, clippy, test).await
+    }
+}
+
+#[tokio::test]
+async fn source_changed_after_freeze_refuses_before_any_command_dispatch() {
+    let mutations = [
+        SourceMutation::FrozenModify,
+        SourceMutation::FrozenAdd,
+        SourceMutation::FrozenDelete,
+        #[cfg(unix)]
+        SourceMutation::FrozenSymlinkReplace,
+        SourceMutation::OriginalModify,
+        SourceMutation::OriginalAtomicReplace,
+    ];
+    // Prepare 1 is the baseline side; prepare 2 is the candidate side.
+    for (trigger_prepare, expected_commands, expected_completed) in
+        [(1usize, 0usize, 0usize), (2, 3, 1)]
+    {
+        for mutation in mutations {
+            let (fixture, patch) = fixture();
+            let cfg = config();
+            let backend = MutatingHost {
+                inner: CountedHost::new(&cfg),
+                original: fixture.path().to_path_buf(),
+                mutation,
+                trigger_prepare,
+            };
+            let runner = PairedExperimentRunner::new(&backend, &CargoAdapter, &cfg);
+            let result = runner
+                .run(fixture.path(), &patch, &ExperimentConfig::default())
+                .await;
+            match result {
+                Err(ForgeError::ExperimentIncomplete {
+                    completed_sides,
+                    trials,
+                    ..
+                }) => {
+                    assert_eq!(
+                        completed_sides, expected_completed,
+                        "{mutation:?}@{trigger_prepare}"
+                    );
+                    assert_eq!(
+                        trials.len(),
+                        expected_completed,
+                        "{mutation:?}@{trigger_prepare}"
+                    );
+                }
+                other => panic!("accepted {mutation:?}@{trigger_prepare}: {other:?}"),
+            }
+            assert_eq!(
+                backend.inner.commands.load(Ordering::SeqCst),
+                expected_commands,
+                "dispatched after {mutation:?}@{trigger_prepare}"
+            );
+        }
+    }
+}
+
 #[test]
 fn empty_or_ignored_only_test_execution_is_not_a_passing_check() {
     let adapter = CargoAdapter;

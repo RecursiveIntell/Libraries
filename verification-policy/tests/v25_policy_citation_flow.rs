@@ -5,9 +5,9 @@ use verification_control::{
     CheckMethod, PromotionClass, ReversibilityClass, VerificationCase, VerificationCaseClass,
 };
 use verification_policy::{
-    evaluate_policy, ApprovalRecord, ApprovalRequirement, ApprovalScope, AutonomyCeiling,
-    MethodPolicy, PermitIssuanceError, PolicyDecision, PolicySnapshot, POLICY_DECISION_V1_SCHEMA,
-    POLICY_SNAPSHOT_V1_SCHEMA,
+    ApprovalRecord, ApprovalRequirement, ApprovalScope, AutonomyCeiling, MethodPolicy,
+    POLICY_DECISION_V1_SCHEMA, POLICY_SNAPSHOT_V1_SCHEMA, PermitIssuanceError, PolicyDecision,
+    PolicySnapshot, evaluate_policy,
 };
 
 fn complete_citation() -> verification_policy::V25CitationContext {
@@ -104,14 +104,18 @@ fn policy_decision_carries_v25_citation_shape() {
     );
     assert_eq!(decision.schema_version, POLICY_DECISION_V1_SCHEMA);
     assert!(!decision.promotion_allowed);
-    assert!(decision
-        .reasons
-        .iter()
-        .any(|reason| reason.contains("constitutional citation context")));
-    assert!(decision
-        .reasons
-        .iter()
-        .any(|reason| reason.contains("constitutional obligation refs")));
+    assert!(
+        decision
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("constitutional citation context"))
+    );
+    assert!(
+        decision
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("constitutional obligation refs"))
+    );
 
     let decision_from_example: PolicyDecision = serde_json::from_str(
         &std::fs::read_to_string(format!(
@@ -191,15 +195,15 @@ fn approval_records_influence_admission_requirement() {
     };
     let approval = ApprovalRecord::new(
         "policy-25",
-        None,
-        None,
+        Some(case.case_id.clone()),
+        Some(plan.plan_id.clone()),
         ApprovalScope {
             namespace: "demo".into(),
             target_key: Some(case.region.target_key.clone()),
             method: Some(CheckMethod::ExactBoundedOracle),
             promotion_class: Some(PromotionClass::P2),
-            expires_at: None,
-            reusable: true,
+            expires_at: Some("2026-03-16T00:30:00Z".into()),
+            reusable: false,
         },
         "operator",
         "2026-03-16T00:00:00Z",
@@ -218,9 +222,11 @@ fn approval_records_influence_admission_requirement() {
     assert!(decision.approval_required);
     assert!(decision.approval_satisfied);
     assert!(decision.promotion_allowed);
-    assert!(decision
-        .issue_execution_permit(&case, &plan, &[approval])
-        .is_ok());
+    assert!(
+        decision
+            .issue_execution_permit(&case, &plan, &[approval])
+            .is_ok()
+    );
     assert_eq!(
         decision.citation_status,
         ConstitutionalContextStatus::Complete

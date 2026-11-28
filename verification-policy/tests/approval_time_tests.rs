@@ -4,7 +4,7 @@ use verification_control::{
     CaseRegion, CheckMethod, CheckPlan, PromotionClass, ReversibilityClass, VerificationCase,
     VerificationCaseClass,
 };
-use verification_policy::{approval_matches, ApprovalRecord, ApprovalScope};
+use verification_policy::{ApprovalRecord, ApprovalScope, approval_matches};
 
 fn fixture() -> (VerificationCase, CheckPlan, ApprovalRecord) {
     let case = VerificationCase::new(
@@ -111,6 +111,90 @@ fn future_malformed_and_reversed_approval_windows_refuse() {
             "accepted {start} {end:?} {now}"
         );
     }
+}
+
+#[test]
+fn approval_requires_exact_case_plan_expiry_and_reviewed_artifact_refs() {
+    let (case, plan, original) = fixture();
+    let now = "2026-11-12T08:30:00Z";
+
+    let mut missing_case = original.clone();
+    missing_case.case_id = None;
+    assert!(!approval_matches(&missing_case, &case, &plan, now));
+
+    let mut missing_plan = original.clone();
+    missing_plan.plan_id = None;
+    assert!(!approval_matches(&missing_plan, &case, &plan, now));
+
+    let mut different_case = original.clone();
+    different_case.case_id = Some(stack_ids::VerificationCaseId::new("different-case"));
+    assert!(!approval_matches(&different_case, &case, &plan, now));
+
+    let mut different_plan = original.clone();
+    different_plan.plan_id = Some(stack_ids::CheckPlanId::new("different-plan"));
+    assert!(!approval_matches(&different_plan, &case, &plan, now));
+
+    let mut missing_expiry = original.clone();
+    missing_expiry.scope.expires_at = None;
+    assert!(!approval_matches(&missing_expiry, &case, &plan, now));
+
+    let mut missing_target = original.clone();
+    missing_target.scope.target_key = None;
+    assert!(!approval_matches(&missing_target, &case, &plan, now));
+
+    let mut different_namespace = original.clone();
+    different_namespace.scope.namespace = "other-namespace".into();
+    assert!(!approval_matches(&different_namespace, &case, &plan, now));
+
+    let mut different_target = original.clone();
+    different_target.scope.target_key = Some("other-target".into());
+    assert!(!approval_matches(&different_target, &case, &plan, now));
+
+    let mut missing_method = original.clone();
+    missing_method.scope.method = None;
+    assert!(!approval_matches(&missing_method, &case, &plan, now));
+
+    let mut different_method = original.clone();
+    different_method.scope.method = Some(CheckMethod::ConservativeOracle);
+    assert!(!approval_matches(&different_method, &case, &plan, now));
+
+    let mut missing_promotion_class = original.clone();
+    missing_promotion_class.scope.promotion_class = None;
+    assert!(!approval_matches(
+        &missing_promotion_class,
+        &case,
+        &plan,
+        now
+    ));
+
+    let mut different_promotion_class = original.clone();
+    different_promotion_class.scope.promotion_class = Some(PromotionClass::P1);
+    assert!(!approval_matches(
+        &different_promotion_class,
+        &case,
+        &plan,
+        now
+    ));
+
+    let mut missing_reviewed_artifact = original.clone();
+    missing_reviewed_artifact.reviewed_artifact_refs.clear();
+    assert!(!approval_matches(
+        &missing_reviewed_artifact,
+        &case,
+        &plan,
+        now
+    ));
+
+    let mut blank_reviewed_artifact = original.clone();
+    blank_reviewed_artifact.reviewed_artifact_refs = vec!["  ".into()];
+    assert!(!approval_matches(
+        &blank_reviewed_artifact,
+        &case,
+        &plan,
+        now
+    ));
+
+    assert!(approval_matches(&original, &case, &plan, now));
 }
 
 #[test]

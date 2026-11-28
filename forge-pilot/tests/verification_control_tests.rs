@@ -6,14 +6,14 @@ use common::{
     resources, sample_bundle, tempdir, write_source_file,
 };
 use forge_pilot::{
-    observe_scope, parse_loop_report_boundary, score_targets, LoopRunner, PilotHistory, PlanKind,
+    LoopRunner, PilotHistory, PlanKind, observe_scope, parse_loop_report_boundary, score_targets,
 };
 use knowledge_runtime::Scope;
 use verification_adjudication::VerificationDisposition;
 use verification_control::VerificationAttemptState;
 use verification_policy::{
     ApprovalRecord, ApprovalRequirement, ApprovalScope, AutonomyCeiling, MethodPolicy,
-    PolicySnapshot, POLICY_SNAPSHOT_V1_SCHEMA,
+    POLICY_SNAPSHOT_V1_SCHEMA, PolicySnapshot,
 };
 
 fn complete_citation() -> verification_policy::V25CitationContext {
@@ -165,10 +165,12 @@ async fn full_loop_policy_deny_blocks_execution_before_action() {
     assert!(artifact.proof_profile.is_some());
     assert!(artifact.promotion_blocked_on_missing_proof);
     assert!(!artifact.proof_obligations_remaining.is_empty());
-    assert!(artifact
-        .replay_recipe
-        .iter()
-        .any(|step| step.contains("replay_case")));
+    assert!(
+        artifact
+            .replay_recipe
+            .iter()
+            .any(|step| step.contains("replay_case"))
+    );
     assert!(!artifact.policy_blockers.is_empty());
     assert!(!artifact.blocked_checks.is_empty());
 }
@@ -232,7 +234,7 @@ async fn full_loop_requires_approval_when_policy_demands_it() {
 }
 
 #[tokio::test]
-async fn full_loop_accepts_scoped_approval_record() {
+async fn full_loop_rejects_approval_for_different_case_and_plan_ids() {
     let (_dir, mut config, candidate) = preview_first_candidate().await;
     let method = plan_method(&candidate.plan);
     let policy_version = "policy-approval-granted";
@@ -255,15 +257,15 @@ async fn full_loop_accepts_scoped_approval_record() {
     }];
     config.approval_records = vec![ApprovalRecord::new(
         policy_version,
-        None,
-        None,
+        Some(stack_ids::VerificationCaseId::new("stale-case-id")),
+        Some(stack_ids::CheckPlanId::new("stale-plan-id")),
         ApprovalScope {
             namespace: config.scope.namespace.clone(),
-            target_key: None,
-            method: None,
-            promotion_class: None,
-            expires_at: None,
-            reusable: true,
+            target_key: Some(candidate.stable_key.clone()),
+            method: Some(method),
+            promotion_class: Some(verification_control::PromotionClass::P2),
+            expires_at: Some("2030-03-12T00:00:00Z".into()),
+            reusable: false,
         },
         "operator",
         "2026-03-12T00:00:00Z",
@@ -288,13 +290,13 @@ async fn full_loop_accepts_scoped_approval_record() {
 
     let iteration = &report.iterations[0];
     assert!(
-        iteration
+        !iteration
             .policy_decision
             .as_ref()
             .unwrap()
             .approval_satisfied
     );
-    assert!(!matches!(
+    assert!(matches!(
         iteration.verification_attempt.as_ref().unwrap().state,
         VerificationAttemptState::Blocked
     ));
@@ -340,18 +342,22 @@ async fn full_loop_uncalibrated_path_forces_advisory_only() {
         .verification_plan_artifact
         .as_ref()
         .unwrap();
-    assert!(artifact
-        .blocked_checks
-        .iter()
-        .any(|entry| entry.contains("advisory-only")));
+    assert!(
+        artifact
+            .blocked_checks
+            .iter()
+            .any(|entry| entry.contains("advisory-only"))
+    );
     assert_eq!(
         artifact.target_exactness,
         semantic_memory_forge::ExactnessLevelV1::Conservative
     );
-    assert!(artifact
-        .degradation_flags
-        .iter()
-        .any(|flag| flag.contains("runtime degraded")));
+    assert!(
+        artifact
+            .degradation_flags
+            .iter()
+            .any(|flag| flag.contains("runtime degraded"))
+    );
 }
 
 #[tokio::test]
@@ -447,9 +453,11 @@ async fn full_loop_refuted_promoted_state_triggers_rollback_invalidation() {
         .await
         .unwrap();
     let candidates = score_targets(&observation, &PilotHistory::default(), &config);
-    assert!(candidates
-        .iter()
-        .any(|candidate| matches!(candidate.plan, PlanKind::OracleCausalRefuter { .. })));
+    assert!(
+        candidates
+            .iter()
+            .any(|candidate| matches!(candidate.plan, PlanKind::OracleCausalRefuter { .. }))
+    );
 
     let mut runner = LoopRunner::new(config, resources);
     let report = runner.run().await.unwrap();
@@ -481,8 +489,10 @@ async fn full_loop_refuted_promoted_state_triggers_rollback_invalidation() {
         record.repair_class,
         forge_pilot::RepairClassV1::RollbackRepair
     )));
-    assert!(iteration
-        .repair_records
-        .iter()
-        .any(|record| record.blast_radius == "projection_scope"));
+    assert!(
+        iteration
+            .repair_records
+            .iter()
+            .any(|record| record.blast_radius == "projection_scope")
+    );
 }
