@@ -235,15 +235,27 @@ async fn exact_oracle_slice_must_match_the_owner_selected_slice() {
 }
 
 /// R03 C2: even with a valid in-process permit, `execute_plan` refuses a
-/// paired-patch plan with a typed error and touches nothing. The fixture tree
-/// is byte-identical afterwards, so no backend ran and no patch was applied.
+/// paired-patch plan with a typed error *before backend selection*. The forge
+/// config below makes `select_backend` fail deterministically
+/// (`sealed_local` + `host` without `sealed_allow_host_backend` ->
+/// `SealedModeUnsupported`), so getting `PairedPatchRequiresForgeExecutor`
+/// instead of a forge/backend error proves the refusal precedes selection.
+/// (The fixture-tree equality at the end is only a sanity check: any backend
+/// works on a temp copy, so it cannot by itself prove nothing ran.)
 #[tokio::test]
 async fn execute_plan_refuses_paired_patch_even_with_a_valid_permit() {
     let dir = tempdir();
     let memory_store = open_memory_store(dir.path());
     let forge_store = open_forge_store(dir.path());
     let scope = Scope::new("pilot-paired-patch-refusal");
-    let config = base_loop_config(scope.clone());
+    let mut config = base_loop_config(scope.clone());
+    config.forge_config.mode = "sealed_local".into();
+    config.forge_config.execution_backend_preference = "host".into();
+    assert!(!config.forge_config.sealed_allow_host_backend);
+    assert!(
+        forge_engine::select_backend(&config.forge_config).is_err(),
+        "precondition: backend selection must fail for this config"
+    );
     import_v3_bundle(
         &memory_store,
         &forge_store,

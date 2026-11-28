@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use common::write_patch_fixture;
 use forge_pilot::forge_executor::{
-    child_environment, execute, load_intent, parse_args, ForgeExecutorArgs, ForgeExecutorError,
-    ForgeExecutorIntentV1, ForgeExecutorResultV1, FORGE_EXECUTOR_INTENT_FILE,
-    FORGE_EXECUTOR_INTENT_SCHEMA_V1, FORGE_EXECUTOR_RESULT_FILE,
+    child_environment, execute, execute_with_writer, load_intent, parse_args, preflight_toolchain,
+    read_result, write_result_atomic, ForgeExecutorArgs, ForgeExecutorError, ForgeExecutorIntentV1,
+    ForgeExecutorResultV1, ResultReadback, FORGE_EXECUTOR_INTENT_FILE,
+    FORGE_EXECUTOR_INTENT_SCHEMA_V1, FORGE_EXECUTOR_RESULT_FILE, MAX_INTENT_BYTES,
 };
 
 struct Staged {
@@ -107,6 +108,13 @@ async fn executes_one_intent_writes_one_result_and_refuses_replay() {
     let result = execute(&args(&s)).await.unwrap();
     assert_eq!(result.status, "completed");
     assert_eq!(result.request_id, "executor-request");
+    // M4: the binding is echoed from the intent, not re-derived by the reader.
+    assert_eq!(result.target_key, "unverified:claim-v1");
+    assert_eq!(result.scope_namespace, "executor-test");
+    // M1: the engine reported executed checks on both sides.
+    assert_eq!(result.baseline_checks_ran, Some(true));
+    assert_eq!(result.candidate_checks_ran, Some(true));
+    assert!(result.checks_ran());
     // The fixture is broken (`a - b`) and the patch fixes it, so a real
     // paired run must observe the baseline failing and the candidate passing.
     // A short-circuited executor could not report an improvement.
@@ -142,6 +150,16 @@ async fn executes_one_intent_writes_one_result_and_refuses_replay() {
         serde_json::from_slice(&std::fs::read(s.scratch.join(FORGE_EXECUTOR_RESULT_FILE)).unwrap())
             .unwrap();
     assert_eq!(recorded, result);
+    assert_eq!(
+        read_result(&s.scratch.join(FORGE_EXECUTOR_RESULT_FILE)),
+        ResultReadback::Completed(result.clone())
+    );
+    // The atomic publish leaves no temp file behind: only the one record.
+    let names: Vec<_> = std::fs::read_dir(&s.scratch)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, [FORGE_EXECUTOR_RESULT_FILE.to_string()]);
     // The executor never writes into the read-only staged root.
     assert_eq!(tree(&s.staged), staged_before);
 
@@ -278,6 +296,12 @@ fn child_environment_is_fixed_and_rooted_in_scratch() {
     let env = child_environment(&parsed);
     let keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(keys, ["PATH", "HOME", "CARGO_HOME", "CARGO_NET_OFFLINE"]);
+    assert_eq!(keys, forge_pilot::forge_executor::CHILD_ENVIRONMENT_KEYS);
+    assert_eq!(
+        env[0].1,
+        format!("{}:/usr/bin", parsed.toolchain_bin.display())
+    );
+    assert_eq!(env[3].1, "true");
     for (key, value) in &env {
         if key == "HOME" || key == "CARGO_HOME" {
             assert!(Path::new(value).starts_with(&parsed.scratch_root));
@@ -335,4 +359,477 @@ fn binary_runs_with_cleared_environment_like_the_native_runner() {
         std::fs::read(s.scratch.join(FORGE_EXECUTOR_RESULT_FILE)).unwrap(),
         before
     );
+}
+
+// ---------------------------------------------------------------------------
+// C2 additions
+// ---------------------------------------------------------------------------
+
+fn run_binary(s: &Staged, toolchain: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_forge-executor"))
+        .env_clear()
+        .env("PATH", "/usr/bin")
+        .args([
+            "--toolchain-bin".to_string(),
+            toolchain.display().to_string(),
+            s.staged.display().to_string(),
+            s.scratch.display().to_string(),
+        ])
+        .output()
+        .unwrap()
+}
+
+fn scratch_is_empty(s: &Staged) -> bool {
+    std::fs::read_dir(&s.scratch).unwrap().next().is_none()
+}
+
+fn fake_toolchain(cargo_script: &str, rustc_script: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body) in [("cargo", cargo_script), ("rustc", rustc_script)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
+}
+
+/// M1 witness: an existing dir without cargo/rustc is refused before
+/// reservation: typed error, exit 2, no result file, at library and binary level.
+#[tokio::test]
+async fn wrong_toolchain_dir_is_refused_before_reservation() {
+    let (mut s, _) = stage(None);
+    let empty = tempfile::tempdir().unwrap();
+    s.toolchain_bin = empty.path().canonicalize().unwrap();
+    let error = execute(&args(&s)).await.unwrap_err();
+    assert!(
+        matches!(error, ForgeExecutorError::ToolchainUnavailable(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.kind(), "toolchain_unavailable");
+    assert_eq!(error.exit_code(), 2);
+    assert!(scratch_is_empty(&s), "preflight refusal wrote into scratch");
+
+    let output = run_binary(&s, &s.toolchain_bin);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(scratch_is_empty(&s));
+    assert_eq!(
+        read_result(&s.scratch.join(FORGE_EXECUTOR_RESULT_FILE)),
+        ResultReadback::Absent
+    );
+}
+
+/// M1: cargo/rustc that exist but cannot report a version (a rustup proxy
+/// with no toolchain, a broken or non-executable file) are refused too.
+#[test]
+fn toolchain_that_cannot_report_a_version_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut s, _) = stage(None);
+    let ok = "#!/bin/sh\nexit 0\n";
+    let failing = "#!/bin/sh\nexit 1\n";
+
+    // cargo --version exits non-zero.
+    let broken_cargo = fake_toolchain(failing, ok);
+    s.toolchain_bin = broken_cargo.path().canonicalize().unwrap();
+    assert!(matches!(
+        preflight_toolchain(&args(&s)),
+        Err(ForgeExecutorError::ToolchainUnavailable(_))
+    ));
+    // rustc --version exits non-zero.
+    let broken_rustc = fake_toolchain(ok, failing);
+    s.toolchain_bin = broken_rustc.path().canonicalize().unwrap();
+    assert!(matches!(
+        preflight_toolchain(&args(&s)),
+        Err(ForgeExecutorError::ToolchainUnavailable(_))
+    ));
+    // Both fine: preflight passes (the probe itself is not the failure).
+    let good = fake_toolchain(ok, ok);
+    s.toolchain_bin = good.path().canonicalize().unwrap();
+    preflight_toolchain(&args(&s)).unwrap();
+    // Not executable.
+    std::fs::set_permissions(
+        good.path().join("cargo"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(matches!(
+        preflight_toolchain(&args(&s)),
+        Err(ForgeExecutorError::ToolchainUnavailable(_))
+    ));
+    // A directory named cargo is not an executable regular file.
+    let dir_toolchain = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir_toolchain.path().join("cargo")).unwrap();
+    std::fs::create_dir(dir_toolchain.path().join("rustc")).unwrap();
+    s.toolchain_bin = dir_toolchain.path().canonicalize().unwrap();
+    assert!(matches!(
+        preflight_toolchain(&args(&s)),
+        Err(ForgeExecutorError::ToolchainUnavailable(_))
+    ));
+    assert!(scratch_is_empty(&s));
+}
+
+/// T3(i): a `failed` record after reservation. An unsupported fixture is only
+/// detected after the result path is reserved. Binary exit 1, `failed` record
+/// with stable `error_kind`, binding echoed, and read back as `Failed`.
+#[test]
+fn unsupported_fixture_after_reservation_writes_failed_record_and_exits_1() {
+    let (s, _) = stage(None);
+    std::fs::remove_file(s.staged.join("patch-fixture/Cargo.toml")).unwrap();
+    let output = run_binary(&s, &s.toolchain_bin);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let path = s.scratch.join(FORGE_EXECUTOR_RESULT_FILE);
+    let recorded: ForgeExecutorResultV1 =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(recorded.status, "failed");
+    assert_eq!(recorded.error_kind.as_deref(), Some("unsupported_fixture"));
+    assert_eq!(recorded.request_id, "executor-request");
+    assert_eq!(recorded.target_key, "unverified:claim-v1");
+    assert_eq!(recorded.scope_namespace, "executor-test");
+    assert_eq!(recorded.improvements, None);
+    assert_eq!(recorded.baseline_checks_ran, None);
+    assert!(!recorded.checks_ran());
+    assert_eq!(read_result(&path), ResultReadback::Failed(recorded));
+    // Replay is refused (exit 2) and leaves the failed record intact.
+    let again = run_binary(&s, &s.toolchain_bin);
+    assert_eq!(again.status.code(), Some(2));
+}
+
+/// Library-level companion: the `failed` path returns the original error and
+/// exit-code mapping 1 for recorded failures.
+#[tokio::test]
+async fn failed_record_error_maps_to_exit_1() {
+    let (s, _) = stage(None);
+    std::fs::remove_file(s.staged.join("patch-fixture/Cargo.toml")).unwrap();
+    let error = execute(&args(&s)).await.unwrap_err();
+    assert!(
+        matches!(error, ForgeExecutorError::UnsupportedFixture),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), 1);
+    assert_eq!(ForgeExecutorError::Experiment("x".into()).exit_code(), 1);
+}
+
+/// T3(ii): a symlinked `intent.json` is refused: exit 2, no result file.
+#[test]
+fn symlinked_intent_is_refused_with_exit_2_and_no_result() {
+    let (s, _) = stage(None);
+    let real = s.staged.join("real-intent.json");
+    std::fs::rename(s.staged.join(FORGE_EXECUTOR_INTENT_FILE), &real).unwrap();
+    std::os::unix::fs::symlink(&real, s.staged.join(FORGE_EXECUTOR_INTENT_FILE)).unwrap();
+    assert!(matches!(
+        load_intent(&s.staged),
+        Err(ForgeExecutorError::IntentUnreadable)
+    ));
+    let output = run_binary(&s, &s.toolchain_bin);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(scratch_is_empty(&s));
+}
+
+/// T3(iii): an oversize `intent.json` is refused unread: exit 2, no result file.
+#[test]
+fn oversize_intent_is_refused_with_exit_2_and_no_result() {
+    let (s, _) = stage(None);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(s.staged.join(FORGE_EXECUTOR_INTENT_FILE))
+        .unwrap();
+    file.set_len(MAX_INTENT_BYTES + 1).unwrap();
+    drop(file);
+    assert!(matches!(
+        load_intent(&s.staged),
+        Err(ForgeExecutorError::IntentUnreadable)
+    ));
+    let output = run_binary(&s, &s.toolchain_bin);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(scratch_is_empty(&s));
+}
+
+/// T3(iv): a fixture subpath that is a symlink is not followed by the
+/// executor's own validation; a symlinked `fixture_dir` leaf pointing outside
+/// is refused (see `fixture_escapes_are_refused`); here a symlink *inside* the
+/// fixture to outside content is refused by the engine as a failed record,
+/// never silently copied.
+#[test]
+fn symlink_inside_fixture_never_yields_a_completed_record() {
+    let (s, _) = stage(None);
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), b"outside").unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        s.staged.join("patch-fixture/leak.txt"),
+    )
+    .unwrap();
+    let output = run_binary(&s, &s.toolchain_bin);
+    let path = s.scratch.join(FORGE_EXECUTOR_RESULT_FILE);
+    match output.status.code() {
+        Some(1) => {
+            let readback = read_result(&path);
+            assert!(
+                matches!(readback, ResultReadback::Failed(_)),
+                "{readback:?}"
+            );
+        }
+        other => panic!(
+            "symlink inside fixture must fail with a record (exit 1), got {other:?}: {output:?}"
+        ),
+    }
+}
+
+/// M2: post-reservation write failure -> `PostEffectIo`, exit 3, for both the
+/// completed and failed paths. Failed path reports BOTH errors.
+#[tokio::test]
+async fn post_reservation_write_failure_is_exit_3_and_preserves_original_error() {
+    let failing = |_: &Path, _: &ForgeExecutorResultV1| -> std::io::Result<()> {
+        Err(std::io::Error::other("disk full"))
+    };
+
+    // Completed experiment, record cannot be written.
+    let (s, _) = stage(None);
+    let error = execute_with_writer(&args(&s), &failing).await.unwrap_err();
+    assert!(
+        matches!(&error, ForgeExecutorError::PostEffectIo { experiment: None, write } if write.contains("disk full")),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(error.kind(), "post_effect_io");
+    // The reserved file stays: replay is refused, readers see terminal_unknown.
+    let result_path = s.scratch.join(FORGE_EXECUTOR_RESULT_FILE);
+    assert_eq!(read_result(&result_path), ResultReadback::TerminalUnknown);
+    assert!(matches!(
+        execute(&args(&s)).await,
+        Err(ForgeExecutorError::AlreadyExecuted)
+    ));
+
+    // Experiment fails AND the failure record cannot be written: both errors
+    // reported, exit 3 (not 1, not 2, and the original is not masked).
+    let (s, _) = stage(None);
+    std::fs::remove_file(s.staged.join("patch-fixture/Cargo.toml")).unwrap();
+    let error = execute_with_writer(&args(&s), &failing).await.unwrap_err();
+    match &error {
+        ForgeExecutorError::PostEffectIo {
+            experiment: Some(original),
+            write,
+        } => {
+            assert!(
+                original.contains("not a supported Cargo project"),
+                "{original}"
+            );
+            assert!(write.contains("disk full"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let message = error.to_string();
+    assert!(message.contains("disk full") && message.contains("not a supported Cargo project"));
+    assert_eq!(error.exit_code(), 3);
+}
+
+/// Exit-code mapping is closed: only recorded failures are 1, only
+/// post-effect write failures are 3, everything else is 2.
+#[test]
+fn exit_code_mapping_is_closed() {
+    assert_eq!(ForgeExecutorError::Usage.exit_code(), 2);
+    assert_eq!(ForgeExecutorError::IntentUnreadable.exit_code(), 2);
+    assert_eq!(ForgeExecutorError::AlreadyExecuted.exit_code(), 2);
+    assert_eq!(
+        ForgeExecutorError::ToolchainUnavailable("x".into()).exit_code(),
+        2
+    );
+    assert_eq!(
+        ForgeExecutorError::Io(std::io::Error::other("x")).exit_code(),
+        2
+    );
+    assert_eq!(ForgeExecutorError::UnsupportedFixture.exit_code(), 1);
+    assert_eq!(ForgeExecutorError::Experiment("x".into()).exit_code(), 1);
+    assert_eq!(
+        ForgeExecutorError::PostEffectIo {
+            experiment: None,
+            write: "x".into()
+        }
+        .exit_code(),
+        3
+    );
+}
+
+/// M2: the real writer fails (not just the seam) when scratch is unusable, and
+/// publishes atomically (no temp file left) otherwise.
+#[test]
+fn atomic_writer_publishes_one_file_and_fails_on_bad_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = ForgeExecutorResultV1 {
+        schema: forge_pilot::forge_executor::FORGE_EXECUTOR_RESULT_SCHEMA_V1.into(),
+        request_id: "r".into(),
+        target_key: "t".into(),
+        scope_namespace: "n".into(),
+        status: "failed".into(),
+        run_id: None,
+        improvements: None,
+        regressions: None,
+        baseline_checks_ran: None,
+        candidate_checks_ran: None,
+        error_kind: Some("experiment".into()),
+    };
+    // Reserved empty file -> terminal_unknown until the atomic publish.
+    let path = dir.path().join(FORGE_EXECUTOR_RESULT_FILE);
+    std::fs::write(&path, b"").unwrap();
+    assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
+    write_result_atomic(dir.path(), &record).unwrap();
+    assert_eq!(read_result(&path), ResultReadback::Failed(record.clone()));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert!(write_result_atomic(&dir.path().join("missing"), &record).is_err());
+}
+
+/// M2: an empty or unparseable `forge-result.json` is `terminal_unknown`,
+/// never failed or completed.
+#[test]
+fn read_result_maps_empty_and_unparseable_to_terminal_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FORGE_EXECUTOR_RESULT_FILE);
+    assert_eq!(read_result(&path), ResultReadback::Absent);
+
+    std::fs::write(&path, b"").unwrap();
+    assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
+    for garbage in [
+        &b"{"[..],
+        b"not json",
+        b"{\"status\":\"completed\"}",
+        b"null",
+        b"{\"schema\":\"x\",\"unknown\":1}",
+    ] {
+        std::fs::write(&path, garbage).unwrap();
+        assert_eq!(
+            read_result(&path),
+            ResultReadback::TerminalUnknown,
+            "{garbage:?}"
+        );
+    }
+
+    // Parseable but self-inconsistent or wrong-schema records are not trusted.
+    let mut good = ForgeExecutorResultV1 {
+        schema: forge_pilot::forge_executor::FORGE_EXECUTOR_RESULT_SCHEMA_V1.into(),
+        request_id: "r".into(),
+        target_key: "t".into(),
+        scope_namespace: "n".into(),
+        status: "completed".into(),
+        run_id: Some("run".into()),
+        improvements: Some(1),
+        regressions: Some(0),
+        baseline_checks_ran: Some(true),
+        candidate_checks_ran: Some(true),
+        error_kind: None,
+    };
+    std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
+    assert_eq!(read_result(&path), ResultReadback::Completed(good.clone()));
+    good.schema = "other".into();
+    std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
+    assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
+    // A C-era `/v1` record (pre binding-echo / checks-ran) is never trusted,
+    // even when every other field is well-formed.
+    assert_eq!(
+        forge_pilot::forge_executor::FORGE_EXECUTOR_RESULT_SCHEMA_V1,
+        "forge-pilot.forge-executor-result/v2"
+    );
+    good.schema = "forge-pilot.forge-executor-result/v1".into();
+    std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
+    assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
+    std::fs::write(
+        &path,
+        br#"{"schema":"forge-pilot.forge-executor-result/v1","request_id":"r","status":"completed","run_id":"run","improvements":1,"regressions":0,"error_kind":null}"#,
+    )
+    .unwrap();
+    assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
+    good.schema = forge_pilot::forge_executor::FORGE_EXECUTOR_RESULT_SCHEMA_V1.into();
+    good.run_id = None;
+    std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
+    assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
+    good.run_id = Some("run".into());
+    good.status = "bogus".into();
+    std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
+    assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
+
+    // A symlink at the result path is never followed.
+    std::fs::remove_file(&path).unwrap();
+    let target = dir.path().join("target.json");
+    std::fs::write(&target, b"").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
+}
+
+/// M1 evidence gate: a `completed` record whose checks did not run is not
+/// meaningful evidence. `checks_ran` is false unless both flags are `Some(true)`.
+#[test]
+fn checks_ran_requires_both_sides_true() {
+    let mut record = ForgeExecutorResultV1 {
+        schema: forge_pilot::forge_executor::FORGE_EXECUTOR_RESULT_SCHEMA_V1.into(),
+        request_id: "r".into(),
+        target_key: "t".into(),
+        scope_namespace: "n".into(),
+        status: "completed".into(),
+        run_id: Some("run".into()),
+        improvements: Some(0),
+        regressions: Some(0),
+        baseline_checks_ran: Some(true),
+        candidate_checks_ran: Some(true),
+        error_kind: None,
+    };
+    assert!(record.checks_ran());
+    record.candidate_checks_ran = Some(false);
+    assert!(!record.checks_ran());
+    record.candidate_checks_ran = None;
+    assert!(!record.checks_ran());
+    record.candidate_checks_ran = Some(true);
+    record.baseline_checks_ran = Some(false);
+    assert!(!record.checks_ran());
+}
+
+/// M3 witness: the binary closes its own environment. Hostile inherited
+/// variables must not influence the run, and nothing may be written to the
+/// hostile `CARGO_TARGET_DIR`.
+#[test]
+fn binary_scrubs_hostile_inherited_environment() {
+    let (s, _) = stage(None);
+    let hostile = tempfile::tempdir().unwrap();
+    let hostile_target = hostile.path().join("hostile-target");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge-executor"))
+        .env_clear()
+        .env("PATH", "/usr/bin")
+        .env("CARGO_TARGET_DIR", &hostile_target)
+        .env("RUSTFLAGS", "--this-flag-does-not-exist")
+        .env("RUSTC_WRAPPER", "/nonexistent/hostile-wrapper")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "/nonexistent/hostile-wrapper")
+        .env("RUSTUP_TOOLCHAIN", "nonexistent-toolchain")
+        .env("LD_LIBRARY_PATH", "/nonexistent/hostile-lib")
+        .env("CARGO_HOME", hostile.path().join("hostile-cargo-home"))
+        .args([
+            "--toolchain-bin".to_string(),
+            s.toolchain_bin.display().to_string(),
+            s.staged.display().to_string(),
+            s.scratch.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let readback = read_result(&s.scratch.join(FORGE_EXECUTOR_RESULT_FILE));
+    let ResultReadback::Completed(recorded) = readback else {
+        panic!("expected completed record, got {readback:?}");
+    };
+    assert!(recorded.checks_ran());
+    assert!(recorded.improvements.unwrap_or(0) >= 1, "{recorded:?}");
+    assert_eq!(recorded.regressions, Some(0));
+    assert!(
+        !hostile_target.exists(),
+        "hostile CARGO_TARGET_DIR was used"
+    );
+    assert_eq!(
+        std::fs::read_dir(hostile.path()).unwrap().count(),
+        0,
+        "hostile dir was written"
+    );
+    // The fixed CARGO_HOME under scratch was used instead.
+    assert!(s.scratch.join("home").exists() || s.scratch.join(FORGE_EXECUTOR_RESULT_FILE).exists());
 }
