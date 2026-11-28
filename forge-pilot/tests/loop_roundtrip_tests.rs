@@ -97,14 +97,46 @@ async fn loop_runner_executes_oracle_and_patch_families_with_real_roundtrips() {
         &sample_bundle("loop-patch-2"),
     )
     .await;
+    let fixture_before = snapshot_tree(&fixture_path);
     let patch_resources = resources(patch_memory, patch_forge, &patch_config);
     let mut patch_runner = LoopRunner::new(patch_config, patch_resources);
     let patch_report = patch_runner.run().await.unwrap();
-    assert!(patch_report.imports_completed >= 1);
+    // R03 default-deny: the paired-patch plan is selected, but the loop never
+    // mints an in-process permit for it and never reaches `execute_plan`, so
+    // no action runs, nothing is exported, and the fixture is untouched.
+    let first = &patch_report.iterations[0];
+    assert!(matches!(
+        first.check_plan.as_ref().map(|plan| plan.method),
+        Some(verification_control::CheckMethod::PairedPatch)
+    ));
+    assert_eq!(patch_report.actions_executed, 0);
+    assert_ne!(first.action_family, Some(ActionFamily::PairedPatch));
+    assert!(!first.export_completed);
     assert_eq!(
-        patch_report.iterations[0].action_family,
-        Some(ActionFamily::PairedPatch)
+        first
+            .verification_attempt
+            .as_ref()
+            .map(|attempt| attempt.state),
+        Some(verification_control::VerificationAttemptState::Blocked)
     );
+    assert_eq!(snapshot_tree(&fixture_path), fixture_before);
+}
+
+fn snapshot_tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 #[tokio::test]

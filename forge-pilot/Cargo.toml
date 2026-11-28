@@ -9,6 +9,15 @@ license = "MIT"
 [lib]
 doctest = false
 
+# R03 Forge executor entry; launched only by the native runner inside bwrap.
+[[bin]]
+name = "forge-executor"
+path = "src/bin/forge_executor.rs"
+
+[[bin]]
+name = "forge-pilot"
+path = "src/main.rs"
+
 [features]
 # GOV-007: Default build includes core orchestration WITH governance crates.
 # The default execution surface includes constitutional/assurance/attestation

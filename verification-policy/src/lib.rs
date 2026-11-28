@@ -777,12 +777,20 @@ pub fn evaluate_policy(
 
     let approval_required =
         rule.is_some_and(|rule| rule.approval_requirement == ApprovalRequirement::HumanReview);
+    // R03: a static `ApprovalRecord` is a serializable policy input, not
+    // signed operator identity or durable one-shot state. For paired-patch
+    // plans, human review is owned by the native Forge approval lane, so no
+    // record can satisfy it here.
+    let paired_patch_review = approval_required && plan.method == CheckMethod::PairedPatch;
     let approval_satisfied = !approval_required
-        || approvals.iter().any(|approval| {
-            approval.policy_version == snapshot.policy_version
-                && approval_matches(approval, case, plan, case.opened_at.as_str())
-        });
-    if approval_required && !approval_satisfied {
+        || (!paired_patch_review
+            && approvals.iter().any(|approval| {
+                approval.policy_version == snapshot.policy_version
+                    && approval_matches(approval, case, plan, case.opened_at.as_str())
+            }));
+    if paired_patch_review {
+        reasons.push("paired-patch human review requires the native Forge approval lane".into());
+    } else if approval_required && !approval_satisfied {
         reasons.push("human approval is required before execution".into());
     }
 
