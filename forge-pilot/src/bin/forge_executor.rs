@@ -32,8 +32,12 @@ fn main() -> std::process::ExitCode {
         }
     };
     close_environment(&parsed);
+    // Only the time driver. No `enable_all`: the signal and process drivers
+    // create a `socketpair`, which the native sandbox's seccomp filter denies.
+    // Child processes use the socket-free host path (`std::process` plus the
+    // blocking pool), so neither driver is needed.
     let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
+        .enable_time()
         .build()
     {
         Ok(runtime) => runtime,

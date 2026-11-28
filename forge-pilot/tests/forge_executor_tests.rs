@@ -742,6 +742,20 @@ fn read_result_maps_empty_and_unparseable_to_terminal_unknown() {
     std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
     assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
     good.run_id = Some("run".into());
+    // A `completed` record that admits its checks did not execute on either
+    // side is self-inconsistent: never trusted as a measurement.
+    for (baseline, candidate) in [
+        (Some(false), Some(true)),
+        (Some(true), Some(false)),
+        (None, Some(true)),
+    ] {
+        good.baseline_checks_ran = baseline;
+        good.candidate_checks_ran = candidate;
+        std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
+        assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);
+    }
+    good.baseline_checks_ran = Some(true);
+    good.candidate_checks_ran = Some(true);
     good.status = "bogus".into();
     std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
     assert_eq!(read_result(&path), ResultReadback::TerminalUnknown);

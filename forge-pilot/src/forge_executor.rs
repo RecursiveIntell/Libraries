@@ -48,7 +48,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use forge_engine::{
-    select_backend, CargoAdapter, CheckKind, ExperimentConfig, ForgeConfig, PairedExperimentRunner,
+    CargoAdapter, CheckKind, ExperimentConfig, ForgeConfig, HostBackend, PairedExperimentRunner,
     ProjectAdapter, StructuredPatch, TrialRecord, TrialSide,
 };
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,11 @@ pub enum ForgeExecutorError {
     AlreadyExecuted,
     #[error("paired experiment failed: {0}")]
     Experiment(String),
+    /// The engine returned a result, but at least one side did not actually
+    /// execute its checks (for example Cargo could not spawn `rustc`). Such a
+    /// run is recorded as `failed`, never as a `completed` measurement.
+    #[error("checks did not execute on the {0} side; no measurement exists")]
+    ChecksNotExecuted(&'static str),
     /// Post-reservation I/O failure: the experiment effect may have happened
     /// and no trustworthy result record exists. Carries the original
     /// experiment error (when there was one) alongside the write error.
@@ -131,6 +136,7 @@ impl ForgeExecutorError {
             Self::UnsupportedFixture => "unsupported_fixture",
             Self::AlreadyExecuted => "already_executed",
             Self::Experiment(..) => "experiment",
+            Self::ChecksNotExecuted(..) => "checks_not_executed",
             Self::PostEffectIo { .. } => "post_effect_io",
             Self::Io(..) => "io",
         }
@@ -141,7 +147,7 @@ impl ForgeExecutorError {
     /// is untrustworthy; `2` for everything refused before any effect.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Experiment(..) | Self::UnsupportedFixture => 1,
+            Self::Experiment(..) | Self::UnsupportedFixture | Self::ChecksNotExecuted(..) => 1,
             Self::PostEffectIo { .. } => 3,
             _ => 2,
         }
@@ -238,8 +244,7 @@ pub fn read_result(path: &Path) -> ResultReadback {
             if result.run_id.is_some()
                 && result.improvements.is_some()
                 && result.regressions.is_some()
-                && result.baseline_checks_ran.is_some()
-                && result.candidate_checks_ran.is_some()
+                && result.checks_ran()
                 && result.error_kind.is_none() =>
         {
             ResultReadback::Completed(result)
@@ -397,6 +402,21 @@ pub fn write_result_atomic(scratch: &Path, result: &ForgeExecutorResultV1) -> st
 /// Check kinds one executed side must report, exactly once each.
 const EXPECTED_CHECKS: [CheckKind; 3] = [CheckKind::Fmt, CheckKind::Clippy, CheckKind::Test];
 
+/// Cargo/std diagnostics meaning a toolchain child was never executed. A check
+/// whose output carries one of these produced no verdict about the code, even
+/// though Cargo exited and the output parsed.
+const TOOLCHAIN_SPAWN_FAILURE_MARKERS: [&str; 3] = [
+    "(never executed)",
+    "the CLOEXEC pipe failed",
+    "could not execute process",
+];
+
+fn toolchain_spawn_failed(output: &forge_engine::CommandOutput) -> bool {
+    TOOLCHAIN_SPAWN_FAILURE_MARKERS
+        .iter()
+        .any(|marker| output.stderr.contains(marker) || output.stdout.contains(marker))
+}
+
 /// True only when the engine reports at least one trial for `side` and every
 /// such trial completed with a physical output and a parsed outcome for each
 /// of fmt, clippy and test. Never inferred from pass/fail flags or diffs.
@@ -417,6 +437,11 @@ fn side_checks_ran(trials: &[TrialRecord], side: TrialSide) -> bool {
             || trial.check_outputs.len() != EXPECTED_CHECKS.len()
             || trial.raw_command_outputs.len() != EXPECTED_CHECKS.len()
             || trial.raw_command_outputs.iter().any(Option::is_none)
+            || trial
+                .raw_command_outputs
+                .iter()
+                .flatten()
+                .any(toolchain_spawn_failed)
         {
             return false;
         }
@@ -480,11 +505,22 @@ pub fn preflight_toolchain(args: &ForgeExecutorArgs) -> Result<(), ForgeExecutor
 
 /// Code-fixed engine configuration: host backend (the outer native sandbox is
 /// the containment), default policy. Never caller-selectable.
+///
+/// The backend itself is built by [`executor_backend`], which is also fixed in
+/// code: the executor runs inside a no-socket sandbox, so it must use the
+/// socket-free host command path and never the tokio-process path.
 fn executor_forge_config() -> ForgeConfig {
     ForgeConfig {
         execution_backend_preference: "host".into(),
         ..ForgeConfig::default()
     }
+}
+
+/// The executor's only execution backend: the host backend on the
+/// socket-free command path (`std::process` child, blocking signal-free wait).
+/// Not selectable through intent, argv or environment.
+fn executor_backend(config: &ForgeConfig) -> HostBackend {
+    HostBackend::new_socket_free(config)
 }
 
 async fn run_experiment(
@@ -495,10 +531,9 @@ async fn run_experiment(
     if !CargoAdapter::detect(fixture) {
         return Err(ForgeExecutorError::UnsupportedFixture);
     }
-    let backend = select_backend(&config)
-        .map_err(|error| ForgeExecutorError::Experiment(error.to_string()))?;
+    let backend = executor_backend(&config);
     let adapter = CargoAdapter;
-    let runner = PairedExperimentRunner::new(backend.as_ref(), &adapter, &config);
+    let runner = PairedExperimentRunner::new(&backend, &adapter, &config);
     runner
         .run(fixture, patch, &ExperimentConfig::default())
         .await
@@ -544,12 +579,35 @@ pub async fn execute_with_writer(
     };
     match run_experiment(&fixture, &intent.patch).await {
         Ok(experiment) => {
+            let baseline_ran = side_checks_ran(&experiment.trials, TrialSide::Baseline);
+            let candidate_ran = side_checks_ran(&experiment.trials, TrialSide::Patched);
+            if !baseline_ran || !candidate_ran {
+                let error = ForgeExecutorError::ChecksNotExecuted(if baseline_ran {
+                    "candidate"
+                } else {
+                    "baseline"
+                });
+                let failed = ForgeExecutorResultV1 {
+                    run_id: Some(experiment.run_id.clone()),
+                    baseline_checks_ran: Some(baseline_ran),
+                    candidate_checks_ran: Some(candidate_ran),
+                    error_kind: Some(error.kind().into()),
+                    ..base("failed")
+                };
+                return match writer(&args.scratch_root, &failed) {
+                    Ok(()) => Err(error),
+                    Err(write) => Err(ForgeExecutorError::PostEffectIo {
+                        experiment: Some(error.to_string()),
+                        write: write.to_string(),
+                    }),
+                };
+            }
             let result = ForgeExecutorResultV1 {
                 run_id: Some(experiment.run_id.clone()),
                 improvements: Some(experiment.diff.improvements),
                 regressions: Some(experiment.diff.regressions),
-                baseline_checks_ran: Some(side_checks_ran(&experiment.trials, TrialSide::Baseline)),
-                candidate_checks_ran: Some(side_checks_ran(&experiment.trials, TrialSide::Patched)),
+                baseline_checks_ran: Some(baseline_ran),
+                candidate_checks_ran: Some(candidate_ran),
                 ..base("completed")
             };
             writer(&args.scratch_root, &result).map_err(|error| {
@@ -664,6 +722,18 @@ mod tests {
         let mut missing_raw = full(TrialSide::Patched);
         missing_raw.raw_command_outputs[1] = None;
         assert!(!side_checks_ran(&[missing_raw], TrialSide::Patched));
+        // Cargo exited and the output parsed, but rustc was never executed.
+        for marker in TOOLCHAIN_SPAWN_FAILURE_MARKERS {
+            let mut spawn_failed = full(TrialSide::Patched);
+            if let Some(output) = spawn_failed.raw_command_outputs[2].as_mut() {
+                output.exit_code = 101;
+                output.stderr = format!("error: could not compile: {marker} / os error 1");
+            }
+            assert!(
+                !side_checks_ran(&[spawn_failed], TrialSide::Patched),
+                "{marker}"
+            );
+        }
         // One good and one bad trial on the same side: not ran.
         assert!(!side_checks_ran(
             &[

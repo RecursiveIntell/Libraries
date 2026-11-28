@@ -76,6 +76,11 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 
+# R03 C3 W1: builds the seccomp filter the real forge-executor binary is run
+# under. Test-only; libseccomp is the system library (pkg-config), no network.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libseccomp = "0.4"
+
 # LIB-005: inherit workspace lint policy
 [lints]
 workspace = true

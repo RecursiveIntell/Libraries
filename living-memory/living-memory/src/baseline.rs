@@ -120,16 +120,30 @@ impl Default for ComparabilityPolicy {
 /// Capture baseline provenance from the current environment.
 ///
 /// This is a best-effort snapshot: git info may be unavailable.
+///
+/// The probes are blocking `std::process` calls run on the blocking pool, not
+/// tokio's process driver, so this path creates no socket (tokio's process
+/// driver reaps through a signal driver whose wake pipe is a `socketpair`).
 pub async fn capture_baseline_provenance(
     workspace_dir: &std::path::Path,
 ) -> crate::error::ForgeResult<BaselineDescriptor> {
-    use tokio::process::Command;
+    let workspace_dir = workspace_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || capture_baseline_provenance_blocking(&workspace_dir))
+        .await
+        .map_err(|error| {
+            crate::error::ForgeError::Other(format!("baseline provenance task failed: {error}"))
+        })?
+}
+
+fn capture_baseline_provenance_blocking(
+    workspace_dir: &std::path::Path,
+) -> crate::error::ForgeResult<BaselineDescriptor> {
+    use std::process::Command;
 
     let commit_sha = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(workspace_dir)
         .output()
-        .await
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
@@ -138,7 +152,6 @@ pub async fn capture_baseline_provenance(
         .args(["diff", "--quiet", "HEAD"])
         .current_dir(workspace_dir)
         .output()
-        .await
         .map(|o| !o.status.success())
         .unwrap_or(true);
 
@@ -146,7 +159,6 @@ pub async fn capture_baseline_provenance(
         .args(["ls-files", "--others", "--exclude-standard"])
         .current_dir(workspace_dir)
         .output()
-        .await
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).lines().count() as u32)
         .unwrap_or(0);
@@ -154,7 +166,7 @@ pub async fn capture_baseline_provenance(
     let lockfile_hash = {
         let lockfile = workspace_dir.join("Cargo.lock");
         if lockfile.exists() {
-            let content = tokio::fs::read(&lockfile).await.unwrap_or_default();
+            let content = std::fs::read(&lockfile).unwrap_or_default();
             Some(blake3::hash(&content).to_hex().to_string())
         } else {
             None
@@ -164,7 +176,6 @@ pub async fn capture_baseline_provenance(
     let rustc_version = Command::new("rustc")
         .arg("--version")
         .output()
-        .await
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "unknown".to_string());
@@ -172,7 +183,6 @@ pub async fn capture_baseline_provenance(
     let cargo_version = Command::new("cargo")
         .arg("--version")
         .output()
-        .await
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "unknown".to_string());
@@ -180,7 +190,6 @@ pub async fn capture_baseline_provenance(
     let target_triple = Command::new("rustc")
         .args(["-vV"])
         .output()
-        .await
         .ok()
         .and_then(|o| {
             let text = String::from_utf8_lossy(&o.stdout);
@@ -206,7 +215,6 @@ pub async fn capture_baseline_provenance(
         .args(["submodule", "status"])
         .current_dir(workspace_dir)
         .output()
-        .await
         .ok()
         .map(|o| {
             String::from_utf8_lossy(&o.stdout)
