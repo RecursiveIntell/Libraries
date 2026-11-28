@@ -89,22 +89,33 @@ print('C3_SOCKETPAIR_FAMILIES', bad or 'denied')
 sys.exit(1 if bad else 0)
 ";
 
-fn install_filter(narrow: bool) {
+/// Which filter a helper installs: the shipped B-narrow policy, the strict
+/// pre-change policy, or B-narrow minus the `recvfrom` exception.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    Narrow,
+    Strict,
+    SocketpairOnly,
+}
+
+fn install_filter(filter_kind: Filter) {
     let mut filter = ScmpFilterContext::new(ScmpAction::Allow).unwrap();
     for name in NETWORK_SYSCALLS {
         let Ok(syscall) = ScmpSyscall::from_name(name) else {
             continue;
         };
         let eperm = ScmpAction::Errno(libc_eperm());
-        match (narrow, name) {
-            (true, "socketpair") => filter
+        let socketpair_exempt = filter_kind != Filter::Strict;
+        let recvfrom_exempt = filter_kind == Filter::Narrow;
+        match name {
+            "socketpair" if socketpair_exempt => filter
                 .add_rule_conditional(
                     eperm,
                     syscall,
                     &[ScmpArgCompare::new(0, ScmpCompareOp::NotEqual, AF_UNIX)],
                 )
                 .unwrap(),
-            (true, "recvfrom") => filter
+            "recvfrom" if recvfrom_exempt => filter
                 .add_rule_conditional(
                     eperm,
                     syscall,
@@ -295,7 +306,7 @@ fn seccomp_helper_entry() {
     match mode.as_str() {
         // B-narrow filter installed here; both denial sets exercised.
         "probe" => {
-            install_filter(true);
+            install_filter(Filter::Narrow);
             assert_network_denied_here();
             assert_narrow_exceptions_exact();
             let me = Command::new(std::env::current_exe().unwrap())
@@ -319,13 +330,19 @@ fn seccomp_helper_entry() {
         }
         // W1: the real executor under the proposed native policy.
         "executor" => {
-            install_filter(true);
+            install_filter(Filter::Narrow);
+            assert_network_denied_here();
+            run_real_executor();
+        }
+        // Control: B-narrow minus the recvfrom exception.
+        "executor_socketpair_only" => {
+            install_filter(Filter::SocketpairOnly);
             assert_network_denied_here();
             run_real_executor();
         }
         // Control: the real executor under the strict pre-B policy.
         "executor_strict" => {
-            install_filter(false);
+            install_filter(Filter::Strict);
             assert_network_denied_here();
             run_real_executor();
         }
@@ -381,6 +398,27 @@ fn strict_policy_cannot_produce_a_completed_measurement() {
         marker(&helper, "C3_EXECUTOR_EXIT=").as_deref(),
         Some("Some(0)"),
         "strict policy must not exit 0: {}",
+        text(&helper)
+    );
+}
+
+/// Control (necessity of the second exception): with `socketpair(AF_UNIX)`
+/// allowed but `recvfrom` still fully denied, std's CLOEXEC read fails and the
+/// real executor must not produce a completed measurement.
+#[test]
+fn socketpair_only_policy_cannot_produce_a_completed_measurement() {
+    let s = stage();
+    let helper = run_helper("executor_socketpair_only", &s);
+    assert!(helper.status.success(), "helper failed: {}", text(&helper));
+    if let Ok(bytes) = std::fs::read(s.scratch.join(FORGE_EXECUTOR_RESULT_FILE)) {
+        let recorded: ForgeExecutorResultV1 = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(recorded.status, "completed", "{recorded:?}");
+        assert!(!recorded.checks_ran(), "{recorded:?}");
+    }
+    assert_ne!(
+        marker(&helper, "C3_EXECUTOR_EXIT=").as_deref(),
+        Some("Some(0)"),
+        "{}",
         text(&helper)
     );
 }

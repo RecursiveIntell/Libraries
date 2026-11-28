@@ -442,6 +442,21 @@ fn toolchain_that_cannot_report_a_version_is_refused() {
         preflight_toolchain(&args(&s)),
         Err(ForgeExecutorError::ToolchainUnavailable(_))
     ));
+    // Minimal-profile toolchain: cargo and rustc work, but clippy (or fmt)
+    // is not installed. Refused before reservation, never measured.
+    for missing in ["clippy", "fmt"] {
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = {missing} ]; then echo 'error: no such command: `{missing}`' >&2; exit 101; fi\nexit 0\n"
+        );
+        let minimal = fake_toolchain(&script, ok);
+        s.toolchain_bin = minimal.path().canonicalize().unwrap();
+        match preflight_toolchain(&args(&s)) {
+            Err(ForgeExecutorError::ToolchainUnavailable(reason)) => {
+                assert!(reason.contains(missing), "{reason}")
+            }
+            other => panic!("minimal toolchain without {missing} must be refused: {other:?}"),
+        }
+    }
     // Both fine: preflight passes (the probe itself is not the failure).
     let good = fake_toolchain(ok, ok);
     s.toolchain_bin = good.path().canonicalize().unwrap();

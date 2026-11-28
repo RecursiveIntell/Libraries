@@ -402,19 +402,30 @@ pub fn write_result_atomic(scratch: &Path, result: &ForgeExecutorResultV1) -> st
 /// Check kinds one executed side must report, exactly once each.
 const EXPECTED_CHECKS: [CheckKind; 3] = [CheckKind::Fmt, CheckKind::Clippy, CheckKind::Test];
 
-/// Cargo/std diagnostics meaning a toolchain child was never executed. A check
-/// whose output carries one of these produced no verdict about the code, even
-/// though Cargo exited and the output parsed.
-const TOOLCHAIN_SPAWN_FAILURE_MARKERS: [&str; 3] = [
+/// Cargo/std diagnostics meaning a check driver was never executed. A check
+/// whose output carries one of these is treated as producing no verdict about
+/// the code, even though Cargo exited and the output parsed.
+///
+/// This is a second layer behind [`PREFLIGHT_PROBES`], which is the primary
+/// guarantee. It is deliberately conservative: a fixture whose own output
+/// contains one of these strings is recorded `failed` (`checks_not_executed`)
+/// rather than measured. That refuses an honest run; it never fabricates one.
+const TOOLCHAIN_SPAWN_FAILURE_MARKERS: [&str; 4] = [
     "(never executed)",
     "the CLOEXEC pipe failed",
     "could not execute process",
+    "error: no such command:",
 ];
 
+/// `CommandOutput::exit_code` is `-1` when the child was killed by a signal
+/// (no exit status); such a check produced no verdict either.
+const SIGNALLED_EXIT_CODE: i32 = -1;
+
 fn toolchain_spawn_failed(output: &forge_engine::CommandOutput) -> bool {
-    TOOLCHAIN_SPAWN_FAILURE_MARKERS
-        .iter()
-        .any(|marker| output.stderr.contains(marker) || output.stdout.contains(marker))
+    output.exit_code == SIGNALLED_EXIT_CODE
+        || TOOLCHAIN_SPAWN_FAILURE_MARKERS
+            .iter()
+            .any(|marker| output.stderr.contains(marker) || output.stdout.contains(marker))
 }
 
 /// True only when the engine reports at least one trial for `side` and every
@@ -453,10 +464,22 @@ fn toolchain_unavailable(reason: impl Into<String>) -> ForgeExecutorError {
     ForgeExecutorError::ToolchainUnavailable(reason.into())
 }
 
+/// Version probes run before reservation. Each must exit 0 under the fixed
+/// child environment. `cargo fmt`/`cargo clippy` prove the fmt and clippy
+/// drivers are installed and can be spawned by Cargo, so a minimal-profile
+/// toolchain (`no such command: clippy`) is refused instead of measured.
+const PREFLIGHT_PROBES: [(&str, &[&str]); 4] = [
+    ("cargo", &["--version"]),
+    ("rustc", &["--version"]),
+    ("cargo", &["fmt", "--version"]),
+    ("cargo", &["clippy", "--version"]),
+];
+
 /// Refuse before reservation unless `toolchain_bin/{cargo,rustc}` are
-/// executable regular files and `--version` exits 0 under the fixed child
-/// environment. A toolchain that cannot start would otherwise make baseline
-/// and candidate fail identically and yield a meaningless clean diff.
+/// executable regular files and every [`PREFLIGHT_PROBES`] entry exits 0
+/// under the fixed child environment. A toolchain that cannot run a check
+/// would otherwise make baseline and candidate fail identically and yield a
+/// meaningless clean diff.
 pub fn preflight_toolchain(args: &ForgeExecutorArgs) -> Result<(), ForgeExecutorError> {
     for tool in ["cargo", "rustc"] {
         let path = args.toolchain_bin.join(tool);
@@ -467,8 +490,12 @@ pub fn preflight_toolchain(args: &ForgeExecutorArgs) -> Result<(), ForgeExecutor
                 "{tool} is not an executable regular file"
             )));
         }
+    }
+    for (tool, probe_args) in PREFLIGHT_PROBES {
+        let path = args.toolchain_bin.join(tool);
+        let label = format!("{tool} {}", probe_args.join(" "));
         let mut child = std::process::Command::new(&path)
-            .arg("--version")
+            .args(probe_args)
             .env_clear()
             .envs(child_environment(args))
             .current_dir(&args.scratch_root)
@@ -476,7 +503,7 @@ pub fn preflight_toolchain(args: &ForgeExecutorArgs) -> Result<(), ForgeExecutor
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|error| toolchain_unavailable(format!("{tool} cannot start: {error}")))?;
+            .map_err(|error| toolchain_unavailable(format!("{label} cannot start: {error}")))?;
         let deadline = std::time::Instant::now() + PREFLIGHT_TIMEOUT;
         let status = loop {
             match child.try_wait() {
@@ -487,17 +514,13 @@ pub fn preflight_toolchain(args: &ForgeExecutorArgs) -> Result<(), ForgeExecutor
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(toolchain_unavailable(format!("{tool} --version timed out")));
+                    return Err(toolchain_unavailable(format!("{label} timed out")));
                 }
-                Err(error) => {
-                    return Err(toolchain_unavailable(format!("{tool} --version: {error}")))
-                }
+                Err(error) => return Err(toolchain_unavailable(format!("{label}: {error}"))),
             }
         };
         if !status.success() {
-            return Err(toolchain_unavailable(format!(
-                "{tool} --version exited {status}"
-            )));
+            return Err(toolchain_unavailable(format!("{label} exited {status}")));
         }
     }
     Ok(())
@@ -734,6 +757,12 @@ mod tests {
                 "{marker}"
             );
         }
+        // Killed by a signal (no exit status): not ran.
+        let mut signalled = full(TrialSide::Baseline);
+        if let Some(output) = signalled.raw_command_outputs[1].as_mut() {
+            output.exit_code = SIGNALLED_EXIT_CODE;
+        }
+        assert!(!side_checks_ran(&[signalled], TrialSide::Baseline));
         // One good and one bad trial on the same side: not ran.
         assert!(!side_checks_ran(
             &[
