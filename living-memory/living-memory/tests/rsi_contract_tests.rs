@@ -4,7 +4,7 @@ use forge_engine::{
     CargoAdapter, CheckCommand, CommandOutput, EditOp, ExecutionBackend, ExecutionBackendKind,
     ExperimentConfig, ExperimentMode, FileEdit, FileMode, ForgeConfig, ForgeError, ForgeResult,
     HostBackend, LineRange, LogBundle, PairedExperimentRunner, ParsedCheckOutput, ProjectAdapter,
-    StructuredPatch, Workspace,
+    StructuredPatch, TrialSide, Workspace,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -447,6 +447,7 @@ async fn source_changed_after_freeze_refuses_before_any_command_dispatch() {
                 Err(ForgeError::ExperimentIncomplete {
                     completed_sides,
                     trials,
+                    reason,
                     ..
                 }) => {
                     assert_eq!(
@@ -457,6 +458,22 @@ async fn source_changed_after_freeze_refuses_before_any_command_dispatch() {
                         trials.len(),
                         expected_completed,
                         "{mutation:?}@{trigger_prepare}"
+                    );
+                    assert!(
+                        trials
+                            .iter()
+                            .all(|trial| trial.side == TrialSide::Baseline && trial.completed),
+                        "mutated candidate side appeared in evidence: {mutation:?}@{trigger_prepare}: {trials:?}"
+                    );
+                    let expected_reason = match mutation {
+                        SourceMutation::OriginalModify | SourceMutation::OriginalAtomicReplace => {
+                            "source changed after freeze"
+                        }
+                        _ => "staged source differs from frozen input",
+                    };
+                    assert!(
+                        reason.contains(expected_reason),
+                        "wrong refusal for {mutation:?}@{trigger_prepare}: {reason}"
                     );
                 }
                 other => panic!("accepted {mutation:?}@{trigger_prepare}: {other:?}"),

@@ -4,7 +4,7 @@ use verification_control::{
     CaseRegion, CheckMethod, CheckPlan, PromotionClass, ReversibilityClass, VerificationCase,
     VerificationCaseClass,
 };
-use verification_policy::{ApprovalRecord, ApprovalScope, approval_matches};
+use verification_policy::{approval_matches, ApprovalRecord, ApprovalScope};
 
 fn fixture() -> (VerificationCase, CheckPlan, ApprovalRecord) {
     let case = VerificationCase::new(

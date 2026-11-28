@@ -1,15 +1,15 @@
 use serde_json::json;
 use stack_ids::{AttemptId, ClaimVersionId, ScopeKey, TraceCtx, TrialId};
-use verification_adjudication::{RollbackScopeV1, VerificationDisposition, adjudicate_case};
+use verification_adjudication::{adjudicate_case, RollbackScopeV1, VerificationDisposition};
 use verification_calibration::CalibrationSnapshot;
 use verification_control::{
-    BudgetLineage, CaseRegion, CheckMethod, CheckPlan, ControlReceipt, DegradationMarker,
-    PromotionClass, QueueHop, ReversibilityClass, VerificationAttempt, VerificationAttemptState,
-    VerificationCase, VerificationCaseClass, schedule_check_plan,
+    schedule_check_plan, BudgetLineage, CaseRegion, CheckMethod, CheckPlan, ControlReceipt,
+    DegradationMarker, PromotionClass, QueueHop, ReversibilityClass, VerificationAttempt,
+    VerificationAttemptState, VerificationCase, VerificationCaseClass,
 };
 use verification_policy::{
-    ApprovalRecord, ApprovalRequirement, ApprovalScope, AutonomyCeiling, MethodPolicy,
-    PolicySnapshot, evaluate_policy,
+    evaluate_policy, ApprovalRecord, ApprovalRequirement, ApprovalScope, AutonomyCeiling,
+    MethodPolicy, PolicySnapshot,
 };
 
 fn complete_citation() -> verification_policy::V25CitationContext {
@@ -215,11 +215,9 @@ fn happy_path_is_promotion_eligible() {
         false,
     );
 
-    assert!(
-        policy_decision
-            .issue_execution_permit(&case, &plan, &[])
-            .is_ok()
-    );
+    assert!(policy_decision
+        .issue_execution_permit(&case, &plan, &[])
+        .is_ok());
     assert!(!scheduler.promotion_blocked);
     assert_eq!(
         result.disposition,
@@ -261,11 +259,9 @@ fn missing_required_approval_blocks_execution_and_promotion() {
 
     assert!(policy_decision.approval_required);
     assert!(!policy_decision.approval_satisfied);
-    assert!(
-        policy_decision
-            .issue_execution_permit(&case, &plan, &[])
-            .is_err()
-    );
+    assert!(policy_decision
+        .issue_execution_permit(&case, &plan, &[])
+        .is_err());
     assert_eq!(result.disposition, VerificationDisposition::PendingApproval);
     assert!(!result.promotion_decision.promotable);
 }
@@ -308,11 +304,9 @@ fn calibration_drift_forces_advisory_only_even_with_approval() {
         false,
     );
 
-    assert!(
-        policy_decision
-            .issue_execution_permit(&case, &plan, &[approval])
-            .is_ok()
-    );
+    assert!(policy_decision
+        .issue_execution_permit(&case, &plan, &[approval])
+        .is_ok());
     assert!(calibration.forces_advisory_only);
     assert_eq!(result.disposition, VerificationDisposition::AdvisoryOnly);
     assert!(!result.promotion_decision.promotable);
@@ -371,11 +365,9 @@ fn refuted_currently_promoted_case_requires_rollback() {
         true,
     );
 
-    assert!(
-        policy_decision
-            .issue_execution_permit(&case, &plan, &[approval])
-            .is_ok()
-    );
+    assert!(policy_decision
+        .issue_execution_permit(&case, &plan, &[approval])
+        .is_ok());
     assert!(scheduler.promotion_blocked);
     assert_eq!(result.disposition, VerificationDisposition::Refuted);
     assert!(result.refutation_decision.refuted);

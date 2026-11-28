@@ -11,9 +11,9 @@ use verification_control::{CheckMethod, CheckPlan, PromotionClass, VerificationC
 
 pub mod v14;
 pub use v14::{
-    ARTIFACT_ADMISSION_POLICY_V1_SCHEMA, ArtifactAdmissionPolicyV1, DISCLOSURE_BUDGET_V1_SCHEMA,
-    DISCLOSURE_POLICY_V1_SCHEMA, DisclosureBudgetV1, DisclosurePolicyV1,
-    EXPERIMENT_BUDGET_V1_SCHEMA, ExperimentBudgetV1, REFUTER_SUITE_V1_SCHEMA, RefuterSuiteV1,
+    ArtifactAdmissionPolicyV1, DisclosureBudgetV1, DisclosurePolicyV1, ExperimentBudgetV1,
+    RefuterSuiteV1, ARTIFACT_ADMISSION_POLICY_V1_SCHEMA, DISCLOSURE_BUDGET_V1_SCHEMA,
+    DISCLOSURE_POLICY_V1_SCHEMA, EXPERIMENT_BUDGET_V1_SCHEMA, REFUTER_SUITE_V1_SCHEMA,
 };
 
 pub mod permit;
