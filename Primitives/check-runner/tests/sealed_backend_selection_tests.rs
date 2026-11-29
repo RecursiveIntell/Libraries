@@ -56,14 +56,21 @@ fn sealed_unknown_or_typo_preference_never_selects_host() {
 
 #[test]
 fn sealed_auto_with_unavailable_runtime_is_refused_not_host() {
-    // With no container runtime reachable, sealed `auto` must refuse outright.
-    let error = select_backend(&sealed("auto"))
-        .err()
-        .expect("sealed auto with no container runtime must refuse");
-    assert!(
-        matches!(error, RunnerError::SealedModeUnsupported { .. }),
-        "{error}"
-    );
+    // Unknown runtime preferences fall through to probing docker/podman/nerdctl,
+    // so a runner with a real container runtime legitimately selects it. The
+    // pinned property is that sealed `auto` is a container or a refusal, and
+    // that the refusal is the sealed-mode one when nothing is reachable.
+    match select_backend(&sealed("auto")) {
+        Ok(backend) => assert_eq!(
+            backend.kind(),
+            ExecutionBackendKind::Container,
+            "sealed auto selected a non-container backend"
+        ),
+        Err(error) => assert!(
+            matches!(error, RunnerError::SealedModeUnsupported { .. }),
+            "{error}"
+        ),
+    }
 }
 
 #[test]
