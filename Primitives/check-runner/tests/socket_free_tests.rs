@@ -341,7 +341,13 @@ fn socket_free_cancellation_stops_owned_host_descendant() {
             !escaped,
             "cancelled socket-free command left its owned descendant alive"
         );
-        assert!(!live(leader), "cancelled leader still running");
+        // The kill is delivered by the supervisor thread after the abort, so
+        // the leader's exit is observed with the same bounded wait as the
+        // descendant and the timeout witness (`wait_dead`), not instantly.
+        assert!(
+            wait_dead(leader, Duration::from_secs(2)),
+            "cancelled leader still running"
+        );
     });
 }
 
