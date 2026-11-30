@@ -82,7 +82,86 @@ async fn real_python_pair_corrects_failure_without_installing_dependencies() {
         .contains("forge_unittest_v1"));
     assert!(adapter.python_version.starts_with("Python 3.14"));
     assert!(adapter.ruff_version.starts_with("ruff "));
+    // P7 S4: the run carries a versioned Python toolchain record taken from
+    // the admitted tools and the staged pyproject.toml, and the pair is
+    // comparable on that record rather than on host rustc/cargo.
+    let Some(provenance) = result.toolchain_provenance.as_ref() else {
+        panic!("python run carries no toolchain provenance");
+    };
+    assert_eq!(
+        provenance.schema,
+        forge_engine::TOOLCHAIN_PROVENANCE_SCHEMA_V1
+    );
+    assert_eq!(
+        provenance.ecosystem,
+        forge_engine::ToolchainEcosystemV1::Python
+    );
+    assert_eq!(provenance.interpreter_version, adapter.python_version);
+    assert_eq!(provenance.checker_version, adapter.ruff_version);
+    assert_eq!(provenance.manifest_name, "pyproject.toml");
+    assert_eq!(
+        provenance.manifest_blake3.as_deref(),
+        Some(
+            blake3::hash(&std::fs::read(fixture.path().join("pyproject.toml")).unwrap())
+                .to_hex()
+                .as_str()
+        )
+    );
+    assert!(
+        result.pair_comparability.valid,
+        "{:?}",
+        result.pair_comparability
+    );
 }
+/// Child half of `python_pair_is_comparable_without_a_rust_toolchain`. It is a
+/// no-op unless that parent re-runs this binary with `FORGE_S4_NO_RUST_CHILD=1`
+/// and a `PATH` holding no `rustc`/`cargo`.
+#[tokio::test]
+async fn python_pair_without_rust_child() {
+    if std::env::var_os("FORGE_S4_NO_RUST_CHILD").is_none() {
+        return;
+    }
+    let adapter = adapter().await;
+    let (fixture, patch) = fixture(true);
+    let cfg = ForgeConfig::default();
+    let backend = HostBackend::new(&cfg);
+    let result = PairedExperimentRunner::new(&backend, &adapter, &cfg)
+        .run(fixture.path(), &patch, &ExperimentConfig::default())
+        .await
+        .unwrap();
+    // Precondition: Rust really is absent for this run.
+    assert_eq!(result.baseline_descriptor.rustc_version, "unknown");
+    assert_eq!(result.baseline_descriptor.cargo_version, "unknown");
+    assert!(result.toolchain_provenance.is_some());
+    assert!(
+        result.pair_comparability.valid,
+        "{:?}",
+        result.pair_comparability
+    );
+}
+
+/// P7 S4: a Python pair is comparable on its own toolchain record even when
+/// no Rust toolchain is installed. Re-runs the child test with an empty `PATH`
+/// so `rustc`/`cargo` cannot be found; the admitted Python tools are absolute.
+#[test]
+fn python_pair_is_comparable_without_a_rust_toolchain() {
+    let empty_path = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "python_pair_without_rust_child", "--nocapture"])
+        .env("PATH", empty_path.path())
+        .env("FORGE_S4_NO_RUST_CHILD", "1")
+        .env("FORGE_TEST_PYTHON", admitted_tool("FORGE_TEST_PYTHON"))
+        .env("FORGE_TEST_RUFF", admitted_tool("FORGE_TEST_RUFF"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
 async fn empty_python_suite_cannot_be_a_passing_experiment() {
     let adapter = adapter().await;

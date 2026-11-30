@@ -48,6 +48,118 @@ impl BaselineDescriptor {
     }
 }
 
+/// Schema tag for [`ToolchainProvenanceV1`].
+pub const TOOLCHAIN_PROVENANCE_SCHEMA_V1: &str = "forge-engine.toolchain-provenance/v1";
+
+/// Toolchain family described by a [`ToolchainProvenanceV1`] record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolchainEcosystemV1 {
+    Python,
+}
+
+/// Versioned toolchain identity for project adapters whose toolchain the
+/// Rust-shaped [`BaselineDescriptor`] cannot describe.
+///
+/// It is a separate record on purpose: `BaselineDescriptor`'s serialized
+/// bytes, its fingerprint and every receipt already written with it are
+/// unchanged. Readers that do not know this record never see it, because it
+/// is only emitted when an adapter supplies one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolchainProvenanceV1 {
+    /// Always [`TOOLCHAIN_PROVENANCE_SCHEMA_V1`].
+    pub schema: String,
+    pub ecosystem: ToolchainEcosystemV1,
+    /// Interpreter version as reported by the admitted interpreter.
+    pub interpreter_version: String,
+    /// Formatter/linter version as reported by the admitted tool.
+    pub checker_version: String,
+    /// Project manifest file name (e.g. `pyproject.toml`).
+    pub manifest_name: String,
+    /// blake3 of the manifest bytes, if the manifest is present.
+    pub manifest_blake3: Option<String>,
+}
+
+impl ToolchainProvenanceV1 {
+    /// Build a Python toolchain record from the adapter's admitted versions
+    /// and the workspace's `pyproject.toml`.
+    pub fn python(
+        interpreter_version: impl Into<String>,
+        checker_version: impl Into<String>,
+        workspace_dir: &std::path::Path,
+    ) -> Self {
+        let manifest_name = "pyproject.toml";
+        let manifest_blake3 = std::fs::read(workspace_dir.join(manifest_name))
+            .ok()
+            .map(|bytes| blake3::hash(&bytes).to_hex().to_string());
+        Self {
+            schema: TOOLCHAIN_PROVENANCE_SCHEMA_V1.into(),
+            ecosystem: ToolchainEcosystemV1::Python,
+            interpreter_version: interpreter_version.into(),
+            checker_version: checker_version.into(),
+            manifest_name: manifest_name.into(),
+            manifest_blake3,
+        }
+    }
+
+    /// Why this record cannot identify a toolchain, if it cannot.
+    pub fn defect(&self) -> Option<&'static str> {
+        let unknown = |value: &str| value.trim().is_empty() || value.trim() == "unknown";
+        if self.schema != TOOLCHAIN_PROVENANCE_SCHEMA_V1 {
+            Some("unsupported toolchain provenance schema")
+        } else if unknown(&self.interpreter_version) || unknown(&self.checker_version) {
+            Some("toolchain version unknown")
+        } else if self.manifest_name.trim().is_empty() {
+            Some("toolchain manifest name missing")
+        } else {
+            None
+        }
+    }
+
+    /// Deterministic fingerprint for comparability checks.
+    pub fn fingerprint(&self) -> String {
+        let content = serde_json::to_string(self).unwrap_or_default();
+        blake3::hash(content.as_bytes()).to_hex().to_string()
+    }
+}
+
+/// Toolchain-identity violations for one experiment, one entry per side.
+///
+/// When no side carries a [`ToolchainProvenanceV1`], the Rust descriptor is the
+/// toolchain identity, exactly as before. When any side carries one, every side
+/// must carry a well-formed record with the same fingerprint, and the Rust
+/// fields are not consulted: a Python pair's comparability no longer depends
+/// on whether `rustc`/`cargo` happen to be on the host.
+pub fn toolchain_identity_violations(
+    descriptor: &BaselineDescriptor,
+    provenances: &[Option<ToolchainProvenanceV1>],
+) -> Vec<String> {
+    if provenances.iter().all(Option::is_none) {
+        let unknown = |value: &str| value.is_empty() || value == "unknown";
+        return if unknown(&descriptor.rustc_version) || unknown(&descriptor.cargo_version) {
+            vec!["toolchain provenance unavailable".into()]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut violations = Vec::new();
+    if provenances.iter().any(Option::is_none) {
+        violations.push("toolchain provenance missing on a side".into());
+    }
+    let present: Vec<&ToolchainProvenanceV1> = provenances.iter().flatten().collect();
+    if let Some(defect) = present.iter().find_map(|record| record.defect()) {
+        violations.push(format!("toolchain provenance invalid: {defect}"));
+    }
+    if present
+        .iter()
+        .any(|record| record.fingerprint() != present[0].fingerprint())
+    {
+        violations.push("toolchain provenance drift".into());
+    }
+    violations
+}
+
 /// Policy for workspace isolation during experiments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspacePolicy {
