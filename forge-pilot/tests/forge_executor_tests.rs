@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 use common::write_patch_fixture;
 use forge_pilot::forge_executor::{
-    child_environment, execute, execute_with_writer, load_intent, parse_args, preflight_toolchain,
-    read_result, write_result_atomic, ForgeExecutorArgs, ForgeExecutorError, ForgeExecutorIntentV1,
-    ForgeExecutorResultV1, ResultReadback, FORGE_EXECUTOR_INTENT_FILE,
-    FORGE_EXECUTOR_INTENT_SCHEMA_V1, FORGE_EXECUTOR_RESULT_FILE, MAX_INTENT_BYTES,
+    child_environment, execute, execute_with_writer, execute_with_writers, load_intent, parse_args,
+    preflight_toolchain, read_evidence, read_result, write_result_atomic, EvidenceReadError,
+    ForgeExecutorArgs, ForgeExecutorError, ForgeExecutorEvidenceV1, ForgeExecutorIntentV1,
+    ForgeExecutorResultV1, ResultReadback, FORGE_EXECUTOR_EVIDENCE_FILE,
+    FORGE_EXECUTOR_EVIDENCE_SCHEMA_V1, FORGE_EXECUTOR_INTENT_FILE, FORGE_EXECUTOR_INTENT_SCHEMA_V1,
+    FORGE_EXECUTOR_RESULT_FILE, MAX_INTENT_BYTES,
 };
 
 struct Staged {
@@ -160,12 +162,20 @@ async fn executes_one_intent_writes_one_result_and_refuses_replay() {
         read_result(&s.scratch.join(FORGE_EXECUTOR_RESULT_FILE)),
         ResultReadback::Completed(result.clone())
     );
-    // The atomic publish leaves no temp file behind: only the one record.
-    let names: Vec<_> = std::fs::read_dir(&s.scratch)
+    // The atomic publishes leave no temp file behind: exactly the result
+    // record and its evidence record (P7 S6).
+    let mut names: Vec<_> = std::fs::read_dir(&s.scratch)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names, [FORGE_EXECUTOR_RESULT_FILE.to_string()]);
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            FORGE_EXECUTOR_EVIDENCE_FILE.to_string(),
+            FORGE_EXECUTOR_RESULT_FILE.to_string()
+        ]
+    );
     // The executor never writes into the read-only staged root.
     assert_eq!(tree(&s.staged), staged_before);
 
@@ -179,6 +189,206 @@ async fn executes_one_intent_writes_one_result_and_refuses_replay() {
         std::fs::read(s.scratch.join(FORGE_EXECUTOR_RESULT_FILE)).unwrap(),
         record_bytes
     );
+}
+
+/// P7 S6: a completed run leaves canonical evidence beside its result, and the
+/// evidence reads back and reopens through the canonical export/import owners
+/// without re-running the experiment.
+#[tokio::test]
+async fn completed_run_persists_evidence_that_reopens_without_rerun() {
+    let (s, patch) = stage(None);
+    let result = execute(&args(&s)).await.unwrap();
+    assert_eq!(result.status, "completed");
+    let evidence = read_evidence(&s.scratch, &result).unwrap();
+    assert_eq!(evidence.schema, FORGE_EXECUTOR_EVIDENCE_SCHEMA_V1);
+    assert_eq!(evidence.request_id, result.request_id);
+    assert_eq!(Some(evidence.run_id.clone()), result.run_id);
+    assert_eq!(
+        evidence.patch_hash,
+        blake3::hash(&serde_json::to_vec(&patch).unwrap())
+            .to_hex()
+            .to_string()
+    );
+    let local = evidence.local_bundle().unwrap();
+    assert_eq!(local.verification_trials.len(), 2);
+    assert!(local.verification_trials.iter().all(|t| t.completed));
+    let diff = local.experiment_diff.clone().unwrap();
+    assert_eq!(Some(diff.improvements), result.improvements);
+    assert_eq!(Some(diff.regressions), result.regressions);
+
+    // Reopen through the canonical owners in a fresh store directory: export,
+    // bridge transform, memory import, then read the imported bundle back by
+    // run id. Nothing here executes the experiment again (the scratch tree,
+    // the only place the executor writes, is unchanged across the reopen).
+    let scratch_before = tree(&s.scratch);
+    let stores = tempfile::tempdir().unwrap();
+    let forge = common::open_forge_store(stores.path());
+    let memory = common::open_memory_store(stores.path());
+    let roundtrip = forge_pilot::import_executor_evidence(&evidence, &forge, &memory)
+        .await
+        .unwrap();
+    assert_eq!(roundtrip.import_result.status, "complete");
+    let reopened =
+        forge_pilot::reopen_imported_run(&memory, &evidence.scope_namespace, &evidence.run_id, 50)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(reopened.run_id, local.run_id);
+    assert_eq!(reopened.patch_hash, local.patch_hash);
+    assert_eq!(
+        reopened
+            .experiment_diff
+            .map(|d| (d.improvements, d.regressions)),
+        Some((diff.improvements, diff.regressions))
+    );
+    assert!(forge_pilot::reopen_imported_run(
+        &memory,
+        &evidence.scope_namespace,
+        "no-such-run",
+        50
+    )
+    .await
+    .unwrap()
+    .is_none());
+    // A second import of the same evidence is idempotent at the memory owner.
+    forge_pilot::import_executor_evidence(&evidence, &forge, &memory)
+        .await
+        .unwrap();
+    assert_eq!(
+        memory
+            .query_projection_imports(Some(&evidence.scope_namespace), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(tree(&s.scratch), scratch_before);
+}
+
+/// P7 S6: evidence that does not match its result is refused on read.
+#[tokio::test]
+async fn evidence_readback_refuses_every_binding_mismatch() {
+    let (s, _) = stage(None);
+    let result = execute(&args(&s)).await.unwrap();
+    let path = s.scratch.join(FORGE_EXECUTOR_EVIDENCE_FILE);
+    let original = std::fs::read(&path).unwrap();
+    let good: ForgeExecutorEvidenceV1 = serde_json::from_slice(&original).unwrap();
+
+    let rewrite = |mutate: &dyn Fn(&mut serde_json::Value)| {
+        let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        mutate(&mut value);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    type Mutation = Box<dyn Fn(&mut serde_json::Value)>;
+    let cases: Vec<(&str, Mutation, EvidenceReadError)> = vec![
+        (
+            "schema",
+            Box::new(|v| v["schema"] = "forge-pilot.forge-executor-evidence/v0".into()),
+            EvidenceReadError::BindingMismatch("schema"),
+        ),
+        (
+            "request",
+            Box::new(|v| v["request_id"] = "other".into()),
+            EvidenceReadError::BindingMismatch("request_id"),
+        ),
+        (
+            "target",
+            Box::new(|v| v["target_key"] = "other".into()),
+            EvidenceReadError::BindingMismatch("target_key"),
+        ),
+        (
+            "scope",
+            Box::new(|v| v["scope_namespace"] = "other".into()),
+            EvidenceReadError::BindingMismatch("scope_namespace"),
+        ),
+        (
+            "run",
+            Box::new(|v| v["run_id"] = "other".into()),
+            EvidenceReadError::BindingMismatch("run_id"),
+        ),
+        (
+            "patch",
+            Box::new(|v| v["patch_hash"] = "00".repeat(32).into()),
+            EvidenceReadError::BindingMismatch("bundle patch_hash"),
+        ),
+    ];
+    for (label, mutate, expected) in cases {
+        rewrite(mutate.as_ref());
+        assert_eq!(
+            read_evidence(&s.scratch, &result).unwrap_err(),
+            expected,
+            "{label}"
+        );
+    }
+    // Unknown field: closed schema.
+    rewrite(&|v| v["smuggled"] = true.into());
+    assert!(matches!(
+        read_evidence(&s.scratch, &result),
+        Err(EvidenceReadError::Malformed(_))
+    ));
+    // Result counts that disagree with the bundle are refused.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    let mut lying = result.clone();
+    lying.improvements = lying.improvements.map(|n| n + 1);
+    assert_eq!(
+        read_evidence(&s.scratch, &lying).unwrap_err(),
+        EvidenceReadError::BindingMismatch("bundle diff counts")
+    );
+    // Absent, empty and symlinked evidence are refused.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        read_evidence(&s.scratch, &result).unwrap_err(),
+        EvidenceReadError::Absent
+    );
+    std::fs::write(&path, b"").unwrap();
+    assert_eq!(
+        read_evidence(&s.scratch, &result).unwrap_err(),
+        EvidenceReadError::Unreadable
+    );
+    std::fs::remove_file(&path).unwrap();
+    let elsewhere = s.scratch.join("elsewhere.json");
+    std::fs::write(&elsewhere, &original).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert_eq!(
+        read_evidence(&s.scratch, &result).unwrap_err(),
+        EvidenceReadError::Unreadable
+    );
+    // A failed record never has evidence.
+    let mut failed = result.clone();
+    failed.status = "failed".into();
+    assert_eq!(
+        read_evidence(&s.scratch, &failed).unwrap_err(),
+        EvidenceReadError::NotCompleted
+    );
+    assert_eq!(good.request_id, result.request_id);
+}
+
+/// P7 S6: if the evidence cannot be written, the run is recorded as `failed`
+/// (never `completed`), and no evidence file is left behind.
+#[tokio::test]
+async fn evidence_write_failure_is_recorded_as_failed_not_completed() {
+    let (s, _) = stage(None);
+    let refuse = |_: &Path, _: &ForgeExecutorEvidenceV1| -> std::io::Result<()> {
+        Err(std::io::Error::other("injected evidence write failure"))
+    };
+    let error = execute_with_writers(&args(&s), &write_result_atomic, &refuse)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ForgeExecutorError::EvidenceUnavailable(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), 1);
+    match read_result(&s.scratch.join(FORGE_EXECUTOR_RESULT_FILE)) {
+        ResultReadback::Failed(record) => {
+            assert_eq!(record.error_kind.as_deref(), Some("evidence_unavailable"));
+            assert!(record.improvements.is_none() && record.regressions.is_none());
+        }
+        other => panic!("expected a failed record, got {other:?}"),
+    }
+    assert!(!s.scratch.join(FORGE_EXECUTOR_EVIDENCE_FILE).exists());
 }
 
 async fn assert_refused_before_effect(s: &Staged, expect: fn(&ForgeExecutorError) -> bool) {
@@ -1046,6 +1256,18 @@ fn python_fixture_executes_end_to_end_through_adapter_selection() {
             assert!(record.checks_ran(), "{record:?}");
             assert_eq!(record.improvements, Some(1));
             assert_eq!(record.regressions, Some(0));
+            // P7 S6: the real binary also persisted readable evidence, and the
+            // Python toolchain record (P7 S4) is in its bundle receipt.
+            let evidence = read_evidence(&s.scratch, &record).unwrap();
+            let local = evidence.local_bundle().unwrap();
+            let forge_engine::ReceiptStorage::Inline(payload) = &local.receipts[0].storage else {
+                panic!("missing inline receipt");
+            };
+            let receipt: serde_json::Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(
+                receipt["toolchain_provenance"]["ecosystem"],
+                serde_json::json!("python")
+            );
         }
         other => panic!("expected a completed Python record, got {other:?}"),
     }

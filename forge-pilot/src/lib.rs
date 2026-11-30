@@ -51,7 +51,8 @@ pub use config::{LoopConfig, PatchPlanSeed};
 pub use decide::{select_candidate, Decision};
 pub use error::PilotError;
 pub use export::{
-    canonical_roundtrip, import_recent_forge_bundles, ImportBootstrapReport, RoundtripResult,
+    canonical_roundtrip, import_executor_evidence, import_recent_forge_bundles,
+    reopen_imported_run, ImportBootstrapReport, RoundtripResult,
 };
 #[cfg(feature = "governance")]
 pub use governance_gate::{
