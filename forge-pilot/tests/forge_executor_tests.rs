@@ -84,6 +84,12 @@ fn args(s: &Staged) -> ForgeExecutorArgs {
     .unwrap()
 }
 
+/// The staged fixture directory, resolved from the intent exactly as the
+/// executor resolves it.
+fn staged_fixture(s: &Staged) -> std::path::PathBuf {
+    load_intent(&s.staged).unwrap().1
+}
+
 fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -432,14 +438,14 @@ fn toolchain_that_cannot_report_a_version_is_refused() {
     let broken_cargo = fake_toolchain(failing, ok);
     s.toolchain_bin = broken_cargo.path().canonicalize().unwrap();
     assert!(matches!(
-        preflight_toolchain(&args(&s)),
+        preflight_toolchain(&args(&s), &staged_fixture(&s)),
         Err(ForgeExecutorError::ToolchainUnavailable(_))
     ));
     // rustc --version exits non-zero.
     let broken_rustc = fake_toolchain(ok, failing);
     s.toolchain_bin = broken_rustc.path().canonicalize().unwrap();
     assert!(matches!(
-        preflight_toolchain(&args(&s)),
+        preflight_toolchain(&args(&s), &staged_fixture(&s)),
         Err(ForgeExecutorError::ToolchainUnavailable(_))
     ));
     // Minimal-profile toolchain: cargo and rustc work, but clippy (or fmt)
@@ -450,7 +456,7 @@ fn toolchain_that_cannot_report_a_version_is_refused() {
         );
         let minimal = fake_toolchain(&script, ok);
         s.toolchain_bin = minimal.path().canonicalize().unwrap();
-        match preflight_toolchain(&args(&s)) {
+        match preflight_toolchain(&args(&s), &staged_fixture(&s)) {
             Err(ForgeExecutorError::ToolchainUnavailable(reason)) => {
                 assert!(reason.contains(missing), "{reason}")
             }
@@ -460,7 +466,7 @@ fn toolchain_that_cannot_report_a_version_is_refused() {
     // Both fine: preflight passes (the probe itself is not the failure).
     let good = fake_toolchain(ok, ok);
     s.toolchain_bin = good.path().canonicalize().unwrap();
-    preflight_toolchain(&args(&s)).unwrap();
+    preflight_toolchain(&args(&s), &staged_fixture(&s)).unwrap();
     // Not executable.
     std::fs::set_permissions(
         good.path().join("cargo"),
@@ -468,7 +474,7 @@ fn toolchain_that_cannot_report_a_version_is_refused() {
     )
     .unwrap();
     assert!(matches!(
-        preflight_toolchain(&args(&s)),
+        preflight_toolchain(&args(&s), &staged_fixture(&s)),
         Err(ForgeExecutorError::ToolchainUnavailable(_))
     ));
     // A directory named cargo is not an executable regular file.
@@ -477,7 +483,7 @@ fn toolchain_that_cannot_report_a_version_is_refused() {
     std::fs::create_dir(dir_toolchain.path().join("rustc")).unwrap();
     s.toolchain_bin = dir_toolchain.path().canonicalize().unwrap();
     assert!(matches!(
-        preflight_toolchain(&args(&s)),
+        preflight_toolchain(&args(&s), &staged_fixture(&s)),
         Err(ForgeExecutorError::ToolchainUnavailable(_))
     ));
     assert!(scratch_is_empty(&s));
@@ -861,4 +867,186 @@ fn binary_scrubs_hostile_inherited_environment() {
     );
     // The fixed CARGO_HOME under scratch was used instead.
     assert!(s.scratch.join("home").exists() || s.scratch.join(FORGE_EXECUTOR_RESULT_FILE).exists());
+}
+
+// ---- P7 S1: Python fixture adapter selection ---------------------------------
+
+/// A toolchain dir holding `python3.14` and `ruff` stand-ins plus a Cargo
+/// toolchain, used to prove Python admission is real and explicit.
+fn python_toolchain(python_exit: u8, ruff_exit: u8) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, code) in [("python3.14", python_exit), ("ruff", ruff_exit)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
+}
+
+/// Point the staged intent at a Python-only fixture (pyproject.toml, no
+/// Cargo.toml) so adapter selection must choose Python rather than Cargo.
+fn stage_python_fixture() -> Staged {
+    let (s, _patch) = stage(None);
+    let fixture_dir = staged_fixture(&s);
+    std::fs::remove_dir_all(&fixture_dir).unwrap();
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    std::fs::write(
+        fixture_dir.join("pyproject.toml"),
+        "[project]\nname = \"pagination\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    // Rebuild the intent so fixture_dir still resolves (it does: same path).
+    let intent: ForgeExecutorIntentV1 =
+        serde_json::from_slice(&std::fs::read(s.staged.join(FORGE_EXECUTOR_INTENT_FILE)).unwrap())
+            .unwrap();
+    std::fs::write(
+        s.staged.join(FORGE_EXECUTOR_INTENT_FILE),
+        serde_json::to_vec(&intent).unwrap(),
+    )
+    .unwrap();
+    s
+}
+
+#[test]
+fn python_fixture_preflights_against_python_tools_not_cargo() {
+    let mut s = stage_python_fixture();
+    // A toolchain with only Python tools: the Cargo path would refuse it, so
+    // a pass proves the Python branch ran.
+    let py = python_toolchain(0, 0);
+    s.toolchain_bin = py.path().canonicalize().unwrap();
+    preflight_toolchain(&args(&s), &staged_fixture(&s)).unwrap();
+}
+
+#[test]
+fn python_fixture_without_ruff_is_refused_before_reservation() {
+    let mut s = stage_python_fixture();
+    let py = python_toolchain(0, 0);
+    std::fs::remove_file(py.path().join("ruff")).unwrap();
+    s.toolchain_bin = py.path().canonicalize().unwrap();
+    match preflight_toolchain(&args(&s), &staged_fixture(&s)) {
+        Err(ForgeExecutorError::ToolchainUnavailable(reason)) => {
+            assert!(reason.contains("ruff"), "{reason}")
+        }
+        other => panic!("python fixture without ruff must be refused: {other:?}"),
+    }
+    assert!(scratch_is_empty(&s));
+}
+
+#[test]
+fn python_fixture_with_failing_python_is_refused() {
+    let mut s = stage_python_fixture();
+    let py = python_toolchain(1, 0);
+    s.toolchain_bin = py.path().canonicalize().unwrap();
+    assert!(matches!(
+        preflight_toolchain(&args(&s), &staged_fixture(&s)),
+        Err(ForgeExecutorError::ToolchainUnavailable(_))
+    ));
+}
+
+#[test]
+fn cargo_fixture_selects_the_cargo_branch_not_python() {
+    // The default staged fixture is a Cargo project. Give it cargo/rustc that
+    // succeed and NO python tools at all. A pass proves the Cargo branch ran;
+    // if selection wrongly chose Python it would refuse the missing
+    // python3.14/ruff.
+    let mut s = stage(None).0;
+    let dir = tempfile::tempdir().unwrap();
+    for tool in ["cargo", "rustc"] {
+        let path = dir.path().join(tool);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    s.toolchain_bin = dir.path().canonicalize().unwrap();
+    preflight_toolchain(&args(&s), &staged_fixture(&s)).unwrap();
+}
+
+/// A toolchain dir exposing the explicitly admitted Python tools under the
+/// names the executor looks for (`python3.14`, `ruff`).
+fn python_admitted_toolchain() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, key) in [
+        ("python3.14", "FORGE_TEST_PYTHON"),
+        ("ruff", "FORGE_TEST_RUFF"),
+    ] {
+        let src = PathBuf::from(std::env::var_os(key).unwrap_or_default());
+        assert!(src.is_absolute() && src.is_file(), "missing {key}");
+        std::os::unix::fs::symlink(&src, dir.path().join(name)).unwrap();
+    }
+    dir
+}
+
+/// P7 S1 acceptance: a Python fixture (pyproject only) is selected by
+/// `select_adapter` at runtime and executed end-to-end, not refused as an
+/// unsupported fixture.
+#[test]
+fn python_fixture_executes_end_to_end_through_adapter_selection() {
+    let (mut s, _) = stage(None);
+    // Replace the Cargo fixture with a Python one.
+    let fixture_dir = staged_fixture(&s);
+    std::fs::remove_dir_all(&fixture_dir).unwrap();
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    std::fs::write(
+        fixture_dir.join("pyproject.toml"),
+        "[project]\nname = 'pagination'\nversion = '0.0.0'\nrequires-python = '>=3.14'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture_dir.join("helper.py"),
+        "def add(a, b):\n    return a - b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture_dir.join("test_helper.py"),
+        "import unittest\n\nfrom helper import add\n\n\nclass AddTest(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+    )
+    .unwrap();
+    let patch = forge_engine::StructuredPatch {
+        patch_id: uuid::Uuid::from_u128(7),
+        summary: "fix arithmetic".into(),
+        notes: vec![],
+        edits: vec![forge_engine::FileEdit {
+            path: "helper.py".into(),
+            mode: Some(forge_engine::FileMode::Modify),
+            ops: vec![forge_engine::EditOp::Replace {
+                range: forge_engine::LineRange {
+                    start: 2,
+                    end_exclusive: 3,
+                },
+                lines: vec!["    return a + b".into()],
+            }],
+        }],
+    };
+    let intent = ForgeExecutorIntentV1 {
+        schema: FORGE_EXECUTOR_INTENT_SCHEMA_V1.into(),
+        request_id: "python-executor".into(),
+        target_key: "unverified:claim-v1".into(),
+        scope_namespace: "executor-test".into(),
+        fixture_dir: fixture_dir
+            .strip_prefix(&s.staged)
+            .unwrap()
+            .display()
+            .to_string(),
+        patch,
+    };
+    std::fs::write(
+        s.staged.join(FORGE_EXECUTOR_INTENT_FILE),
+        serde_json::to_vec(&intent).unwrap(),
+    )
+    .unwrap();
+
+    let tools = python_admitted_toolchain();
+    s.toolchain_bin = tools.path().canonicalize().unwrap();
+    let output = run_binary(&s, &tools.path().canonicalize().unwrap());
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    match read_result(&s.scratch.join(FORGE_EXECUTOR_RESULT_FILE)) {
+        ResultReadback::Completed(record) => {
+            assert_eq!(record.status, "completed");
+            assert!(record.checks_ran(), "{record:?}");
+            assert_eq!(record.improvements, Some(1));
+            assert_eq!(record.regressions, Some(0));
+        }
+        other => panic!("expected a completed Python record, got {other:?}"),
+    }
 }

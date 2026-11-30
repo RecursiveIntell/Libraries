@@ -49,7 +49,7 @@ use std::path::{Component, Path, PathBuf};
 
 use forge_engine::{
     CargoAdapter, CheckKind, ExperimentConfig, ForgeConfig, HostBackend, PairedExperimentRunner,
-    ProjectAdapter, StructuredPatch, TrialRecord, TrialSide,
+    ProjectAdapter, PythonAdapter, StructuredPatch, TrialRecord, TrialSide,
 };
 use serde::{Deserialize, Serialize};
 
@@ -480,7 +480,31 @@ const PREFLIGHT_PROBES: [(&str, &[&str]); 4] = [
 /// under the fixed child environment. A toolchain that cannot run a check
 /// would otherwise make baseline and candidate fail identically and yield a
 /// meaningless clean diff.
-pub fn preflight_toolchain(args: &ForgeExecutorArgs) -> Result<(), ForgeExecutorError> {
+pub fn preflight_toolchain(
+    args: &ForgeExecutorArgs,
+    fixture: &Path,
+) -> Result<(), ForgeExecutorError> {
+    // A Python fixture is admitted against the same explicit toolchain
+    // directory as Cargo: `python3.14` and `ruff` must be executable regular
+    // files there. No PATH or default-interpreter fallback.
+    if !CargoAdapter::detect(fixture) && PythonAdapter::detect(fixture) {
+        for tool in ["python3.14", "ruff"] {
+            let path = args.toolchain_bin.join(tool);
+            let metadata = std::fs::metadata(&path)
+                .map_err(|_| toolchain_unavailable(format!("{tool} not found in toolchain bin")))?;
+            if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+                return Err(toolchain_unavailable(format!(
+                    "{tool} is not an executable regular file"
+                )));
+            }
+        }
+        let probes: [(&str, &[&str]); 2] =
+            [("python3.14", &["--version"]), ("ruff", &["--version"])];
+        for (tool, probe_args) in probes {
+            probe_tool(args, tool, probe_args)?;
+        }
+        return Ok(());
+    }
     for tool in ["cargo", "rustc"] {
         let path = args.toolchain_bin.join(tool);
         let metadata = std::fs::metadata(&path)
@@ -492,36 +516,48 @@ pub fn preflight_toolchain(args: &ForgeExecutorArgs) -> Result<(), ForgeExecutor
         }
     }
     for (tool, probe_args) in PREFLIGHT_PROBES {
-        let path = args.toolchain_bin.join(tool);
-        let label = format!("{tool} {}", probe_args.join(" "));
-        let mut child = std::process::Command::new(&path)
-            .args(probe_args)
-            .env_clear()
-            .envs(child_environment(args))
-            .current_dir(&args.scratch_root)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|error| toolchain_unavailable(format!("{label} cannot start: {error}")))?;
-        let deadline = std::time::Instant::now() + PREFLIGHT_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(toolchain_unavailable(format!("{label} timed out")));
-                }
-                Err(error) => return Err(toolchain_unavailable(format!("{label}: {error}"))),
+        probe_tool(args, tool, probe_args)?;
+    }
+    Ok(())
+}
+
+/// Run one preflight probe under the fixed child environment, bounded by
+/// [`PREFLIGHT_TIMEOUT`]. Shared by the Cargo and Python admissions so both
+/// languages are held to the same "the tool can actually run" bar.
+fn probe_tool(
+    args: &ForgeExecutorArgs,
+    tool: &str,
+    probe_args: &[&str],
+) -> Result<(), ForgeExecutorError> {
+    let path = args.toolchain_bin.join(tool);
+    let label = format!("{tool} {}", probe_args.join(" "));
+    let mut child = std::process::Command::new(&path)
+        .args(probe_args)
+        .env_clear()
+        .envs(child_environment(args))
+        .current_dir(&args.scratch_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| toolchain_unavailable(format!("{label} cannot start: {error}")))?;
+    let deadline = std::time::Instant::now() + PREFLIGHT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-        };
-        if !status.success() {
-            return Err(toolchain_unavailable(format!("{label} exited {status}")));
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(toolchain_unavailable(format!("{label} timed out")));
+            }
+            Err(error) => return Err(toolchain_unavailable(format!("{label}: {error}"))),
         }
+    };
+    if !status.success() {
+        return Err(toolchain_unavailable(format!("{label} exited {status}")));
     }
     Ok(())
 }
@@ -546,16 +582,81 @@ fn executor_backend(config: &ForgeConfig) -> HostBackend {
     HostBackend::new_socket_free(config)
 }
 
+/// One adapter chosen for a fixture, so `PairedExperimentRunner` can run
+/// either language through the same `ProjectAdapter` call sites.
+///
+/// Selection is by the fixture's own manifest (`Cargo.toml` / `pyproject.toml`)
+/// and is never caller-selectable. Both variants are already-qualified owners
+/// in `forge-engine`; this enum only removes the hard-wire, it adds no new
+/// check semantics.
+enum SelectedAdapter {
+    Cargo(CargoAdapter),
+    Python(PythonAdapter),
+}
+
+impl ProjectAdapter for SelectedAdapter {
+    fn detect(workspace: &Path) -> bool {
+        CargoAdapter::detect(workspace) || PythonAdapter::detect(workspace)
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Cargo(adapter) => adapter.name(),
+            Self::Python(adapter) => adapter.name(),
+        }
+    }
+
+    fn check_commands(&self, config: &ForgeConfig) -> Vec<forge_engine::CheckCommand> {
+        match self {
+            Self::Cargo(adapter) => adapter.check_commands(config),
+            Self::Python(adapter) => adapter.check_commands(config),
+        }
+    }
+
+    fn parse_check_output(
+        &self,
+        cmd: &forge_engine::CheckCommand,
+        stdout: &str,
+        stderr: &str,
+        exit_code: i32,
+    ) -> forge_engine::ParsedCheckOutput {
+        match self {
+            Self::Cargo(adapter) => adapter.parse_check_output(cmd, stdout, stderr, exit_code),
+            Self::Python(adapter) => adapter.parse_check_output(cmd, stdout, stderr, exit_code),
+        }
+    }
+}
+
+/// Select the adapter for a fixture. A Cargo fixture wins if both manifests
+/// exist (a Rust workspace may vendor Python); a Python fixture is admitted
+/// only when its tools are present in the same explicit toolchain directory
+/// the Cargo tools come from. No PATH or default-interpreter fallback.
+fn select_adapter(
+    fixture: &Path,
+    toolchain_bin: &Path,
+) -> Result<SelectedAdapter, ForgeExecutorError> {
+    if CargoAdapter::detect(fixture) {
+        return Ok(SelectedAdapter::Cargo(CargoAdapter));
+    }
+    if PythonAdapter::detect(fixture) {
+        let adapter = PythonAdapter::new_socket_free(
+            toolchain_bin.join("python3.14"),
+            toolchain_bin.join("ruff"),
+        )
+        .map_err(|error| toolchain_unavailable(format!("python adapter refused: {error}")))?;
+        return Ok(SelectedAdapter::Python(adapter));
+    }
+    Err(ForgeExecutorError::UnsupportedFixture)
+}
+
 async fn run_experiment(
     fixture: &Path,
+    toolchain_bin: &Path,
     patch: &StructuredPatch,
 ) -> Result<forge_engine::ExperimentResult, ForgeExecutorError> {
     let config = executor_forge_config();
-    if !CargoAdapter::detect(fixture) {
-        return Err(ForgeExecutorError::UnsupportedFixture);
-    }
+    let adapter = select_adapter(fixture, toolchain_bin)?;
     let backend = executor_backend(&config);
-    let adapter = CargoAdapter;
     let runner = PairedExperimentRunner::new(&backend, &adapter, &config);
     runner
         .run(fixture, patch, &ExperimentConfig::default())
@@ -583,7 +684,7 @@ pub async fn execute_with_writer(
     writer: &ResultWriter,
 ) -> Result<ForgeExecutorResultV1, ForgeExecutorError> {
     let (intent, fixture) = load_intent(&args.staged_input_root)?;
-    preflight_toolchain(args)?;
+    preflight_toolchain(args, &fixture)?;
     // The reserved file is the single-execution fence; its content stays empty
     // (read back as `terminal_unknown`) until the atomic publish below.
     drop(reserve_result(&args.scratch_root)?);
@@ -600,7 +701,7 @@ pub async fn execute_with_writer(
         candidate_checks_ran: None,
         error_kind: None,
     };
-    match run_experiment(&fixture, &intent.patch).await {
+    match run_experiment(&fixture, &args.toolchain_bin, &intent.patch).await {
         Ok(experiment) => {
             let baseline_ran = side_checks_ran(&experiment.trials, TrialSide::Baseline);
             let candidate_ran = side_checks_ran(&experiment.trials, TrialSide::Patched);

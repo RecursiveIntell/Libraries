@@ -48,6 +48,29 @@ impl PythonAdapter {
     /// Admit explicit tooling only. No PATH/default/older-interpreter fallback.
     pub async fn new(python: PathBuf, ruff: PathBuf) -> ForgeResult<Self> {
         let version = probe(&python, &["--version"]).await?;
+        let ruff_version = probe(&ruff, &["--version"]).await?;
+        Self::from_versions(python, ruff, version, ruff_version)
+    }
+
+    /// Socket-free sibling of [`Self::new`] for callers that run without
+    /// tokio's process/IO driver — notably the contained `forge-executor`,
+    /// whose seccomp profile denies the socketpair that driver creates.
+    ///
+    /// Same admission law and same validation; the probe uses `std::process`
+    /// under a bounded wait. Child execution still goes through the caller's
+    /// `ExecutionBackend`, exactly as for the async constructor.
+    pub fn new_socket_free(python: PathBuf, ruff: PathBuf) -> ForgeResult<Self> {
+        let version = probe_blocking(&python, &["--version"])?;
+        let ruff_version = probe_blocking(&ruff, &["--version"])?;
+        Self::from_versions(python, ruff, version, ruff_version)
+    }
+
+    fn from_versions(
+        python: PathBuf,
+        ruff: PathBuf,
+        version: String,
+        ruff_version: String,
+    ) -> ForgeResult<Self> {
         let numbers: Vec<_> = version
             .strip_prefix("Python ")
             .ok_or_else(|| ForgeError::Config("not a Python version response".into()))?
@@ -63,7 +86,6 @@ impl PythonAdapter {
         {
             return Err(ForgeError::Config("Python 3.14 or newer required".into()));
         }
-        let ruff_version = probe(&ruff, &["--version"]).await?;
         if !ruff_version.starts_with("ruff ") {
             return Err(ForgeError::Config("not a Ruff version response".into()));
         }
@@ -74,6 +96,63 @@ impl PythonAdapter {
             ruff_version,
         })
     }
+}
+
+/// `std::process` version probe with the same admission checks and a bounded
+/// wait, for socket-free (seccomp-contained) callers.
+fn probe_blocking(executable: &Path, args: &[&str]) -> ForgeResult<String> {
+    use std::os::unix::fs::PermissionsExt;
+    if !executable.is_absolute() || !executable.is_file() {
+        return Err(ForgeError::Config(
+            "Python adapter requires explicit absolute tool paths".into(),
+        ));
+    }
+    if std::fs::metadata(executable)
+        .map(|meta| meta.permissions().mode() & 0o111 == 0)
+        .unwrap_or(true)
+    {
+        return Err(ForgeError::Config(
+            "Python adapter tool is not executable".into(),
+        ));
+    }
+    let mut child = std::process::Command::new(executable)
+        .args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| ForgeError::Config("tool version probe failed to start".into()))?;
+    let stdout = child.stdout.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ForgeError::Config("tool version probe timed out".into()));
+            }
+            Err(_) => return Err(ForgeError::Config("tool version probe failed".into())),
+        }
+    };
+    if !status.success() {
+        return Err(ForgeError::Config(
+            "Python adapter tool version probe failed".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    if let Some(mut out) = stdout {
+        use std::io::Read;
+        out.read_to_end(&mut bytes)
+            .map_err(|_| ForgeError::Config("tool version probe output unreadable".into()))?;
+    }
+    String::from_utf8(bytes)
+        .map(|value| value.trim().to_string())
+        .map_err(|_| ForgeError::Config("non-UTF8 tool version refused".into()))
 }
 
 // Candidate imports occur only after the floor guard. unittest's discovered
