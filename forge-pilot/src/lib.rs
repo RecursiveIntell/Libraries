@@ -10,6 +10,7 @@ pub mod act;
 pub mod bootstrap;
 pub mod bootstrap_source;
 pub mod bundle_builder;
+pub mod campaign;
 pub mod cli;
 pub mod config;
 pub mod decide;
