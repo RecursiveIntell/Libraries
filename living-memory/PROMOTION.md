@@ -78,6 +78,13 @@ promotion row:
 - the candidate must have a stored evidence bundle with a deterministic assessment showing
   adequate reproducibility, strong isolation, clean contradiction state, and non-insufficient
   sample support,
+- that bundle's retained executions must back the assessment: at least one distinct completed
+  trial (trial identity is `trial_id`; copies count once), a recorded valid pair-comparability
+  verdict, and every trial-cited receipt id carried by the bundle,
+- every `StoreRow` raw-artifact receipt must resolve to a stored `tool_receipts` row (other
+  tables cannot be resolved here and are refused),
+- when the operator sets `lab.promotion_max_evidence_age_secs`, the latest bundle must be no
+  older than that (default: unset, no age requirement — the contract defines no TTL),
 - CEA drift is checked against the latest promoted fingerprint when both sides have coverage.
 
 Still deferred:

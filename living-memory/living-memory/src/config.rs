@@ -131,6 +131,11 @@ pub struct LabConfig {
     pub promotion_min_suite_pass_rate: f64,
     #[serde(default = "default_min_improvement")]
     pub promotion_min_weighted_improvement: f64,
+    /// Operator-owned maximum age (seconds) of the latest evidence bundle at
+    /// promotion time. `None` (default) applies no freshness requirement; the
+    /// contract defines no TTL, so none is assumed.
+    #[serde(default)]
+    pub promotion_max_evidence_age_secs: Option<u64>,
     #[serde(default)]
     pub archive: ArchiveConfig,
     #[serde(default)]
@@ -413,6 +418,7 @@ impl Default for LabConfig {
             eval_parallelism: default_eval_parallelism(),
             promotion_min_suite_pass_rate: default_min_pass_rate(),
             promotion_min_weighted_improvement: default_min_improvement(),
+            promotion_max_evidence_age_secs: None,
             archive: ArchiveConfig::default(),
             allow_raw_spec: false,
         }
