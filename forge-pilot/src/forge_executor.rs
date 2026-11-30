@@ -625,6 +625,16 @@ impl ProjectAdapter for SelectedAdapter {
             Self::Python(adapter) => adapter.parse_check_output(cmd, stdout, stderr, exit_code),
         }
     }
+
+    fn toolchain_provenance(
+        &self,
+        workspace: &Path,
+    ) -> Option<forge_engine::ToolchainProvenanceV1> {
+        match self {
+            Self::Cargo(adapter) => adapter.toolchain_provenance(workspace),
+            Self::Python(adapter) => adapter.toolchain_provenance(workspace),
+        }
+    }
 }
 
 /// Select the adapter for a fixture. A Cargo fixture wins if both manifests
@@ -761,6 +771,29 @@ pub async fn execute_with_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P7 S4: the executor's adapter enum forwards toolchain provenance; a
+    /// missing forward would silently drop the Python record.
+    #[test]
+    fn selected_adapter_forwards_toolchain_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), b"[project]\nname='p'\n").unwrap();
+        assert!(SelectedAdapter::Cargo(CargoAdapter)
+            .toolchain_provenance(dir.path())
+            .is_none());
+        let tool = |key: &str| {
+            let path = PathBuf::from(std::env::var_os(key).unwrap_or_default());
+            assert!(path.is_absolute() && path.is_file(), "missing {key}");
+            path
+        };
+        let python =
+            PythonAdapter::new_socket_free(tool("FORGE_TEST_PYTHON"), tool("FORGE_TEST_RUFF"))
+                .unwrap();
+        let expected = python.toolchain_provenance(dir.path());
+        let forwarded = SelectedAdapter::Python(python).toolchain_provenance(dir.path());
+        assert!(forwarded.is_some());
+        assert_eq!(forwarded, expected);
+    }
     use forge_engine::{CacheMode, CommandOutput, ExecutionBackendKind, ParsedCheckOutput};
 
     fn parsed(kind: CheckKind) -> ParsedCheckOutput {

@@ -17,6 +17,15 @@ pub trait ProjectAdapter: Send + Sync {
         stderr: &str,
         exit_code: i32,
     ) -> ParsedCheckOutput;
+    /// Versioned toolchain identity for adapters the Rust `BaselineDescriptor`
+    /// cannot describe. `None` (the default) keeps the descriptor's
+    /// rustc/cargo fields as the toolchain identity.
+    fn toolchain_provenance(
+        &self,
+        _workspace: &Path,
+    ) -> Option<crate::baseline::ToolchainProvenanceV1> {
+        None
+    }
 }
 
 /// Cargo adapter — for Rust projects.

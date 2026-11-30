@@ -180,6 +180,16 @@ impl ProjectAdapter for PythonAdapter {
     fn name(&self) -> &str {
         "python-3.14-development-checks"
     }
+    fn toolchain_provenance(
+        &self,
+        workspace: &Path,
+    ) -> Option<crate::baseline::ToolchainProvenanceV1> {
+        Some(crate::baseline::ToolchainProvenanceV1::python(
+            &self.python_version,
+            &self.ruff_version,
+            workspace,
+        ))
+    }
     fn check_commands(&self, _: &ForgeConfig) -> Vec<CheckCommand> {
         let ruff = self.ruff.to_string_lossy().into_owned();
         vec![

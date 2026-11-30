@@ -210,6 +210,9 @@ async fn repeated_pairs_execute_every_side_in_fresh_workspaces() {
         "{:?}",
         result.pair_comparability
     );
+    // P7 S4: a Rust run carries no separate toolchain record; the Rust
+    // descriptor stays the toolchain identity.
+    assert!(result.toolchain_provenance.is_none());
     let encoded = serde_json::to_string(&result.trials).unwrap();
     let decoded: Vec<forge_engine::TrialRecord> = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded.len(), 6);

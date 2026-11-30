@@ -122,13 +122,23 @@ pub fn build_bundle_from_patch(input: PatchBundleInput<'_>) -> ExperimentEvidenc
     let bundle_id = Uuid::new_v4().to_string();
     let attempt_id = AttemptId::generate();
     let result = input.experiment_result;
-    let receipt_payload = serde_json::json!({
+    let mut receipt_value = serde_json::json!({
         "run_id": result.run_id, "diff": result.diff, "patch_hash": result.patch_hash,
         "baseline": result.baseline_descriptor, "trials": result.trials,
         "pair_comparability": result.pair_comparability,
         "source_hash": result.source_hash, "command_plan": result.command_plan,
-    })
-    .to_string();
+    });
+    // Versioned toolchain record, emitted only when the adapter supplied one,
+    // so receipts for Rust runs keep their exact existing shape.
+    if let (Some(provenance), Some(object)) =
+        (&result.toolchain_provenance, receipt_value.as_object_mut())
+    {
+        object.insert(
+            "toolchain_provenance".into(),
+            serde_json::to_value(provenance).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    let receipt_payload = receipt_value.to_string();
     let mut warnings = input.known_threats.clone();
     warnings.push("raw component-check observations only; score fields unavailable (zero), not calibrated confidence or independent acceptance".into());
     if matches!(input.plan, PlanKind::PairedPatch { description, .. }

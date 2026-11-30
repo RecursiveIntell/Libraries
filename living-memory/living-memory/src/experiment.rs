@@ -428,6 +428,9 @@ pub struct ExperimentResult {
     pub source_hash: String,
     pub command_plan: serde_json::Value,
     pub pair_comparability: crate::lab::evidence::PairComparability,
+    /// Versioned toolchain identity when the adapter supplies one (Python);
+    /// `None` when the Rust `baseline_descriptor` is the toolchain identity.
+    pub toolchain_provenance: Option<crate::baseline::ToolchainProvenanceV1>,
     pub trials: Vec<TrialRecord>,
     pub completed_at: String,
 }
@@ -565,6 +568,7 @@ impl<'a> PairedExperimentRunner<'a> {
         let mut baseline_results = Vec::new();
         let mut patched_results = Vec::new();
         let mut descriptors = Vec::new();
+        let mut provenances = Vec::new();
         let mut diffs = Vec::new();
         let mut retained = Vec::new();
 
@@ -588,6 +592,8 @@ impl<'a> PairedExperimentRunner<'a> {
                         crate::baseline::capture_baseline_provenance(&workspace.host_path).await?;
                     let fingerprint = descriptor.fingerprint();
                     descriptors.push(descriptor);
+                    // Captured from the staged side before any patch is applied.
+                    provenances.push(self.adapter.toolchain_provenance(&workspace.host_path));
                     if side == TrialSide::Patched {
                         crate::runtime::patch::apply::apply_patch(patch, &workspace.host_path)?;
                     }
@@ -647,13 +653,10 @@ impl<'a> PairedExperimentRunner<'a> {
         {
             violations.push("baseline environment/provenance fingerprint drift".into());
         }
-        if baseline_descriptor.rustc_version.is_empty()
-            || baseline_descriptor.cargo_version.is_empty()
-            || baseline_descriptor.rustc_version == "unknown"
-            || baseline_descriptor.cargo_version == "unknown"
-        {
-            violations.push("toolchain provenance unavailable".into());
-        }
+        violations.extend(crate::baseline::toolchain_identity_violations(
+            &baseline_descriptor,
+            &provenances,
+        ));
         let mut diff = diffs[0].clone();
         for next in diffs.iter().skip(1) {
             diff.effects.extend(next.effects.clone());
@@ -701,6 +704,7 @@ impl<'a> PairedExperimentRunner<'a> {
                 valid: violations.is_empty(),
                 violations,
             },
+            toolchain_provenance: provenances[0].clone(),
             trials: all_trials,
             completed_at: chrono::Utc::now().to_rfc3339(),
         })

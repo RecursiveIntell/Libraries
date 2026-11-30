@@ -79,8 +79,9 @@ pub use cea::{
 
 // Baseline types
 pub use baseline::{
-    capture_baseline_provenance, BaselineDescriptor, BaselineSourceKind, ComparabilityPolicy,
-    WorkspacePolicy,
+    capture_baseline_provenance, toolchain_identity_violations, BaselineDescriptor,
+    BaselineSourceKind, ComparabilityPolicy, ToolchainEcosystemV1, ToolchainProvenanceV1,
+    WorkspacePolicy, TOOLCHAIN_PROVENANCE_SCHEMA_V1,
 };
 
 // Experiment types
