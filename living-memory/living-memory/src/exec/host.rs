@@ -12,7 +12,9 @@ pub fn is_env_allowed(key: &str) -> bool {
     check_runner::is_env_allowed(key)
 }
 
-/// HostBackend — runs commands via tokio::process::Command with kill_on_drop.
+/// HostBackend — runs commands via tokio::process::Command with kill_on_drop,
+/// or (via [`HostBackend::new_socket_free`]) via `std::process` with a blocking,
+/// signal-free wait that creates no socket.
 pub struct HostBackend {
     inner: check_runner::HostBackend,
 }
@@ -22,6 +24,25 @@ impl HostBackend {
         Self {
             inner: check_runner::HostBackend::new(&crate::exec::backend::runner_config(config)),
         }
+    }
+
+    /// Host backend on the socket-free command path (no tokio process or
+    /// signal driver, no socket syscall). Same environment, working
+    /// directory, output capture, process-group kill and cancellation
+    /// semantics as [`HostBackend::new`]. Never selected by
+    /// [`select_backend`](crate::exec::select_backend); callers opt in
+    /// explicitly in code (the R03 Forge executor does).
+    pub fn new_socket_free(config: &ForgeConfig) -> Self {
+        Self {
+            inner: check_runner::HostBackend::new_socket_free(
+                &crate::exec::backend::runner_config(config),
+            ),
+        }
+    }
+
+    /// Whether this backend uses the socket-free command path.
+    pub fn is_socket_free(&self) -> bool {
+        self.inner.is_socket_free()
     }
 }
 

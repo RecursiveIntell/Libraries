@@ -28,3 +28,6 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+# R03 C3: test-only no-socket seccomp witness (system libseccomp via pkg-config).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libseccomp = "0.4"

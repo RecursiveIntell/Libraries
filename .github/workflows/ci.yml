@@ -118,10 +118,13 @@ jobs:
           echo "FORGE_TEST_RUFF=$(command -v ruff)" >> "$GITHUB_ENV"
       - name: Workspace ${{ matrix.workspace }}
         run: |
+          # check-runner's Linux test-only no-socket seccomp witness links
+          # the system libseccomp (root and Primitives both build it).
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libseccomp-dev pkg-config
           if [ "${{ matrix.workspace }}" = "root" ]; then
             # The root workspace includes Tauri crates whose GTK stack is
             # discovered through pkg-config on Ubuntu runners.
-            sudo apt-get update
             sudo apt-get install --no-install-recommends -y \
               build-essential \
               libssl-dev \

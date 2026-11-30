@@ -577,6 +577,13 @@ impl<'a> PairedExperimentRunner<'a> {
                             "staged source differs from frozen input".into(),
                         ));
                     }
+                    // The caller's source must still be the frozen input before
+                    // this side can dispatch; otherwise the result is stale.
+                    if workspace_digest(fixture_path)? != source_hash {
+                        return Err(ForgeError::Fixture(
+                            "source changed after freeze; refusing stale execution".into(),
+                        ));
+                    }
                     let descriptor =
                         crate::baseline::capture_baseline_provenance(&workspace.host_path).await?;
                     let fingerprint = descriptor.fingerprint();
@@ -610,7 +617,7 @@ impl<'a> PairedExperimentRunner<'a> {
                                 .count(),
                             reason: error.to_string(),
                             trials: all_trials,
-                        })
+                        });
                     }
                 }
             }

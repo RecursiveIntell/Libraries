@@ -126,9 +126,11 @@ async fn approval_required_for_side_effect() -> Result<(), Box<dyn std::error::E
     let no_approval = adapter.evaluate_policy(&policy, &case, &plan, &[], false, false);
     assert!(no_approval.approval_required);
     assert!(!no_approval.approval_satisfied);
+    // R03: paired-patch human review is owned by the native Forge approval
+    // lane; the policy names that lane instead of asking for a static record.
     assert!(no_approval
         .reasons
-        .contains(&"human approval is required before execution".into()));
+        .contains(&"paired-patch human review requires the native Forge approval lane".into()));
 
     let succeeded_attempt = adapter.completed_attempt(
         &case,
@@ -182,9 +184,28 @@ async fn approval_required_for_side_effect() -> Result<(), Box<dyn std::error::E
         "reviewed paired patch side effect",
     );
     approval.validate()?;
-    let approved = adapter.evaluate_policy(&policy, &case, &plan, &[approval], false, false);
-    assert!(approved.approval_required);
-    assert!(approved.approval_satisfied);
+    // A well-formed, exactly scoped static record still cannot satisfy
+    // paired-patch human review (R03): it is a policy input, not signed
+    // operator identity or one-shot state.
+    let with_record = adapter.evaluate_policy(&policy, &case, &plan, &[approval], false, false);
+    assert!(with_record.approval_required);
+    assert!(!with_record.approval_satisfied);
+    let still_blocked = adapter.adjudicate_case(
+        &case,
+        &plan,
+        &succeeded_attempt,
+        &control_receipt,
+        &with_record,
+        &calibration,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(
+        still_blocked.disposition,
+        governance_stack::VerificationDisposition::PendingApproval
+    );
+    assert!(!still_blocked.promotion_decision.promotable);
 
     let root = temp_root("phase-06-side-effect-approval");
     let repo = root.join("repo");

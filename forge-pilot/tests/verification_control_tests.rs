@@ -232,7 +232,7 @@ async fn full_loop_requires_approval_when_policy_demands_it() {
 }
 
 #[tokio::test]
-async fn full_loop_accepts_scoped_approval_record() {
+async fn full_loop_rejects_approval_for_different_case_and_plan_ids() {
     let (_dir, mut config, candidate) = preview_first_candidate().await;
     let method = plan_method(&candidate.plan);
     let policy_version = "policy-approval-granted";
@@ -255,15 +255,15 @@ async fn full_loop_accepts_scoped_approval_record() {
     }];
     config.approval_records = vec![ApprovalRecord::new(
         policy_version,
-        None,
-        None,
+        Some(stack_ids::VerificationCaseId::new("stale-case-id")),
+        Some(stack_ids::CheckPlanId::new("stale-plan-id")),
         ApprovalScope {
             namespace: config.scope.namespace.clone(),
-            target_key: None,
-            method: None,
-            promotion_class: None,
-            expires_at: None,
-            reusable: true,
+            target_key: Some(candidate.stable_key.clone()),
+            method: Some(method),
+            promotion_class: Some(verification_control::PromotionClass::P2),
+            expires_at: Some("2030-03-12T00:00:00Z".into()),
+            reusable: false,
         },
         "operator",
         "2026-03-12T00:00:00Z",
@@ -288,13 +288,13 @@ async fn full_loop_accepts_scoped_approval_record() {
 
     let iteration = &report.iterations[0];
     assert!(
-        iteration
+        !iteration
             .policy_decision
             .as_ref()
             .unwrap()
             .approval_satisfied
     );
-    assert!(!matches!(
+    assert!(matches!(
         iteration.verification_attempt.as_ref().unwrap().state,
         VerificationAttemptState::Blocked
     ));

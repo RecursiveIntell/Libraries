@@ -538,6 +538,14 @@ impl LoopRunner {
                 // reason), not Succeeded. Reuses the existing permit veto lane —
                 // no new architecture, no new evidence schema.
                 Err(verification_policy::PermitIssuanceError::AutonomyDenied)
+            } else if matches!(selected.plan, crate::act::PlanKind::PairedPatch { .. }) {
+                // R03: paired-patch execution belongs to the native Forge lane
+                // only. Never mint an in-process permit for it, on every
+                // `LoopRunner` entrypoint (CLI `run`, TUI, pilot-bridge
+                // `evaluate`). Same permit veto lane as observation-only, so
+                // the attempt is recorded as Blocked and `execute_plan` is
+                // never reached.
+                Err(verification_policy::PermitIssuanceError::ApprovalRequired)
             } else {
                 policy_decision.issue_execution_permit(
                     &verification_case,

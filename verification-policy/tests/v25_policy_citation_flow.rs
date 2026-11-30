@@ -191,15 +191,15 @@ fn approval_records_influence_admission_requirement() {
     };
     let approval = ApprovalRecord::new(
         "policy-25",
-        None,
-        None,
+        Some(case.case_id.clone()),
+        Some(plan.plan_id.clone()),
         ApprovalScope {
             namespace: "demo".into(),
             target_key: Some(case.region.target_key.clone()),
             method: Some(CheckMethod::ExactBoundedOracle),
             promotion_class: Some(PromotionClass::P2),
-            expires_at: None,
-            reusable: true,
+            expires_at: Some("2026-03-16T00:30:00Z".into()),
+            reusable: false,
         },
         "operator",
         "2026-03-16T00:00:00Z",

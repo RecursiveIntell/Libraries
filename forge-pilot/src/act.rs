@@ -4,19 +4,14 @@
 //! paired-patch experiment) and produces an evidence bundle for the
 //! canonical Forge export path.
 
-use crate::bundle_builder::{
-    build_bundle_from_oracle, build_bundle_from_patch, OracleBundleInput, PatchBundleInput,
-};
+use crate::bundle_builder::{build_bundle_from_oracle, OracleBundleInput};
 use crate::config::LoopConfig;
 use crate::error::PilotError;
 use crate::observe::Observation;
 use forge_engine::lab::evidence::{
     RefutationArtifact, RefutationArtifactOutcome, RefutationArtifactType,
 };
-use forge_engine::{
-    select_backend, CargoAdapter, ExperimentConfig, ExperimentEvidenceBundle,
-    PairedExperimentRunner, ProjectAdapter, StructuredPatch,
-};
+use forge_engine::{ExperimentConfig, ExperimentEvidenceBundle, StructuredPatch};
 use kernel_oracles::{
     evaluate_causal_refuter, evaluate_conservative, evaluate_delta_parity, evaluate_exact_bounded,
     evaluate_minimal_perturbation, evaluate_temporal_replay, DeltaParityAssessment,
@@ -25,7 +20,6 @@ use kernel_oracles::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use stack_ids::{ClaimVersionId, OracleSliceId};
-use std::path::Path;
 use verification_policy::ExecutionPermit;
 
 /// An advisory-only plan that produces no promotable evidence.
@@ -254,22 +248,14 @@ pub async fn execute_plan(
         | PlanKind::OracleMinimalPerturbation { .. } => {
             execute_oracle_plan(observation, target_key, plan, config).await
         }
-        PlanKind::PairedPatch {
-            fixture_path,
-            patch,
-            experiment_config,
-            ..
-        } => {
-            execute_patch_plan(
-                observation,
-                target_key,
-                plan,
-                fixture_path,
-                patch,
-                experiment_config,
-                config,
-            )
-            .await
+        PlanKind::PairedPatch { .. } => {
+            // R03: in-library paired-patch execution would select a
+            // host/docker/podman backend outside the native sandbox. The only
+            // admitted path is the native Forge lane (signed witness, durable
+            // one-shot permit, bwrap launch of `forge-executor`). Refuse here,
+            // before backend selection or any filesystem effect. No flag,
+            // config field or feature re-enables this path.
+            Err(PilotError::PairedPatchRequiresForgeExecutor)
         }
         PlanKind::AdvisoryOnlyVerificationPlan(_) => Err(PilotError::Other(
             "advisory-only plans cannot consume execution permits".into(),
@@ -402,58 +388,5 @@ async fn execute_oracle_plan(
         patch_execution: None,
         advisory_only: false,
         outcome_signature,
-    })
-}
-
-async fn execute_patch_plan(
-    observation: &Observation,
-    target_key: &str,
-    plan: &PlanKind,
-    fixture_path: &str,
-    patch: &StructuredPatch,
-    experiment_config: &ExperimentConfig,
-    config: &LoopConfig,
-) -> Result<ActionOutcome, PilotError> {
-    let backend = select_backend(&config.forge_config)?;
-    let fixture = Path::new(fixture_path);
-    if !CargoAdapter::detect(fixture) {
-        return Err(PilotError::UnsupportedPatchFixture {
-            fixture_path: fixture_path.to_string(),
-        });
-    }
-    let adapter = CargoAdapter;
-    let runner = PairedExperimentRunner::new(backend.as_ref(), &adapter, &config.forge_config);
-    let experiment_result = runner.run(fixture, patch, experiment_config).await?;
-    let bundle = build_bundle_from_patch(PatchBundleInput {
-        plan,
-        target_key,
-        trace_id: observation
-            .batch
-            .as_ref()
-            .and_then(|batch| batch.trace_ctx.as_ref().map(|ctx| ctx.trace_id.clone())),
-        scope_namespace: &observation.scope_key.namespace,
-        experiment_result: &experiment_result,
-        known_threats: observation
-            .degradations
-            .iter()
-            .map(|degradation| degradation.kind.clone())
-            .collect(),
-    });
-
-    Ok(ActionOutcome {
-        family: ActionFamily::PairedPatch,
-        plan: plan.clone(),
-        bundle: Some(bundle),
-        oracle_execution: None,
-        patch_execution: Some(PatchExecution {
-            run_id: experiment_result.run_id.clone(),
-            improvements: experiment_result.diff.improvements,
-            regressions: experiment_result.diff.regressions,
-        }),
-        advisory_only: false,
-        outcome_signature: format!(
-            "patch:improvements={} regressions={}",
-            experiment_result.diff.improvements, experiment_result.diff.regressions
-        ),
     })
 }

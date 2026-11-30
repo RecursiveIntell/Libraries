@@ -526,7 +526,8 @@ pub struct ApprovalRecord {
 
 impl ApprovalRecord {
     #[allow(clippy::too_many_arguments)]
-    /// Creates an approval record bound to a policy version, optional case, and optional plan.
+    /// Creates an approval record. Optional legacy identity fields are retained for decoding,
+    /// but `approval_matches` refuses records without exact case and plan identities for execution.
     pub fn new(
         policy_version: impl Into<String>,
         case_id: Option<stack_ids::VerificationCaseId>,
@@ -657,54 +658,54 @@ pub fn approval_matches(
     if approved_at > instant {
         return false;
     }
-    if let Some(expires_at) = &approval.scope.expires_at {
-        let Ok(expiry) = chrono::DateTime::parse_from_rfc3339(expires_at) else {
-            return false;
-        };
-        if expiry <= approved_at || instant >= expiry {
-            return false;
-        }
+    let Some(case_id) = approval.case_id.as_ref() else {
+        return false;
+    };
+    if case_id != &case.case_id {
+        return false;
     }
-    if approval
-        .case_id
-        .as_ref()
-        .is_some_and(|case_id| *case_id != case.case_id)
+    let Some(plan_id) = approval.plan_id.as_ref() else {
+        return false;
+    };
+    if plan_id != &plan.plan_id {
+        return false;
+    }
+    if approval.reviewed_artifact_refs.is_empty()
+        || approval
+            .reviewed_artifact_refs
+            .iter()
+            .any(|reference| reference.trim().is_empty())
     {
         return false;
     }
-    if approval
-        .plan_id
-        .as_ref()
-        .is_some_and(|plan_id| *plan_id != plan.plan_id)
-    {
+    let Some(expires_at) = approval.scope.expires_at.as_deref() else {
+        return false;
+    };
+    let Ok(expiry) = chrono::DateTime::parse_from_rfc3339(expires_at) else {
+        return false;
+    };
+    if expiry <= approved_at || instant >= expiry {
         return false;
     }
     if approval.scope.namespace != case.region.namespace {
         return false;
     }
-    if approval
-        .scope
-        .target_key
-        .as_ref()
-        .is_some_and(|target_key| target_key != &case.region.target_key)
-    {
+    let Some(target_key) = approval.scope.target_key.as_deref() else {
+        return false;
+    };
+    if target_key != case.region.target_key {
         return false;
     }
-    if approval
-        .scope
-        .method
-        .is_some_and(|method| method != plan.method)
-    {
+    let Some(method) = approval.scope.method else {
+        return false;
+    };
+    if method != plan.method {
         return false;
     }
-    if approval
-        .scope
-        .promotion_class
-        .is_some_and(|promotion_class| promotion_class != plan.promotion_class)
-    {
+    let Some(promotion_class) = approval.scope.promotion_class else {
         return false;
-    }
-    true
+    };
+    promotion_class == plan.promotion_class
 }
 
 /// Selects the newest policy snapshot that is effective for the requested timestamp.
@@ -776,12 +777,20 @@ pub fn evaluate_policy(
 
     let approval_required =
         rule.is_some_and(|rule| rule.approval_requirement == ApprovalRequirement::HumanReview);
+    // R03: a static `ApprovalRecord` is a serializable policy input, not
+    // signed operator identity or durable one-shot state. For paired-patch
+    // plans, human review is owned by the native Forge approval lane, so no
+    // record can satisfy it here.
+    let paired_patch_review = approval_required && plan.method == CheckMethod::PairedPatch;
     let approval_satisfied = !approval_required
-        || approvals.iter().any(|approval| {
-            approval.policy_version == snapshot.policy_version
-                && approval_matches(approval, case, plan, case.opened_at.as_str())
-        });
-    if approval_required && !approval_satisfied {
+        || (!paired_patch_review
+            && approvals.iter().any(|approval| {
+                approval.policy_version == snapshot.policy_version
+                    && approval_matches(approval, case, plan, case.opened_at.as_str())
+            }));
+    if paired_patch_review {
+        reasons.push("paired-patch human review requires the native Forge approval lane".into());
+    } else if approval_required && !approval_satisfied {
         reasons.push("human approval is required before execution".into());
     }
 
@@ -926,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_approval_can_satisfy_runtime_generated_case_ids() {
+    fn scoped_approval_can_satisfy_exact_runtime_case_and_plan_ids() {
         let case = VerificationCase::new(
             VerificationCaseClass::UnverifiedClaimVersion,
             CaseRegion {
@@ -975,20 +984,36 @@ mod tests {
         };
         let approval = ApprovalRecord::new(
             "policy-1",
-            None,
-            None,
+            Some(case.case_id.clone()),
+            Some(plan.plan_id.clone()),
             ApprovalScope {
                 namespace: "demo".into(),
                 target_key: Some("unverified:claim-v1".into()),
                 method: Some(CheckMethod::ExactBoundedOracle),
                 promotion_class: Some(PromotionClass::P2),
-                expires_at: None,
-                reusable: true,
+                expires_at: Some("2026-03-12T00:30:00Z".into()),
+                reusable: false,
             },
             "operator",
             "2026-03-12T00:00:00Z",
             vec!["claim-v1".into()],
             "reviewed exact oracle promotion",
+        );
+
+        let mut superseded_approval = approval.clone();
+        superseded_approval.policy_version = "policy-superseded".into();
+        let superseded_decision = evaluate_policy(
+            &policy,
+            &case,
+            &plan,
+            std::slice::from_ref(&superseded_approval),
+            false,
+            false,
+        );
+        assert!(!superseded_decision.approval_satisfied);
+        assert_eq!(
+            superseded_decision.issue_execution_permit(&case, &plan, &[superseded_approval]),
+            Err(PermitIssuanceError::ApprovalRequired)
         );
 
         let decision = evaluate_policy(

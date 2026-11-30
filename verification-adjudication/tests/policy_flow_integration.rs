@@ -122,15 +122,15 @@ fn build_policy(approval_requirement: ApprovalRequirement) -> PolicySnapshot {
 fn build_approval(case: &VerificationCase, plan: &CheckPlan) -> ApprovalRecord {
     ApprovalRecord::new(
         "policy-1",
-        None,
-        None,
+        Some(case.case_id.clone()),
+        Some(plan.plan_id.clone()),
         ApprovalScope {
             namespace: case.region.namespace.clone(),
             target_key: Some(case.region.target_key.clone()),
             method: Some(plan.method),
             promotion_class: Some(plan.promotion_class),
-            expires_at: None,
-            reusable: true,
+            expires_at: Some("2026-03-12T00:10:00Z".into()),
+            reusable: false,
         },
         "operator",
         // The policy is evaluated at case detection (00:00:00), so this

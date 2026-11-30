@@ -221,6 +221,13 @@ impl PolicyDecision {
             return Err(PermitIssuanceError::PlanNotPromotionCapable);
         }
 
+        // The policy decision is the single owner of whether approval is
+        // satisfied (including R03's rule that no static record satisfies
+        // paired-patch human review). Issuance must not re-decide it from the
+        // records; it only binds the matching record identity afterwards.
+        if self.approval_required && !self.approval_satisfied {
+            return Err(PermitIssuanceError::ApprovalRequired);
+        }
         let approval_record_id = if self.approval_required {
             Some(
                 approvals

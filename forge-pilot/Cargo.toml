@@ -9,6 +9,15 @@ license = "MIT"
 [lib]
 doctest = false
 
+# R03 Forge executor entry; launched only by the native runner inside bwrap.
+[[bin]]
+name = "forge-executor"
+path = "src/bin/forge_executor.rs"
+
+[[bin]]
+name = "forge-pilot"
+path = "src/main.rs"
+
 [features]
 # GOV-007: Default build includes core orchestration WITH governance crates.
 # The default execution surface includes constitutional/assurance/attestation
@@ -66,6 +75,11 @@ semantic-memory = { path = "../semantic-memory", features = ["testing"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 uuid = { workspace = true, features = ["v4"] }
+
+# R03 C3 W1: builds the seccomp filter the real forge-executor binary is run
+# under. Test-only; libseccomp is the system library (pkg-config), no network.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libseccomp = "0.4"
 
 # LIB-005: inherit workspace lint policy
 [lints]

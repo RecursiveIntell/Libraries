@@ -16,6 +16,7 @@ pub mod decide;
 pub mod error;
 pub mod export;
 pub mod fixture_map;
+pub mod forge_executor;
 #[cfg(feature = "governance")]
 pub mod governance_gate;
 pub mod history;

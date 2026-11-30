@@ -156,6 +156,11 @@ pub fn is_env_allowed(key: &str) -> bool {
 
 pub struct HostBackend {
     timeout_secs: u64,
+    /// When set, child processes are spawned and reaped with `std::process`
+    /// and a blocking, signal-free wait. No tokio process or signal driver is
+    /// used, so the path creates no socket (the signal driver's wake pipe is a
+    /// `socketpair`). See [`HostBackend::new_socket_free`].
+    socket_free: bool,
 }
 
 /// Ordinary process-group cleanup, not containment against setsid escapes.
@@ -178,7 +183,355 @@ impl HostBackend {
     pub fn new(config: &BackendConfig) -> Self {
         Self {
             timeout_secs: config.command_timeout_secs,
+            socket_free: false,
         }
+    }
+
+    /// Host backend whose command path creates no socket and needs neither the
+    /// tokio process driver nor the tokio signal driver.
+    ///
+    /// Environment, working directory, captured output, process-group kill on
+    /// timeout and on cancellation, and the `CommandOutput` / `RunnerError`
+    /// shapes are identical to [`HostBackend::new`]. The child is spawned with
+    /// `std::process::Command`, waited on a blocking thread (`spawn_blocking`)
+    /// and the timeout is a monotonic deadline polled with `try_wait`, so the
+    /// async runtime only needs a blocking pool (and a time driver is not
+    /// required by this path).
+    pub fn new_socket_free(config: &BackendConfig) -> Self {
+        Self {
+            timeout_secs: config.command_timeout_secs,
+            socket_free: true,
+        }
+    }
+
+    /// Whether this backend uses the socket-free command path.
+    pub fn is_socket_free(&self) -> bool {
+        self.socket_free
+    }
+}
+
+/// Build the host child command: cleared environment re-populated from the
+/// allow-list, fixed overrides, caller env, piped stdout/stderr and (on Unix)
+/// its own process group. Shared by the tokio and socket-free paths so the
+/// two cannot drift.
+fn host_command(
+    workspace: &Path,
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    command.current_dir(workspace);
+    command.env_clear();
+
+    for (key, value) in std::env::vars() {
+        if is_env_allowed(&key) {
+            command.env(&key, &value);
+        }
+    }
+
+    command.env("CARGO_TERM_COLOR", "never");
+    command.env("RUST_BACKTRACE", "0");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+}
+
+/// Resolve a bare program name the way `execvp` would in the child, so the
+/// socket-free path can spawn an absolute path.
+///
+/// Why: when a command sets `PATH` in the child environment and the program
+/// is a bare name, Rust's std cannot use `posix_spawn` (it must search the
+/// child's `PATH`, not ours) and falls back to fork/exec, which on Linux opens
+/// a `socketpair(AF_UNIX, SOCK_SEQPACKET)` for pidfd/exec-error reporting. A
+/// no-socket seccomp sandbox denies that. An absolute program keeps std on the
+/// `posix_spawn` path, which needs no socket.
+///
+/// Semantics mirror `execvp` against the child's effective `PATH`: entries in
+/// order, an empty entry means the child's working directory, relative entries
+/// are relative to it, the first executable regular file wins; if a match was
+/// found but none was executable the error is `EACCES`, else `ENOENT`. With
+/// no `PATH` in the child environment, or a program containing `/`, the
+/// program is returned unchanged (std already uses `posix_spawn` then).
+/// The name is resolved immediately before spawn; a concurrent PATH-directory
+/// mutation between resolution and spawn is out of scope (same as `execvp`).
+#[cfg(unix)]
+fn resolve_program_for_spawn(
+    program: &str,
+    workspace: &Path,
+    child_path: Option<&std::ffi::OsStr>,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(child_path) = child_path else {
+        return Ok(program.into());
+    };
+    if program.contains('/') {
+        return Ok(program.into());
+    }
+    let mut saw_unexecutable = false;
+    for entry in std::env::split_paths(child_path) {
+        let dir = if entry.as_os_str().is_empty() {
+            workspace.to_path_buf()
+        } else if entry.is_relative() {
+            workspace.join(entry)
+        } else {
+            entry
+        };
+        let candidate = dir.join(program);
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => {
+                if metadata.permissions().mode() & 0o111 != 0 {
+                    return Ok(candidate);
+                }
+                saw_unexecutable = true;
+            }
+            _ => {}
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(if saw_unexecutable {
+        libc_errno::EACCES
+    } else {
+        libc_errno::ENOENT
+    }))
+}
+
+/// The two errno values `execvp` reports for a failed PATH search.
+#[cfg(unix)]
+mod libc_errno {
+    pub const ENOENT: i32 = 2;
+    pub const EACCES: i32 = 13;
+}
+
+/// The `PATH` a child built by [`host_command`] will see, read back from the
+/// command itself so it cannot drift from the environment construction.
+#[cfg(unix)]
+fn child_path_of(command: &std::process::Command) -> Option<std::ffi::OsString> {
+    command
+        .get_envs()
+        .filter(|(key, _)| *key == "PATH")
+        .last()
+        .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+}
+
+/// Poll bounds for the signal-free wait. Latency of noticing exit,
+/// cancellation or the deadline is at most `MAX_POLL`.
+#[cfg(unix)]
+const MIN_POLL: Duration = Duration::from_millis(1);
+#[cfg(unix)]
+const MAX_POLL: Duration = Duration::from_millis(20);
+
+/// Group guard for the socket-free path. Dropping it while armed (future
+/// cancellation) kills the whole process group synchronously and tells the
+/// blocking waiter to stop.
+#[cfg(unix)]
+struct SocketFreeGroup {
+    pid: i32,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the supervisor once the leader is reaped; the group id may then
+    /// no longer be ours, so the guard must not signal it.
+    reaped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl Drop for SocketFreeGroup {
+    fn drop(&mut self) {
+        if self.armed && !self.reaped.load(std::sync::atomic::Ordering::SeqCst) {
+            self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            check_runner_sys::kill_process_group(self.pid);
+        }
+    }
+}
+
+enum SocketFreeOutcome {
+    Finished(std::process::Output),
+    TimedOut,
+    Cancelled,
+    WaitFailed(std::io::Error),
+}
+
+/// Blocking supervisor: reads both pipes on helper threads, polls `try_wait`
+/// against a deadline, and kills the process group on timeout or cancellation.
+/// Like `wait_with_output`, it finishes only when the leader has exited and
+/// both pipes have reached EOF.
+#[cfg(unix)]
+fn supervise_socket_free(
+    child: std::process::Child,
+    pid: i32,
+    deadline: Instant,
+    cancel: &std::sync::atomic::AtomicBool,
+    reaped: &std::sync::atomic::AtomicBool,
+) -> SocketFreeOutcome {
+    let outcome = supervise_loop(child, pid, deadline, cancel);
+    reaped.store(true, std::sync::atomic::Ordering::SeqCst);
+    outcome
+}
+
+#[cfg(unix)]
+fn supervise_loop(
+    mut child: std::process::Child,
+    pid: i32,
+    deadline: Instant,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> SocketFreeOutcome {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+
+    fn reader<R: Read + Send + 'static>(
+        pipe: Option<R>,
+    ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+        pipe.map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = pipe.read_to_end(&mut buffer);
+                buffer
+            })
+        })
+    }
+    let stdout = reader(child.stdout.take());
+    let stderr = reader(child.stderr.take());
+
+    let mut poll = MIN_POLL;
+    let mut status = None;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            check_runner_sys::kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return SocketFreeOutcome::Cancelled;
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exit)) => status = Some(exit),
+                Ok(None) => {}
+                Err(error) => {
+                    check_runner_sys::kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return SocketFreeOutcome::WaitFailed(error);
+                }
+            }
+        }
+        let done = |handle: &Option<std::thread::JoinHandle<Vec<u8>>>| match handle {
+            Some(handle) => handle.is_finished(),
+            None => true,
+        };
+        let readers_done = done(&stdout) && done(&stderr);
+        if let (Some(exit), true) = (status, readers_done) {
+            let collect = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| {
+                handle
+                    .map(|handle| handle.join().unwrap_or_default())
+                    .unwrap_or_default()
+            };
+            return SocketFreeOutcome::Finished(std::process::Output {
+                status: exit,
+                stdout: collect(stdout),
+                stderr: collect(stderr),
+            });
+        }
+        if Instant::now() >= deadline {
+            // Whole group, as in the tokio path; the leader may already have
+            // been reaped (descendants holding the pipes), so reap it only if
+            // still unreaped.
+            check_runner_sys::kill_process_group(pid);
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return SocketFreeOutcome::TimedOut;
+        }
+        std::thread::sleep(poll);
+        poll = (poll * 2).min(MAX_POLL);
+    }
+}
+
+impl HostBackend {
+    #[cfg(unix)]
+    async fn run_command_socket_free(
+        &self,
+        workspace: &Path,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        timeout: u64,
+    ) -> Result<CommandOutput, RunnerError> {
+        use std::os::unix::process::CommandExt;
+        let start = Instant::now();
+        let spawn_error = |error: std::io::Error| {
+            RunnerError::Other(format!("failed to spawn {program}: {error}"))
+        };
+        // Same environment construction as the tokio path; only the program
+        // is made absolute (argv[0] preserved) so std stays on posix_spawn.
+        let probe = host_command(workspace, program, args, env);
+        let resolved =
+            resolve_program_for_spawn(program, workspace, child_path_of(&probe).as_deref())
+                .map_err(spawn_error)?;
+        let mut command = host_command(workspace, &resolved, args, env);
+        command.arg0(program);
+        let child = command.spawn().map_err(spawn_error)?;
+        let pid = child.id() as i32;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Armed from the moment the child exists: dropping this future at any
+        // await point kills the whole group.
+        let reaped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut group = SocketFreeGroup {
+            pid,
+            cancel: cancel.clone(),
+            reaped: reaped.clone(),
+            armed: true,
+        };
+        let deadline = start + Duration::from_secs(timeout);
+        let supervisor = tokio::task::spawn_blocking(move || {
+            supervise_socket_free(child, pid, deadline, &cancel, &reaped)
+        });
+        let joined = supervisor.await;
+        // The supervisor has finished and reaped the leader; nothing is left
+        // for the guard to kill on a normal result.
+        group.armed = !matches!(&joined, Ok(SocketFreeOutcome::Finished(_)));
+
+        let duration_ms = start.elapsed().as_millis() as u64;
+        match joined {
+            Ok(SocketFreeOutcome::Finished(output)) => Ok(CommandOutput {
+                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                exit_code: output.status.code().unwrap_or(-1),
+                duration_ms,
+            }),
+            Ok(SocketFreeOutcome::WaitFailed(error)) => Err(RunnerError::Other(format!(
+                "command {program} failed: {error}"
+            ))),
+            Ok(SocketFreeOutcome::TimedOut) => Err(RunnerError::CommandTimeout {
+                command: format!("{program} {}", args.join(" ")),
+                timeout_secs: timeout,
+            }),
+            Ok(SocketFreeOutcome::Cancelled) | Err(_) => Err(RunnerError::Other(format!(
+                "command {program} failed: supervisor cancelled"
+            ))),
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn run_command_socket_free(
+        &self,
+        _workspace: &Path,
+        _program: &str,
+        _args: &[&str],
+        _env: &[(&str, &str)],
+        _timeout: u64,
+    ) -> Result<CommandOutput, RunnerError> {
+        Err(RunnerError::Other(
+            "socket-free host command path is unix-only".into(),
+        ))
     }
 }
 
@@ -206,29 +559,16 @@ impl ExecutionBackend for HostBackend {
             self.timeout_secs
         };
 
+        if self.socket_free {
+            return self
+                .run_command_socket_free(workspace, program, args, env, timeout)
+                .await;
+        }
+
         let start = Instant::now();
-        let mut command = tokio::process::Command::new(program);
-        command.args(args);
-        command.current_dir(workspace);
-        command.env_clear();
-
-        for (key, value) in std::env::vars() {
-            if is_env_allowed(&key) {
-                command.env(&key, &value);
-            }
-        }
-
-        command.env("CARGO_TERM_COLOR", "never");
-        command.env("RUST_BACKTRACE", "0");
-        for (key, value) in env {
-            command.env(key, value);
-        }
-
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
+        let mut command =
+            tokio::process::Command::from(host_command(workspace, program, args, env));
         command.kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
 
         let child = command
             .spawn()
@@ -465,6 +805,7 @@ impl ExecutionBackend for ContainerBackend {
     ) -> Result<LogBundle, RunnerError> {
         HostBackend {
             timeout_secs: self.timeout_secs,
+            socket_free: false,
         }
         .collect_logs(fmt, clippy, test)
         .await
@@ -892,5 +1233,98 @@ mod tests {
             .unwrap();
         assert_eq!(output.stdout, "missing");
         println!("{VERIFIED}");
+    }
+}
+
+/// R03 C3: `resolve_program_for_spawn` mirrors `execvp` PATH search so the
+/// socket-free path can hand std an absolute program (keeping it on
+/// `posix_spawn`, which needs no socket).
+#[cfg(all(test, unix))]
+mod resolve_program_tests {
+    use super::{child_path_of, host_command, resolve_program_for_spawn};
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tool(dir: &std::path::Path, name: &str, mode: u32) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn first_executable_entry_in_child_path_wins() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        tool(a.path(), "c3tool", 0o644); // not executable: skipped
+        let want = tool(b.path(), "c3tool", 0o755);
+        let path = std::env::join_paths([a.path(), b.path()]).unwrap();
+        let got = resolve_program_for_spawn("c3tool", a.path(), Some(&path)).unwrap();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn unexecutable_only_match_is_eacces_and_no_match_is_enoent() {
+        let a = tempfile::tempdir().unwrap();
+        tool(a.path(), "c3tool", 0o644);
+        let path = a.path().as_os_str();
+        let denied = resolve_program_for_spawn("c3tool", a.path(), Some(path)).unwrap_err();
+        assert_eq!(denied.raw_os_error(), Some(13));
+        let missing = resolve_program_for_spawn("absent", a.path(), Some(path)).unwrap_err();
+        assert_eq!(missing.raw_os_error(), Some(2));
+    }
+
+    #[test]
+    fn directories_are_not_programs() {
+        let a = tempfile::tempdir().unwrap();
+        std::fs::create_dir(a.path().join("c3tool")).unwrap();
+        let err =
+            resolve_program_for_spawn("c3tool", a.path(), Some(a.path().as_os_str())).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(2));
+    }
+
+    #[test]
+    fn empty_and_relative_entries_resolve_against_the_child_cwd() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cwd.path().join("bin")).unwrap();
+        let rel = tool(&cwd.path().join("bin"), "reltool", 0o755);
+        let here = tool(cwd.path(), "heretool", 0o755);
+        let path = OsStr::new("bin::/nonexistent-c3");
+        assert_eq!(
+            resolve_program_for_spawn("reltool", cwd.path(), Some(path)).unwrap(),
+            rel
+        );
+        assert_eq!(
+            resolve_program_for_spawn("heretool", cwd.path(), Some(path)).unwrap(),
+            here
+        );
+    }
+
+    #[test]
+    fn slash_programs_and_absent_child_path_are_unchanged() {
+        let a = tempfile::tempdir().unwrap();
+        let p = a.path().as_os_str();
+        assert_eq!(
+            resolve_program_for_spawn("./x", a.path(), Some(p)).unwrap(),
+            std::path::PathBuf::from("./x")
+        );
+        assert_eq!(
+            resolve_program_for_spawn("/bin/sh", a.path(), Some(p)).unwrap(),
+            std::path::PathBuf::from("/bin/sh")
+        );
+        assert_eq!(
+            resolve_program_for_spawn("sh", a.path(), None).unwrap(),
+            std::path::PathBuf::from("sh")
+        );
+    }
+
+    #[test]
+    fn child_path_is_read_from_the_built_command_and_caller_env_overrides() {
+        let a = tempfile::tempdir().unwrap();
+        let built = host_command(a.path(), "sh", &[], &[("PATH", "/c3/override")]);
+        assert_eq!(
+            child_path_of(&built).as_deref(),
+            Some(OsStr::new("/c3/override"))
+        );
     }
 }

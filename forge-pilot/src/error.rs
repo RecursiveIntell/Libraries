@@ -39,6 +39,10 @@ pub enum PilotError {
     PolicyUnavailable { as_of: String },
     #[error("execution input, namespace or method differs from the admitted permit")]
     ExecutionBindingMismatch,
+    /// R03: paired-patch execution is owned by the native Forge lane. The
+    /// library refuses it before any backend selection or filesystem effect.
+    #[error("paired-patch execution requires the sandboxed Forge executor")]
+    PairedPatchRequiresForgeExecutor,
     #[error("{0}")]
     Other(String),
 }
@@ -63,6 +67,7 @@ impl PilotError {
             Self::ObservationOnlyAmbientPath { .. } => "observation_only_ambient_path",
             Self::PolicyUnavailable { .. } => "policy_unavailable",
             Self::ExecutionBindingMismatch => "execution_binding_mismatch",
+            Self::PairedPatchRequiresForgeExecutor => "paired_patch_requires_forge_executor",
             Self::Other(..) => "other",
         }
     }
