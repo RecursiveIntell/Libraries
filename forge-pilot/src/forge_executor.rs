@@ -70,6 +70,13 @@ pub const MAX_INTENT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Upper bound on a result file [`read_result`] will parse.
 pub const MAX_RESULT_BYTES: u64 = 1024 * 1024;
+/// Exact schema identifier of the evidence record written beside a
+/// `completed` result.
+pub const FORGE_EXECUTOR_EVIDENCE_SCHEMA_V1: &str = "forge-pilot.forge-executor-evidence/v1";
+/// File name of the evidence record inside the scratch root.
+pub const FORGE_EXECUTOR_EVIDENCE_FILE: &str = "forge-evidence.json";
+/// Upper bound on an evidence file [`read_evidence`] will parse.
+pub const MAX_EVIDENCE_BYTES: u64 = 16 * 1024 * 1024;
 /// Upper bound on a toolchain preflight probe (`cargo --version`).
 const PREFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Environment keys the binary keeps (and sets); every other inherited
@@ -107,6 +114,11 @@ pub enum ForgeExecutorError {
     /// run is recorded as `failed`, never as a `completed` measurement.
     #[error("checks did not execute on the {0} side; no measurement exists")]
     ChecksNotExecuted(&'static str),
+    /// The experiment completed but its canonical evidence record could not
+    /// be built or published. Recorded as `failed`: a completed measurement
+    /// without durable evidence is not admitted.
+    #[error("evidence record unavailable: {0}")]
+    EvidenceUnavailable(String),
     /// Post-reservation I/O failure: the experiment effect may have happened
     /// and no trustworthy result record exists. Carries the original
     /// experiment error (when there was one) alongside the write error.
@@ -137,6 +149,7 @@ impl ForgeExecutorError {
             Self::AlreadyExecuted => "already_executed",
             Self::Experiment(..) => "experiment",
             Self::ChecksNotExecuted(..) => "checks_not_executed",
+            Self::EvidenceUnavailable(..) => "evidence_unavailable",
             Self::PostEffectIo { .. } => "post_effect_io",
             Self::Io(..) => "io",
         }
@@ -147,7 +160,10 @@ impl ForgeExecutorError {
     /// is untrustworthy; `2` for everything refused before any effect.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Experiment(..) | Self::UnsupportedFixture | Self::ChecksNotExecuted(..) => 1,
+            Self::Experiment(..)
+            | Self::UnsupportedFixture
+            | Self::ChecksNotExecuted(..)
+            | Self::EvidenceUnavailable(..) => 1,
             Self::PostEffectIo { .. } => 3,
             _ => 2,
         }
@@ -370,6 +386,182 @@ fn reserve_result(scratch: &Path) -> Result<std::fs::File, ForgeExecutorError> {
 
 /// Seam for the post-reservation record write (tests inject failures).
 pub type ResultWriter = dyn Fn(&Path, &ForgeExecutorResultV1) -> std::io::Result<()>;
+
+/// Durable evidence for one `completed` execution: the canonical evidence
+/// bundle built by the existing Forge bundle owner from the engine result,
+/// bound to the request by id, target, scope, run id and patch hash.
+///
+/// It is written before the `completed` result is published, so a reader that
+/// finds a `completed` result also finds its evidence; a run whose evidence
+/// cannot be written is recorded as `failed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgeExecutorEvidenceV1 {
+    pub schema: String,
+    pub request_id: String,
+    pub target_key: String,
+    pub scope_namespace: String,
+    pub run_id: String,
+    pub patch_hash: String,
+    pub source_hash: String,
+    pub bundle: semantic_memory_forge::EvidenceBundle,
+}
+
+impl ForgeExecutorEvidenceV1 {
+    /// The local authoring bundle reconstructed from the canonical bundle,
+    /// for the canonical export/import path.
+    pub fn local_bundle(
+        &self,
+    ) -> Result<forge_engine::ExperimentEvidenceBundle, EvidenceReadError> {
+        forge_engine::ExperimentEvidenceBundle::from_canonical_evidence_bundle(&self.bundle)
+            .map_err(|error| EvidenceReadError::Malformed(error.to_string()))
+    }
+}
+
+/// Why evidence for a result could not be read back.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EvidenceReadError {
+    #[error("the result is not a completed record; no evidence is expected")]
+    NotCompleted,
+    #[error("no evidence file beside a completed result")]
+    Absent,
+    #[error("evidence file is not a regular file, is empty, or is too large")]
+    Unreadable,
+    #[error("evidence file is malformed: {0}")]
+    Malformed(String),
+    #[error("evidence does not match the result: {0}")]
+    BindingMismatch(&'static str),
+}
+
+/// Seam for the post-execution evidence write (tests inject failures).
+pub type EvidenceWriter = dyn Fn(&Path, &ForgeExecutorEvidenceV1) -> std::io::Result<()>;
+
+/// Publish `evidence` at `<scratch>/forge-evidence.json` without replacing an
+/// existing file: temp file, `sync_all`, hard link onto the final name (fails
+/// if it exists), remove the temp, sync the directory.
+pub fn write_evidence_atomic(
+    scratch: &Path,
+    evidence: &ForgeExecutorEvidenceV1,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(evidence)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_EVIDENCE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "evidence record exceeds MAX_EVIDENCE_BYTES",
+        ));
+    }
+    let temp = scratch.join(format!(
+        ".{FORGE_EXECUTOR_EVIDENCE_FILE}.tmp-{}",
+        std::process::id()
+    ));
+    let write = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::hard_link(&temp, scratch.join(FORGE_EXECUTOR_EVIDENCE_FILE))
+    })();
+    let _ = std::fs::remove_file(&temp);
+    write?;
+    std::fs::File::open(scratch)?.sync_all()
+}
+
+/// Build the evidence record with the existing patch bundle owner.
+fn build_evidence(
+    intent: &ForgeExecutorIntentV1,
+    experiment: &forge_engine::ExperimentResult,
+) -> ForgeExecutorEvidenceV1 {
+    let plan = crate::act::PlanKind::PairedPatch {
+        fixture_path: intent.fixture_dir.clone(),
+        patch: intent.patch.clone(),
+        experiment_config: ExperimentConfig::default(),
+        description: format!("forge-executor request {}", intent.request_id),
+    };
+    let bundle =
+        crate::bundle_builder::build_bundle_from_patch(crate::bundle_builder::PatchBundleInput {
+            plan: &plan,
+            target_key: &intent.target_key,
+            trace_id: None,
+            scope_namespace: &intent.scope_namespace,
+            experiment_result: experiment,
+            known_threats: vec![
+                "forge-executor development checks; not an independent evaluator".into(),
+            ],
+        });
+    ForgeExecutorEvidenceV1 {
+        schema: FORGE_EXECUTOR_EVIDENCE_SCHEMA_V1.into(),
+        request_id: intent.request_id.clone(),
+        target_key: intent.target_key.clone(),
+        scope_namespace: intent.scope_namespace.clone(),
+        run_id: experiment.run_id.clone(),
+        patch_hash: experiment.patch_hash.clone(),
+        source_hash: experiment.source_hash.clone(),
+        bundle: bundle.to_canonical_evidence_bundle(),
+    }
+}
+
+/// Read and verify the evidence written beside `result`, without re-running
+/// anything. Every binding to the result is checked, and the canonical bundle
+/// must round-trip to a local bundle carrying the same run id and patch hash.
+pub fn read_evidence(
+    scratch: &Path,
+    result: &ForgeExecutorResultV1,
+) -> Result<ForgeExecutorEvidenceV1, EvidenceReadError> {
+    if result.status != "completed" {
+        return Err(EvidenceReadError::NotCompleted);
+    }
+    let path = scratch.join(FORGE_EXECUTOR_EVIDENCE_FILE);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(EvidenceReadError::Absent)
+        }
+        Err(_) => return Err(EvidenceReadError::Unreadable),
+    };
+    if !metadata.file_type().is_file() || metadata.len() == 0 || metadata.len() > MAX_EVIDENCE_BYTES
+    {
+        return Err(EvidenceReadError::Unreadable);
+    }
+    let bytes = std::fs::read(&path).map_err(|_| EvidenceReadError::Unreadable)?;
+    let evidence: ForgeExecutorEvidenceV1 = serde_json::from_slice(&bytes)
+        .map_err(|error| EvidenceReadError::Malformed(error.to_string()))?;
+    if evidence.schema != FORGE_EXECUTOR_EVIDENCE_SCHEMA_V1 {
+        return Err(EvidenceReadError::BindingMismatch("schema"));
+    }
+    if evidence.request_id != result.request_id {
+        return Err(EvidenceReadError::BindingMismatch("request_id"));
+    }
+    if evidence.target_key != result.target_key {
+        return Err(EvidenceReadError::BindingMismatch("target_key"));
+    }
+    if evidence.scope_namespace != result.scope_namespace {
+        return Err(EvidenceReadError::BindingMismatch("scope_namespace"));
+    }
+    if result.run_id.as_deref() != Some(evidence.run_id.as_str()) {
+        return Err(EvidenceReadError::BindingMismatch("run_id"));
+    }
+    let local = evidence.local_bundle()?;
+    if local.run_id.as_deref() != Some(evidence.run_id.as_str()) {
+        return Err(EvidenceReadError::BindingMismatch("bundle run_id"));
+    }
+    if local.patch_hash.as_deref() != Some(evidence.patch_hash.as_str()) {
+        return Err(EvidenceReadError::BindingMismatch("bundle patch_hash"));
+    }
+    let diff = local
+        .experiment_diff
+        .as_ref()
+        .ok_or(EvidenceReadError::BindingMismatch("bundle diff"))?;
+    if Some(diff.improvements) != result.improvements
+        || Some(diff.regressions) != result.regressions
+    {
+        return Err(EvidenceReadError::BindingMismatch("bundle diff counts"));
+    }
+    Ok(evidence)
+}
 
 /// Atomically publish `result` at `<scratch>/forge-result.json`: temp file in
 /// scratch, `sync_all`, rename onto the reserved path, then sync the directory.
@@ -683,7 +875,7 @@ async fn run_experiment(
 pub async fn execute(
     args: &ForgeExecutorArgs,
 ) -> Result<ForgeExecutorResultV1, ForgeExecutorError> {
-    execute_with_writer(args, &write_result_atomic).await
+    execute_with_writers(args, &write_result_atomic, &write_evidence_atomic).await
 }
 
 /// [`execute`] with an injectable record writer. Test seam for post-reservation
@@ -692,6 +884,16 @@ pub async fn execute(
 pub async fn execute_with_writer(
     args: &ForgeExecutorArgs,
     writer: &ResultWriter,
+) -> Result<ForgeExecutorResultV1, ForgeExecutorError> {
+    execute_with_writers(args, writer, &write_evidence_atomic).await
+}
+
+/// [`execute`] with injectable record and evidence writers. Test seam only.
+#[doc(hidden)]
+pub async fn execute_with_writers(
+    args: &ForgeExecutorArgs,
+    writer: &ResultWriter,
+    evidence_writer: &EvidenceWriter,
 ) -> Result<ForgeExecutorResultV1, ForgeExecutorError> {
     let (intent, fixture) = load_intent(&args.staged_input_root)?;
     preflight_toolchain(args, &fixture)?;
@@ -721,6 +923,26 @@ pub async fn execute_with_writer(
                 } else {
                     "baseline"
                 });
+                let failed = ForgeExecutorResultV1 {
+                    run_id: Some(experiment.run_id.clone()),
+                    baseline_checks_ran: Some(baseline_ran),
+                    candidate_checks_ran: Some(candidate_ran),
+                    error_kind: Some(error.kind().into()),
+                    ..base("failed")
+                };
+                return match writer(&args.scratch_root, &failed) {
+                    Ok(()) => Err(error),
+                    Err(write) => Err(ForgeExecutorError::PostEffectIo {
+                        experiment: Some(error.to_string()),
+                        write: write.to_string(),
+                    }),
+                };
+            }
+            // Durable evidence first: a `completed` result is published only
+            // after its canonical evidence is on disk.
+            let evidence = build_evidence(&intent, &experiment);
+            if let Err(write) = evidence_writer(&args.scratch_root, &evidence) {
+                let error = ForgeExecutorError::EvidenceUnavailable(write.to_string());
                 let failed = ForgeExecutorResultV1 {
                     run_id: Some(experiment.run_id.clone()),
                     baseline_checks_ran: Some(baseline_ran),

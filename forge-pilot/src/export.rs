@@ -33,6 +33,53 @@ pub async fn canonical_roundtrip(
     })
 }
 
+/// Canonical export/import of one executor evidence record: the persisted
+/// bundle goes through the same `canonical_roundtrip` as loop-produced
+/// bundles, under the record's own scope namespace.
+pub async fn import_executor_evidence(
+    evidence: &crate::forge_executor::ForgeExecutorEvidenceV1,
+    forge_store: &ForgeStore,
+    memory_store: &MemoryStore,
+) -> Result<RoundtripResult, PilotError> {
+    let bundle = evidence
+        .local_bundle()
+        .map_err(|error| PilotError::Other(error.to_string()))?;
+    canonical_roundtrip(
+        &bundle,
+        &evidence.scope_namespace,
+        forge_store,
+        memory_store,
+    )
+    .await
+}
+
+/// Reopen: find the imported evidence bundle for `run_id` in the memory
+/// owner's import log, without re-running anything. `None` if no imported
+/// bundle in `namespace` carries that run id.
+pub async fn reopen_imported_run(
+    memory_store: &MemoryStore,
+    namespace: &str,
+    run_id: &str,
+    limit: usize,
+) -> Result<Option<forge_engine::ExperimentEvidenceBundle>, PilotError> {
+    for entry in memory_store
+        .query_projection_imports(Some(namespace), limit)
+        .await?
+    {
+        let Some(json) = entry.evidence_bundle_json else {
+            continue;
+        };
+        let canonical: semantic_memory_forge::EvidenceBundle = serde_json::from_value(json)
+            .map_err(|error| PilotError::Other(format!("imported bundle unreadable: {error}")))?;
+        let local =
+            forge_engine::ExperimentEvidenceBundle::from_canonical_evidence_bundle(&canonical)?;
+        if local.run_id.as_deref() == Some(run_id) {
+            return Ok(Some(local));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn import_recent_forge_bundles(
     namespace: &str,
     forge_store: &ForgeStore,
