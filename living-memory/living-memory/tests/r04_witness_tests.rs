@@ -94,6 +94,67 @@ fn insert_assessment(
             "[]",
         )
         .unwrap();
+    back_assessment_with_executions(store, bundle_id, assessment);
+}
+
+/// Replace the stored canonical bundle with one whose retained executions back
+/// the assessment: two completed distinct trials and a valid comparability
+/// verdict. Promotion refuses assessments with no such executions (R04), so
+/// positive-path fixtures must carry them. `created_at` is left untouched.
+fn back_assessment_with_executions(
+    store: &ForgeStore,
+    bundle_id: &str,
+    assessment: &EvidenceAssessment,
+) {
+    let mut bundle: forge_engine::ExperimentEvidenceBundle =
+        serde_json::from_value(serde_json::json!({
+            "bundle_id": bundle_id,
+            "candidate_id": "unused",
+            "eval_id": format!("eval:{bundle_id}"),
+            "version_id": "v0001",
+            "scores": {
+                "correctness": 0.0, "novelty": 0.0, "stability": 0.0,
+                "weighted_total": 0.0, "cea_confidence": null,
+                "cea_predicted_correctness": null
+            },
+            "hypotheses": [],
+            "verification": null,
+            "trace_id": null
+        }))
+        .unwrap();
+    bundle.assessment = Some(assessment.clone());
+    bundle.pair_comparability = Some(forge_engine::lab::evidence::PairComparability {
+        valid: true,
+        violations: vec![],
+    });
+    bundle.verification_trials = [
+        (
+            "trial-b",
+            forge_engine::lab::evidence::BaselineOrPatch::Baseline,
+        ),
+        (
+            "trial-p",
+            forge_engine::lab::evidence::BaselineOrPatch::Patched,
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(id, side)| forge_engine::lab::evidence::VerificationTrial {
+            trial_id: stack_ids::TrialId::new(id),
+            attempt_id: stack_ids::AttemptId::new("attempt-fixture"),
+            baseline_or_patch: side,
+            completed: true,
+            receipts: vec![],
+        },
+    )
+    .collect();
+    let canonical = serde_json::to_string(&bundle.to_canonical_evidence_bundle()).unwrap();
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    conn.execute(
+        "UPDATE evidence_bundles SET canonical_bundle_json = ?1 WHERE bundle_id = ?2",
+        rusqlite::params![canonical, bundle_id],
+    )
+    .unwrap();
 }
 
 /// A store whose latest promotion is a baseline averaging 0.30, plus a second

@@ -2,7 +2,9 @@ use crate::config::ForgeConfig;
 use crate::error::{ForgeError, ForgeResult};
 use crate::lab::emitters::AlgebraSpec;
 use crate::lab::evaluate::ScoreVector;
-use crate::lab::evidence::{AssessmentCategory, ContradictionState, SampleSupport};
+use crate::lab::evidence::{
+    AssessmentCategory, ContradictionState, ExperimentEvidenceBundle, ReceiptStorage, SampleSupport,
+};
 use crate::store::db::EvalRunRow;
 use crate::store::ForgeStore;
 
@@ -191,7 +193,7 @@ fn enforce_graduation_contract(
         });
     }
 
-    enforce_verification_evidence(store, candidate_id)?;
+    enforce_verification_evidence(store, candidate_id, config)?;
 
     if config.cea.enabled {
         enforce_causal_drift(store, contract, snapshot)?;
@@ -259,7 +261,11 @@ fn latest_baseline_weighted_total(
     Ok(baseline_snapshot.average_weighted_total)
 }
 
-fn enforce_verification_evidence(store: &ForgeStore, candidate_id: &str) -> ForgeResult<()> {
+fn enforce_verification_evidence(
+    store: &ForgeStore,
+    candidate_id: &str,
+    config: &ForgeConfig,
+) -> ForgeResult<()> {
     let Some(bundle) = store.get_latest_evidence_bundle_for_candidate(candidate_id)? else {
         return Err(ForgeError::PromotionFailed {
             criterion: "verification_evidence".into(),
@@ -267,7 +273,21 @@ fn enforce_verification_evidence(store: &ForgeStore, candidate_id: &str) -> Forg
         });
     };
 
+    let evidence_created_at = bundle.created_at.clone();
     let bundle = bundle.local_bundle()?;
+
+    // Retained executions must back the assessment: a clean-looking assessment
+    // over zero completed trials, invalid/unknown comparability, or trials that
+    // cite receipts the bundle does not carry is not qualified evidence. This is
+    // the same derivation the canonical lifecycle/promotion state uses.
+    if let Some(gap) = bundle.admission_gap() {
+        return Err(ForgeError::PromotionFailed {
+            criterion: gap.criterion().into(),
+            value: format!("{gap:?}"),
+        });
+    }
+    enforce_raw_artifacts_present(store, &bundle)?;
+    enforce_evidence_freshness(config, &evidence_created_at)?;
 
     let Some(assessment) = bundle.assessment else {
         return Err(ForgeError::PromotionFailed {
@@ -307,6 +327,58 @@ fn enforce_verification_evidence(store: &ForgeStore, candidate_id: &str) -> Forg
         });
     }
 
+    Ok(())
+}
+
+/// A receipt that claims a raw artifact in the store must resolve to a stored
+/// row. Only `tool_receipts` is a store table this crate can resolve; a
+/// `StoreRow` naming any other table cannot be checked and is refused rather
+/// than assumed present. `Inline` payloads are carried by the bundle itself.
+/// `ArtifactPath` receipts are not resolved here (no operator-defined artifact
+/// root exists in this crate).
+fn enforce_raw_artifacts_present(
+    store: &ForgeStore,
+    bundle: &ExperimentEvidenceBundle,
+) -> ForgeResult<()> {
+    for receipt in &bundle.receipts {
+        let ReceiptStorage::StoreRow { table, key } = &receipt.storage else {
+            continue;
+        };
+        let resolved = table == "tool_receipts" && store.get_tool_receipt(key)?.is_some();
+        if !resolved {
+            return Err(ForgeError::PromotionFailed {
+                criterion: "raw_artifact".into(),
+                value: format!("receipt {} -> {table}:{key} unresolved", receipt.receipt_id),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Operator-owned freshness requirement. The contract defines no default
+/// maximum age, so `None` (the default) preserves existing behaviour; when the
+/// operator sets `lab.promotion_max_evidence_age_secs`, evidence older than
+/// that (or with an unreadable / future `created_at`) is refused.
+fn enforce_evidence_freshness(config: &ForgeConfig, created_at: &str) -> ForgeResult<()> {
+    let Some(max_age_secs) = config.lab.promotion_max_evidence_age_secs else {
+        return Ok(());
+    };
+    let refuse = |value: String| ForgeError::PromotionFailed {
+        criterion: "evidence_age".into(),
+        value,
+    };
+    let created = chrono::DateTime::parse_from_rfc3339(created_at)
+        .map_err(|_| refuse(format!("unparsable created_at {created_at:?}")))?;
+    let age = chrono::Utc::now().signed_duration_since(created);
+    if age < chrono::Duration::zero() {
+        return Err(refuse(format!("created_at {created_at} is in the future")));
+    }
+    if age.num_seconds() > i64::try_from(max_age_secs).unwrap_or(i64::MAX) {
+        return Err(refuse(format!(
+            "{}s > {max_age_secs}s (created_at {created_at})",
+            age.num_seconds()
+        )));
+    }
     Ok(())
 }
 

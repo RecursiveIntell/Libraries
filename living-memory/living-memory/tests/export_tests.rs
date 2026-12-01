@@ -1269,6 +1269,20 @@ fn claim_metadata_carries_projected_verification_summary() {
         contradiction_state: ContradictionState::Clean,
         sample_support: SampleSupport::Sufficient,
     });
+    // Trials cite receipts; a Verified claim requires the bundle to carry them.
+    bundle.receipts = ["receipt:baseline", "receipt:patched"]
+        .into_iter()
+        .map(|id| ReceiptRef {
+            receipt_id: id.into(),
+            kind: ReceiptKind::TrialLog,
+            storage: ReceiptStorage::Inline(format!("raw {id}")),
+            content_hash: blake3::hash(format!("raw {id}").as_bytes())
+                .to_hex()
+                .to_string(),
+            trace_id: None,
+            replay_handle: None,
+        })
+        .collect();
     bundle.verification_trials = vec![
         VerificationTrial {
             trial_id: TrialId::new("trial-summary-baseline"),

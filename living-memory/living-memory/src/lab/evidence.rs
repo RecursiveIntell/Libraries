@@ -670,7 +670,91 @@ impl LocalEvidenceBundleAuthoring {
     }
 }
 
+/// Why a bundle's retained executions cannot support a qualified
+/// (Verified / promotion-eligible) claim.
+///
+/// Derived only from the bundle's own retained trials, comparability verdict
+/// and receipts; it is the single owner consulted by both the canonical
+/// lifecycle/promotion-state derivation and `lab::promote::promote`, so the two
+/// cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvidenceAdmissionGap {
+    /// No distinct trial completed (none recorded, none completed, or only
+    /// contradictory duplicate records for the same trial identity).
+    NoCompletedTrials,
+    /// The source recorded pair comparability and it is invalid.
+    ComparabilityInvalid,
+    /// No comparability verdict was recorded; comparability is not assumed.
+    ComparabilityUnknown,
+    /// A trial names a receipt id that the bundle does not carry.
+    UnresolvedTrialReceipt(String),
+}
+
+impl EvidenceAdmissionGap {
+    /// Stable criterion name used in promotion refusals.
+    pub fn criterion(&self) -> &'static str {
+        match self {
+            Self::NoCompletedTrials => "completed_trials",
+            Self::ComparabilityInvalid => "pair_comparability",
+            Self::ComparabilityUnknown => "pair_comparability_missing",
+            Self::UnresolvedTrialReceipt(_) => "trial_receipt",
+        }
+    }
+}
+
 impl ExperimentEvidenceBundle {
+    /// Number of distinct completed trials.
+    ///
+    /// Trial identity is `VerificationTrial::trial_id`, which is documented as
+    /// the unique trial identifier. Records repeating one `trial_id` are copies
+    /// of a single observation, not independent trials, so they count once. If
+    /// records sharing a `trial_id` contradict each other (different side,
+    /// attempt, or completion), the trial is not counted as completed: the
+    /// retained evidence cannot say which record is true.
+    pub fn distinct_completed_trial_count(&self) -> u32 {
+        let mut seen: std::collections::BTreeMap<&str, (BaselineOrPatch, &str, bool)> =
+            std::collections::BTreeMap::new();
+        for trial in &self.verification_trials {
+            let record = (
+                trial.baseline_or_patch,
+                trial.attempt_id.as_str(),
+                trial.completed,
+            );
+            seen.entry(trial.trial_id.as_str())
+                .and_modify(|prior| {
+                    if *prior != record {
+                        prior.2 = false;
+                    }
+                })
+                .or_insert(record);
+        }
+        seen.values().filter(|record| record.2).count() as u32
+    }
+
+    /// First reason (if any) the retained executions cannot support a qualified
+    /// claim. `None` means completed trials, valid comparability and resolvable
+    /// trial receipts are all present.
+    pub fn admission_gap(&self) -> Option<EvidenceAdmissionGap> {
+        if self.distinct_completed_trial_count() == 0 {
+            return Some(EvidenceAdmissionGap::NoCompletedTrials);
+        }
+        match self.pair_comparability.as_ref() {
+            Some(pair) if pair.valid => {}
+            Some(_) => return Some(EvidenceAdmissionGap::ComparabilityInvalid),
+            None => return Some(EvidenceAdmissionGap::ComparabilityUnknown),
+        }
+        self.verification_trials
+            .iter()
+            .flat_map(|trial| trial.receipts.iter())
+            .find(|handle| {
+                !self
+                    .receipts
+                    .iter()
+                    .any(|receipt| &receipt.receipt_id == *handle)
+            })
+            .map(|handle| EvidenceAdmissionGap::UnresolvedTrialReceipt(handle.clone()))
+    }
+
     /// Seal the bundle, making it logically immutable.
     /// Returns an error if the bundle is already sealed.
     pub fn seal(&mut self) -> ForgeResult<()> {
@@ -939,11 +1023,8 @@ impl ExperimentEvidenceBundle {
             })
             .unwrap_or_else(|| self.scores.weighted_total.clamp(0.0, 1.0) as f32);
 
-        let completed_trial_count = self
-            .verification_trials
-            .iter()
-            .filter(|trial| trial.completed)
-            .count() as u32;
+        let completed_trial_count = self.distinct_completed_trial_count();
+        let admission_gap = self.admission_gap();
         let passed_refutation_count = self
             .refutation_artifacts
             .iter()
@@ -959,11 +1040,7 @@ impl ExperimentEvidenceBundle {
         }) || failed_refutation_count > 0
         {
             semantic_memory_forge::VerificationLifecycleState::Contradicted
-        } else if completed_trial_count > 0
-            && self
-                .pair_comparability
-                .as_ref()
-                .is_some_and(|pair| pair.valid)
+        } else if admission_gap.is_none()
             && self.assessment.as_ref().is_some_and(|assessment| {
                 matches!(
                     assessment.reproducibility,
@@ -990,6 +1067,22 @@ impl ExperimentEvidenceBundle {
                     semantic_memory_forge::PromotionState::Blocked {
                         reason: "isolation_not_strong".into(),
                     }
+                } else if matches!(
+                    admission_gap,
+                    Some(
+                        EvidenceAdmissionGap::ComparabilityInvalid
+                            | EvidenceAdmissionGap::UnresolvedTrialReceipt(_)
+                    )
+                ) {
+                    semantic_memory_forge::PromotionState::Blocked {
+                        reason: admission_gap
+                            .as_ref()
+                            .map_or_else(String::new, |gap| gap.criterion().to_string()),
+                    }
+                } else if admission_gap.is_some() {
+                    // No completed trial or no recorded comparability verdict:
+                    // nothing was demonstrated, so nothing is eligible.
+                    semantic_memory_forge::PromotionState::NotPromoted
                 } else if matches!(
                     assessment.reproducibility,
                     AssessmentCategory::Strong | AssessmentCategory::Adequate

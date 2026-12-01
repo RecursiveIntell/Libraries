@@ -61,6 +61,7 @@ generation_batch_size = 32
 eval_parallelism = 4
 promotion_min_suite_pass_rate = 0.95
 promotion_min_weighted_improvement = 0.05
+# promotion_max_evidence_age_secs = 86400   # optional, operator-owned; unset = no age requirement
 
 [lab.archive]
 novelty_bins = [
