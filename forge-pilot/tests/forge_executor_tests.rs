@@ -599,13 +599,22 @@ fn scratch_is_empty(s: &Staged) -> bool {
     std::fs::read_dir(&s.scratch).unwrap().next().is_none()
 }
 
-fn fake_toolchain(cargo_script: &str, rustc_script: &str) -> tempfile::TempDir {
+/// Create an executable stub tool at `path` without ever holding a write fd on
+/// that path: write to a sibling temp file, close it, set the mode, then rename.
+/// A direct `write` + `set_permissions` races with concurrent test forks that
+/// inherit the write fd, making the later `exec` fail with ETXTBSY.
+fn write_executable(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
+    let staging = path.with_extension("stub-tmp");
+    std::fs::write(&staging, body).unwrap();
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&staging, path).unwrap();
+}
+
+fn fake_toolchain(cargo_script: &str, rustc_script: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     for (name, body) in [("cargo", cargo_script), ("rustc", rustc_script)] {
-        let path = dir.path().join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&dir.path().join(name), body);
     }
     dir
 }
@@ -1084,12 +1093,9 @@ fn binary_scrubs_hostile_inherited_environment() {
 /// A toolchain dir holding `python3.14` and `ruff` stand-ins plus a Cargo
 /// toolchain, used to prove Python admission is real and explicit.
 fn python_toolchain(python_exit: u8, ruff_exit: u8) -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     for (name, code) in [("python3.14", python_exit), ("ruff", ruff_exit)] {
-        let path = dir.path().join(name);
-        std::fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&dir.path().join(name), &format!("#!/bin/sh\nexit {code}\n"));
     }
     dir
 }
@@ -1163,10 +1169,7 @@ fn cargo_fixture_selects_the_cargo_branch_not_python() {
     let mut s = stage(None).0;
     let dir = tempfile::tempdir().unwrap();
     for tool in ["cargo", "rustc"] {
-        let path = dir.path().join(tool);
-        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&dir.path().join(tool), "#!/bin/sh\nexit 0\n");
     }
     s.toolchain_bin = dir.path().canonicalize().unwrap();
     preflight_toolchain(&args(&s), &staged_fixture(&s)).unwrap();
