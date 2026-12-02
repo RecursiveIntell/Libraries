@@ -1,5 +1,7 @@
 use crate::{MemoryAccounting, QualityGateResultV1};
 use quant_codec_core::{ArtifactDigest, EvalReport, KvRole, KvSliceRequest};
+#[cfg(feature = "fibquant-adapter")]
+use quant_codec_core::{CodecId, CodecProfileDigest};
 
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +94,60 @@ impl CompressedAttentionSelectionReceipt {
         }
         if self.claim_boundary.trim().is_empty() || self.codec_used.trim().is_empty() {
             return Err("claim boundary and codec are required".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "fibquant-adapter")]
+pub const DECODED_KEY_FIB_ATTENTION_RECEIPT_SCHEMA: u16 = 1;
+
+/// Reference scorer evidence: reconstruct one full custom-key layer for a
+/// nonempty shortlist, then reconstruct only the selected Fib value vectors.
+/// This does not attest compressed-domain key scoring or model attention.
+#[cfg(feature = "fibquant-adapter")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedKeyFibAttentionReceipt {
+    pub schema_version: u16,
+    pub pool_id: ArtifactDigest,
+    pub layer_idx: u32,
+    pub head_idx: u32,
+    pub total_candidates: u32,
+    pub selected_count: u32,
+    pub layer_key_vectors: u64,
+    pub decoded_key_vectors: u64,
+    pub layer_value_vectors: u64,
+    pub decoded_value_vectors: u64,
+    pub key_codec_id: CodecId,
+    pub key_codec_version: String,
+    pub key_profile_digest: CodecProfileDigest,
+    pub value_codec_id: CodecId,
+}
+
+#[cfg(feature = "fibquant-adapter")]
+impl DecodedKeyFibAttentionReceipt {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != DECODED_KEY_FIB_ATTENTION_RECEIPT_SCHEMA {
+            return Err("unsupported decoded-key receipt schema".into());
+        }
+        let tokens = u64::from(self.total_candidates);
+        if tokens == 0
+            || self.selected_count > self.total_candidates
+            || self.layer_key_vectors != self.layer_value_vectors
+            || self.layer_key_vectors % tokens != 0
+            || u64::from(self.head_idx) >= self.layer_key_vectors / tokens
+            || self.decoded_value_vectors != u64::from(self.selected_count)
+            || self.decoded_key_vectors
+                != if self.selected_count == 0 {
+                    0
+                } else {
+                    self.layer_key_vectors
+                }
+        {
+            return Err("inconsistent decoded-key attention counts or head".into());
+        }
+        if self.key_codec_version.trim().is_empty() {
+            return Err("decoded-key attention requires a codec version".into());
         }
         Ok(())
     }
