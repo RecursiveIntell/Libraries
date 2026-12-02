@@ -1459,7 +1459,8 @@ fn fibquant_vector_outcome(
     };
 
     let collect_hits = |candidates: &[poly_kv::FibEmbeddingCandidate]| {
-        candidates.iter()
+        candidates
+            .iter()
             .enumerate()
             .filter_map(|(approximate_rank, candidate)| {
                 let entry = admitted.item_map.get(candidate.token_index)?;
@@ -4812,7 +4813,10 @@ mod tests {
         assert_eq!(fallback.fallback.as_deref(), Some(rejection.code));
         assert_eq!(fallback.exact_rerank, exact.exact_rerank);
         assert!(fallback.receipt_metadata.artifact_generation_id.is_none());
-        assert!(fallback.receipt_metadata.approximate_candidate_count.is_none());
+        assert!(fallback
+            .receipt_metadata
+            .approximate_candidate_count
+            .is_none());
         assert_eq!(fallback.hits.len(), 1);
         assert_eq!(fallback.hits[0].id, "fact:b");
         assert_eq!(fallback.hits[0].id, exact.hits[0].id);
