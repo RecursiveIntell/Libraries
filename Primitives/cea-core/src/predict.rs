@@ -301,7 +301,7 @@ fn resolve_signature_matches(
 }
 
 fn heuristic_similarity(left: &EditOpSignature, right: &EditOpSignature) -> f64 {
-    let mut score = 0.0;
+    let mut score = 0.0_f64;
     let mut max_score = 0.0;
 
     max_score += 3.0;
