@@ -359,15 +359,16 @@ fn baseline_weighted_total(
     let baseline_id = match baseline {
         Some(row) => row.candidate_id.as_str(),
         None => {
-            let spec_json = store
-                .get_candidate_spec(INITIAL_BASELINE_ID)
-                .map_err(|err| match err {
-                    ForgeError::NotFound(_) => ForgeError::PromotionFailed {
-                        criterion: "initial_baseline".into(),
-                        value: "evaluate and register forge-default-baseline first".into(),
-                    },
-                    other => other,
-                })?;
+            let spec_json =
+                store
+                    .get_candidate_spec(INITIAL_BASELINE_ID)
+                    .map_err(|err| match err {
+                        ForgeError::NotFound(_) => ForgeError::PromotionFailed {
+                            criterion: "initial_baseline".into(),
+                            value: "evaluate and register forge-default-baseline first".into(),
+                        },
+                        other => other,
+                    })?;
             let spec: AlgebraSpec = serde_json::from_str(&spec_json)?;
             if serde_json::to_value(spec)? != serde_json::to_value(AlgebraSpec::default())? {
                 return Err(ForgeError::PromotionFailed {
