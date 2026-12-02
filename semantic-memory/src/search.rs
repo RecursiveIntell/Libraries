@@ -959,7 +959,6 @@ fn scan_exact_vectors(
     })
 }
 
-
 #[cfg(feature = "hnsw")]
 fn vector_search(
     conn: &Connection,
