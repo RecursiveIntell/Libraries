@@ -425,9 +425,9 @@ impl VectorBackend for PolyKvBackend {
             .exact_fallback_ref()
             .and_then(|fallback| fallback.find(KvRole::Value, LayerId(0)))
             .ok_or_else(|| MemoryError::Other("poly-kv search missing exact value rows".into()))?;
-        let expected_values = count
-            .checked_mul(self.dim)
-            .ok_or_else(|| MemoryError::Other("poly-kv search vector cardinality overflow".into()))?;
+        let expected_values = count.checked_mul(self.dim).ok_or_else(|| {
+            MemoryError::Other("poly-kv search vector cardinality overflow".into())
+        })?;
         if self.dim == 0 || exact_values.data.len() != expected_values {
             return Err(MemoryError::Other(
                 "poly-kv search exact values do not match the index cardinality".into(),
