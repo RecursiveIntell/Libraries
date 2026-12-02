@@ -391,3 +391,140 @@ fn q8_attention_and_fib_convenience_reopen_do_not_choose_a_custom_key_fallback()
         })
     ));
 }
+
+#[cfg(feature = "fibquant-adapter")]
+#[test]
+fn decoded_key_reference_ranks_reconstructed_keys_and_only_decodes_selected_fib_values() {
+    use poly_kv::adapters::fibquant::FibQuantValueCodec;
+    for layout in [
+        KvLayout::LayersHeadsTokensDim,
+        KvLayout::LayersTokensHeadsDim,
+    ] {
+        let mut shape = shape_mha();
+        shape.layout = layout;
+        let n = shape.seq_len as usize;
+        let dim = shape.head_dim as usize;
+        let heads = shape.key_heads as usize;
+        let mut blocks = Vec::new();
+        for layer in 0..shape.layers as usize {
+            for role in [KvRole::Key, KvRole::Value] {
+                let mut data = vec![0.0; shape.layer_element_count(role).unwrap()];
+                for head in 0..heads {
+                    let winner = layer * heads + head;
+                    for token in 0..n {
+                        let slot = match shape.layout {
+                            KvLayout::LayersHeadsTokensDim => head * n + token,
+                            KvLayout::LayersTokensHeadsDim => token * heads + head,
+                            _ => unreachable!(),
+                        };
+                        let row = &mut data[slot * dim..(slot + 1) * dim];
+                        if role == KvRole::Key {
+                            // The higher exact key rounds to the same custom value.
+                            // Reference ranking must use the reconstructed keys and
+                            // return the earlier token, not the higher exact score.
+                            row[0] = if token == winner {
+                                0.55
+                            } else if token == winner + 1 {
+                                0.57
+                            } else {
+                                -0.25
+                            };
+                            row[1] = 0.125;
+                        } else {
+                            row[usize::from(token != n - 1)] =
+                                (1 + (layer * heads + head) * n + token) as f32 / 32.0;
+                            row[2] = 0.125;
+                        }
+                    }
+                }
+                blocks.push(
+                    ExactKvBlock::new(role, LayerId(layer as u32), shape.clone(), data).unwrap(),
+                );
+            }
+        }
+        let key = TestKeyCodec::default();
+        let value = FibQuantValueCodec::new(dim, 2, 4, 7)
+            .unwrap()
+            .with_max_mse(1.0)
+            .unwrap();
+        let mut policy = CompressionPolicyV1::alpha_reference();
+        policy.quality_gate.max_value_mse = 1.0;
+        let pool = builder(shape.clone(), 0.01)
+            .policy(policy)
+            .custom_key_codec(key.clone())
+            .value_codec(value.clone())
+            .build_from_exact_blocks(blocks)
+            .unwrap();
+        let reader = pool.attach_reader(ReaderConfig::default()).unwrap();
+        let q = [1.0, 0.0, 0.0, 0.0];
+        for layer in 0..shape.layers as usize {
+            for head in 0..heads {
+                let winner = layer * heads + head;
+                let before = key.decode_calls.load(Ordering::Relaxed);
+                let index = pool
+                    .prepare_decoded_key_fib_attention_index(layer, head)
+                    .unwrap();
+                assert_eq!(key.decode_calls.load(Ordering::Relaxed), before);
+                let empty = pool
+                    .attention_topk_decoded_key_fib_prepared(&index, &q, 0)
+                    .unwrap();
+                assert_eq!(empty.receipt.decoded_key_vectors, 0);
+                assert_eq!(empty.receipt.decoded_value_vectors, 0);
+                assert_eq!(key.decode_calls.load(Ordering::Relaxed), before);
+                let hit = pool
+                    .clone()
+                    .attention_topk_decoded_key_fib_prepared(&index, &q, 1)
+                    .unwrap();
+                assert_eq!(key.decode_calls.load(Ordering::Relaxed), before + 1);
+                let expected = reader
+                    .decode_slice(
+                        KvSliceRequest::layer_span(
+                            LayerId(layer as u32),
+                            TokenSpan::new(winner as u64, winner as u64 + 1).unwrap(),
+                        )
+                        .for_head(HeadId(head as u32))
+                        .for_role(KvRole::Value),
+                    )
+                    .unwrap();
+                assert_eq!(hit.hits[0].token_index, winner);
+                assert_eq!(hit.hits[0].score, 0.5625);
+                assert_eq!(hit.hits[0].value, expected.data);
+                assert_eq!(hit.receipt.layer_idx, layer as u32);
+                assert_eq!(hit.receipt.head_idx, head as u32);
+                assert_eq!(hit.receipt.decoded_key_vectors, (n * heads) as u64);
+                assert_eq!(hit.receipt.decoded_value_vectors, 1);
+                assert_eq!(hit.receipt.key_codec_id, key.codec_id());
+                assert_eq!(hit.receipt.key_profile_digest, key.profile_digest());
+                assert_eq!(hit.receipt.value_codec_id, value.codec_id());
+                hit.receipt.validate().unwrap();
+                let mut dishonest = hit.receipt;
+                dishonest.decoded_key_vectors = 0;
+                assert!(dishonest.validate().is_err());
+            }
+        }
+        let bundle = encode_pool_bundle(&pool).unwrap();
+        let cold = decode_pool_bundle_with_codecs(&bundle, key.clone(), value).unwrap();
+        let index = pool.prepare_decoded_key_fib_attention_index(1, 1).unwrap();
+        let before = key.decode_calls.load(Ordering::Relaxed);
+        assert!(matches!(
+            cold.attention_topk_decoded_key_fib_prepared(&index, &q, 1),
+            Err(PolyKvError::Manifest(reason)) if reason.contains("different pool")
+        ));
+        assert!(matches!(
+            pool.attention_topk_decoded_key_fib_prepared(&index, &[f32::NAN; 4], 1),
+            Err(PolyKvError::Codec(reason)) if reason.contains("non-finite value")
+        ));
+        assert_eq!(key.decode_calls.load(Ordering::Relaxed), before);
+        assert_eq!(
+            cold.attention_topk_decoded_key_fib(1, 1, &q, 1)
+                .unwrap()
+                .hits[0]
+                .token_index,
+            3
+        );
+        assert!(matches!(
+            build_pool(shape_mha()).prepare_decoded_key_fib_attention_index(0, 0),
+            Err(PolyKvError::UnsupportedAdapter { .. })
+        ));
+    }
+}
