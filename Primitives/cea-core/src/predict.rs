@@ -93,7 +93,16 @@ pub fn predict_with_evidence(
     let mut signature_confidences = Vec::new();
 
     for signature in signatures {
-        let matches = resolve_signature_matches(signature, graph, config.fuzzy_top_k);
+        // A node without observed, positive-weight edges is not evidence.
+        let matches: Vec<_> = resolve_signature_matches(signature, graph, config.fuzzy_top_k)
+            .into_iter()
+            .filter(|candidate| {
+                graph
+                    .outgoing_edges(candidate.node_index)
+                    .iter()
+                    .any(|(_, edge)| edge.weight > 0.0 && edge.stats.observations > 0)
+            })
+            .collect();
         let signature_coverage = matches
             .iter()
             .map(|candidate| candidate.coverage_weight)
@@ -167,7 +176,10 @@ pub fn predict_with_evidence(
     } else {
         (positive / total_signal).clamp(0.0, 1.0)
     };
-    let blended_correctness = modeled_correctness;
+    // Unknown or only partially matched signatures contribute the neutral prior.
+    // Do not extrapolate a well-supported subset to the whole patch.
+    let blended_correctness = coverage_fraction * modeled_correctness
+        + (1.0 - coverage_fraction) * 0.5;
     let signature_confidence = if signature_confidences.is_empty() {
         0.0
     } else {
@@ -175,7 +187,7 @@ pub fn predict_with_evidence(
     };
     let confidence = calibration::advisory_confidence(
         signature_confidence,
-        1.0,
+        coverage_fraction,
         sample_evidence,
         signatures.len(),
         config.min_samples_per_signature,
@@ -313,17 +325,85 @@ fn heuristic_similarity(left: &EditOpSignature, right: &EditOpSignature) -> f64 
     }
 
     max_score += 2.0;
-    score += shared_prefix_ratio(&left.context_hash, &right.context_hash) * 2.0;
+    // Cryptographic digest prefixes have no semantic similarity meaning.
+    if left.context_hash == right.context_hash && !left.context_hash.is_empty() {
+        score += 2.0;
+    }
 
     (score / max_score).clamp(0.0, 1.0)
 }
 
-fn shared_prefix_ratio(left: &str, right: &str) -> f64 {
-    let max_len = left.len().min(right.len()).max(1) as f64;
-    let shared = left
-        .chars()
-        .zip(right.chars())
-        .take_while(|(left, right)| left == right)
-        .count() as f64;
-    shared / max_len
+#[cfg(test)]
+mod evidence_coverage_tests {
+    use super::*;
+    use crate::{
+        global_pass_effect_signature, AnchorKind, EditOpKind, FileIndex, OpIndex, ScopeTag,
+    };
+
+    fn signature() -> EditOpSignature {
+        EditOpSignature {
+            op_kind: EditOpKind::Replace,
+            anchor_kind: AnchorKind::Range,
+            lines_added: 3,
+            lines_removed: 2,
+            context_hash: blake3::hash(b"known context").to_hex().to_string(),
+            file_extension: "rs".into(),
+            scope_tag: ScopeTag::Function,
+            op_index: OpIndex(0),
+            file_index: FileIndex(0),
+        }
+    }
+
+    #[test]
+    fn node_without_edges_is_not_coverage() {
+        let sig = signature();
+        let mut graph = CausalGraph::new();
+        graph.ensure_cause_node(&sig);
+        let (prediction, evidence) =
+            predict_with_evidence(&[sig], &graph, &PredictionConfig::default());
+
+        assert_eq!(evidence.matched_signatures, 0);
+        assert_eq!(prediction.coverage_fraction, 0.0);
+        assert_eq!(prediction.predicted_correctness, 0.5);
+        assert_eq!(prediction.confidence, 0.0);
+        assert!(!prediction.zero_shot_eligible);
+    }
+
+    #[test]
+    fn partial_coverage_shrinks_correctness_toward_neutral() {
+        let known = signature();
+        let mut unknown = known.clone();
+        unknown.context_hash = blake3::hash(b"different context").to_hex().to_string();
+        let mut graph = CausalGraph::new();
+        let cause = graph.ensure_cause_node(&known);
+        let effect = graph.ensure_effect_node(&global_pass_effect_signature("test"));
+        for _ in 0..100 {
+            graph.update_edge(cause, effect, 0.9);
+        }
+        // Even an exact node with no evidence must remain unknown.
+        graph.ensure_cause_node(&unknown);
+        let config = PredictionConfig::default();
+        let known_only = predict_with_config(std::slice::from_ref(&known), &graph, &config);
+        let partial = predict_with_config(&[known, unknown], &graph, &config);
+
+        assert!((partial.coverage_fraction - 0.5).abs() < 1e-12);
+        assert!((partial.predicted_correctness - 0.75).abs() < 1e-12);
+        assert!(partial.predicted_correctness < known_only.predicted_correctness);
+        assert!(partial.confidence <= partial.coverage_fraction);
+        assert!(partial.confidence < known_only.confidence);
+        assert!(!partial.zero_shot_eligible);
+    }
+
+    #[test]
+    fn digest_prefix_is_not_a_semantic_feature() {
+        let mut left = signature();
+        left.context_hash = "aaaaaaaaaaaa0000".into();
+        let mut right = left.clone();
+        right.context_hash = "aaaaaaaaaaaa1111".into();
+        let similar_prefix = heuristic_similarity(&left, &right);
+        right.context_hash = "bbbbbbbbbbbb1111".into();
+        assert_eq!(similar_prefix, heuristic_similarity(&left, &right));
+        right.context_hash = left.context_hash.clone();
+        assert!(heuristic_similarity(&left, &right) > similar_prefix);
+    }
 }
