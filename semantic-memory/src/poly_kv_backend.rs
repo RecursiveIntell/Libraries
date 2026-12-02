@@ -1,10 +1,9 @@
 //! PolyKvBackend — VectorBackend backed by PolyKV compressed embedding pools.
 //!
-//! Behind `feature = "poly-kv-codec"`, this backend stores embeddings as
-//! FibQuant-encoded FQKV wire bytes and searches via compressed candidate
-//! scoring (`attention_topk_compressed`) without full-layer decode.
-//!
-//! Exact fallback is automatic for any quality breach.
+//! With `fib-quant-codec`, an admitted embedding projection ranks FibQuant
+//! codes without decoding values during scoring. Raw pools and pools whose
+//! embedding projection cannot be admitted rank the original f32 values instead.
+//! Pool build and persistence validation errors still fail the operation.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -371,6 +370,11 @@ impl VectorBackend for PolyKvBackend {
                 query.len()
             )));
         }
+        if query.iter().any(|value| !value.is_finite()) {
+            return Err(MemoryError::Other(
+                "poly-kv search query contains non-finite elements".into(),
+            ));
+        }
         let count = *self
             .count
             .lock()
@@ -381,69 +385,77 @@ impl VectorBackend for PolyKvBackend {
 
         let pool = self.get_or_build_pool()?;
 
-        // Use compressed scoring for the first head.
         #[cfg(feature = "fib-quant-codec")]
-        {
-            let selection = pool
-                .attention_topk_compressed(0, 0, query, top_k.min(count))
-                .map_err(|e| MemoryError::Other(format!("poly-kv search: {e}")))?;
+        let candidates = match pool.prepare_fib_embedding_index() {
+            Ok(index) => Some(
+                pool.fib_embedding_topk_prepared(&index, query, top_k.min(count))
+                    .map_err(|error| MemoryError::Other(format!("poly-kv search: {error}")))?,
+            ),
+            Err(error) => {
+                tracing::debug!(%error, "PolyKV embedding projection rejected; using exact values");
+                None
+            }
+        };
 
-            let key_index = self
-                .key_index
-                .lock()
-                .map_err(|_| MemoryError::Other("poly-kv key index mutex poisoned".into()))?;
-            // Reverse lookup: token_index → key
-            let idx_to_key: HashMap<usize, String> =
-                key_index.iter().map(|(k, v)| (*v, k.clone())).collect();
+        let key_index = self
+            .key_index
+            .lock()
+            .map_err(|_| MemoryError::Other("poly-kv key index mutex poisoned".into()))?;
+        let idx_to_key: HashMap<usize, &str> = key_index
+            .iter()
+            .map(|(key, index)| (*index, key.as_str()))
+            .collect();
 
-            Ok(selection
-                .hits
-                .iter()
-                .filter_map(|hit| {
-                    idx_to_key.get(&hit.token_index).map(|key| VectorHit {
-                        key: key.clone(),
-                        distance: 1.0 - hit.score.clamp(-1.0, 1.0),
+        #[cfg(feature = "fib-quant-codec")]
+        if let Some(candidates) = candidates {
+            return Ok(candidates
+                .into_iter()
+                .filter_map(|candidate| {
+                    idx_to_key.get(&candidate.token_index).map(|key| VectorHit {
+                        key: (*key).to_string(),
+                        distance: 1.0 - candidate.score.clamp(-1.0, 1.0),
                     })
                 })
-                .collect())
+                .collect());
         }
-        #[cfg(not(feature = "fib-quant-codec"))]
-        {
-            // Fallback: decode full pool and compute cosine.
-            let reader = pool
-                .attach_reader(Default::default())
-                .map_err(|e| MemoryError::Other(format!("reader: {e}")))?;
-            let decoded = reader
-                .decode_layer(LayerId(0))
-                .map_err(|e| MemoryError::Other(format!("decode: {e}")))?;
-            let all_values = decoded.value.data;
-            let key_index = self
-                .key_index
-                .lock()
-                .map_err(|_| MemoryError::Other("poly-kv key index mutex poisoned".into()))?;
-            let idx_to_key: HashMap<usize, String> =
-                key_index.iter().map(|(k, v)| (*v, k.clone())).collect();
-            let mut scored: Vec<(String, f32)> = (0..count)
-                .filter_map(|i| {
-                    let start = i * self.dim;
-                    let end = start + self.dim;
-                    if end > all_values.len() {
-                        return None;
-                    }
-                    let sim = cosine_similarity(query, &all_values[start..end]);
-                    Some((idx_to_key.get(&i)?.clone(), sim))
-                })
-                .collect();
-            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            scored.truncate(top_k);
-            Ok(scored
-                .into_iter()
-                .map(|(key, sim)| VectorHit {
-                    key,
-                    distance: 1.0 - sim,
-                })
-                .collect())
+
+        // Use the original rows from the authenticated pool, not a decoded lossy
+        // value block or a shortened list of Fib codes.
+        let exact_values = pool
+            .exact_fallback_ref()
+            .and_then(|fallback| fallback.find(KvRole::Value, LayerId(0)))
+            .ok_or_else(|| MemoryError::Other("poly-kv search missing exact value rows".into()))?;
+        let expected_values = count
+            .checked_mul(self.dim)
+            .ok_or_else(|| MemoryError::Other("poly-kv search vector cardinality overflow".into()))?;
+        if self.dim == 0 || exact_values.data.len() != expected_values {
+            return Err(MemoryError::Other(
+                "poly-kv search exact values do not match the index cardinality".into(),
+            ));
         }
+        let mut scored: Vec<(&str, f32)> = exact_values
+            .data
+            .chunks_exact(self.dim)
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let key = *idx_to_key.get(&index)?;
+                Some((key, cosine_similarity(query, row)))
+            })
+            .collect();
+        scored.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.truncate(top_k);
+        Ok(scored
+            .into_iter()
+            .map(|(key, similarity)| VectorHit {
+                key: key.to_string(),
+                distance: 1.0 - similarity,
+            })
+            .collect())
     }
 
     fn len(&self) -> usize {
@@ -489,7 +501,7 @@ impl VectorBackend for PolyKvBackend {
     }
 }
 
-#[cfg(all(test, feature = "fib-quant-codec"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -522,7 +534,7 @@ mod tests {
 
         let before = backend
             .search(&axis(32, 0, 1.0), 2)
-            .expect("compressed search before save");
+            .expect("search before save");
         assert_eq!(before.first().map(|hit| hit.key.as_str()), Some("fact:a"));
         backend.save(dir.path(), "semantic").expect("persist pool");
 
@@ -531,12 +543,86 @@ mod tests {
         assert_eq!(loaded.len(), 3);
         let after = loaded
             .search(&axis(32, 0, 1.0), 2)
-            .expect("compressed search after reload");
+            .expect("search after reload");
         assert_eq!(after.first().map(|hit| hit.key.as_str()), Some("fact:a"));
         assert_eq!(
-            before.iter().map(|hit| &hit.key).collect::<Vec<_>>(),
-            after.iter().map(|hit| &hit.key).collect::<Vec<_>>()
+            before
+                .iter()
+                .map(|hit| (&hit.key, hit.distance))
+                .collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|hit| (&hit.key, hit.distance))
+                .collect::<Vec<_>>()
         );
+    }
+
+    #[cfg(feature = "fib-quant-codec")]
+    #[test]
+    fn admitted_fib_projection_keeps_candidate_order_and_distances() {
+        let backend = PolyKvBackend::new(config(8)).unwrap();
+        let first = [
+            -0.039037928,
+            0.066977926,
+            0.014856647,
+            -0.31942034,
+            -0.48394024,
+            -0.24620955,
+            -0.510243,
+            -0.5801506,
+        ];
+        let second = [
+            -0.21882866,
+            0.5189524,
+            -0.5455254,
+            -0.18295039,
+            0.1420004,
+            -0.31443727,
+            -0.3702725,
+            -0.3091875,
+        ];
+        backend.insert("fact:one".into(), &first).unwrap();
+        backend.insert("fact:two".into(), &second).unwrap();
+        let hits = backend.search(&axis(8, 0, 1.0), 2).unwrap();
+        // Fib ranks two first; exact cosine and Q8 keys rank one first.
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].key, "fact:two");
+        assert_eq!(hits[1].key, "fact:one");
+        assert!((hits[0].distance - (1.0 - 0.03010948)).abs() < 1.0e-5);
+        assert!((hits[1].distance - (1.0 - (-0.24077934))).abs() < 1.0e-5);
+    }
+
+    #[cfg(feature = "fib-quant-codec")]
+    #[test]
+    fn raw_fallback_slot_uses_original_values_without_shifting_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = PolyKvBackend::new(config(32)).unwrap();
+        let query = axis(32, 0, 1.0);
+        backend.insert("fact:before".into(), &query).unwrap();
+        backend.insert("fact:raw".into(), &[0.0; 32]).unwrap();
+        backend
+            .insert("fact:after".into(), &axis(32, 0, -1.0))
+            .unwrap();
+        backend.save(dir.path(), "semantic").unwrap();
+        let cold = PolyKvBackend::load(dir.path(), "semantic", config(32)).unwrap();
+
+        for current in [&backend, &cold] {
+            let pool = current.get_or_build_pool().unwrap();
+            assert!(matches!(
+                pool.prepare_fib_embedding_index(),
+                Err(poly_kv::PolyKvError::Codec(reason)) if reason.contains("raw fallback rows")
+            ));
+            let hits = current.search(&query, 3).unwrap();
+            let exact = hits
+                .iter()
+                .map(|hit| (hit.key.as_str(), hit.distance))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                exact,
+                [("fact:before", 0.0), ("fact:raw", 1.0), ("fact:after", 2.0)]
+            );
+            assert!(current.search(&[f32::NAN; 32], 3).is_err());
+        }
     }
 
     #[test]
@@ -607,7 +693,6 @@ mod tests {
     }
 }
 
-#[cfg(not(feature = "fib-quant-codec"))]
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     let (dot, na, nb) = a
         .iter()
