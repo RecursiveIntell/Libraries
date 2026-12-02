@@ -200,7 +200,13 @@ fn rejects_other_roles_or_shapes_without_changing_legacy_access() {
     let data = EMBEDDINGS.concat();
     let mut non_identical = data.clone();
     non_identical[0] += 0.01;
-    let input = build_pool(shape(1, 1, 1, 2), &non_identical, &data, default_codec(), 0.01);
+    let input = build_pool(
+        shape(1, 1, 1, 2),
+        &non_identical,
+        &data,
+        default_codec(),
+        0.01,
+    );
     assert!(matches!(
         input.prepare_fib_embedding_index(),
         Err(PolyKvError::Manifest(reason)) if reason.contains("identical exact K/V")

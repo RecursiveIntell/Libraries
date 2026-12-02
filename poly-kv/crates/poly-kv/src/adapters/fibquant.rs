@@ -264,9 +264,10 @@ impl FibQuantValueCodec {
                 ));
             }
             page.validate(&shape).map_err(fib_error)?;
-            let block = page.encoded_blocks.into_iter().next().ok_or_else(|| {
-                PolyKvError::Codec("Fib embedding row block is missing".into())
-            })?;
+            let block =
+                page.encoded_blocks.into_iter().next().ok_or_else(|| {
+                    PolyKvError::Codec("Fib embedding row block is missing".into())
+                })?;
             if let KvBlockEncodingV1::FibQuant { code } = block.encoding {
                 codes.push(*code);
             } else {
@@ -518,7 +519,10 @@ mod embedding_code_tests {
         let codec = FibQuantValueCodec::new(4, 2, 4, 7).unwrap();
         let exact = [0.25, -0.5, 0.75, 1.0, 1.0, -0.5, 0.75, 0.25];
         let wire = codec.encode_values(&exact).unwrap();
-        assert_eq!(codec.decode_embedding_codes(&wire, &exact).unwrap().len(), 2);
+        assert_eq!(
+            codec.decode_embedding_codes(&wire, &exact).unwrap().len(),
+            2
+        );
         let mut wrong_source = exact;
         wrong_source[0] += 0.125;
         assert!(matches!(
