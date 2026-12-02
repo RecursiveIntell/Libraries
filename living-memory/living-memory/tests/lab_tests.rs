@@ -432,8 +432,7 @@ fn archive_uses_retained_repeat_evidence_for_stability_niches() {
                 .unwrap();
         }
         assert_eq!(
-            archive_insert(&store, candidate, &score(0.9), &patch, &config, None)
-                .unwrap(),
+            archive_insert(&store, candidate, &score(0.9), &patch, &config, None).unwrap(),
             ArchiveUpdate::Inserted
         );
         let unknown = compute_cell_key(&score(0.9), &patch, &config);

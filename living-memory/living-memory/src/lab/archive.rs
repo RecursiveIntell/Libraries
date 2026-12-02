@@ -58,10 +58,7 @@ fn compute_novelty_bin(novelty: f64, config: &ForgeConfig) -> String {
 /// Derive a conservative repeat-score variance descriptor from retained runs.
 /// Compare scores only within the same task/backend, not across different
 /// workloads. A group with fewer than two runs supplies no repeat evidence.
-fn compute_stability_bin(
-    runs: &[EvalRunRow],
-    config: &ForgeConfig,
-) -> ForgeResult<&'static str> {
+fn compute_stability_bin(runs: &[EvalRunRow], config: &ForgeConfig) -> ForgeResult<&'static str> {
     let threshold = config.lab.archive.stability_variance_threshold;
     if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
         return Err(ForgeError::Config(
