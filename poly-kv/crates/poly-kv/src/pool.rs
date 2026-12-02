@@ -1138,9 +1138,13 @@ impl BranchHandle {
     }
 
     /// Append tokens and their associated KV blocks atomically.
+    ///
+    /// If block validation fails, the branch tail and sequence length are unchanged.
     pub fn append(&mut self, tokens: &[u32], blocks: Vec<ExactKvBlock>) -> Result<(), PolyKvError> {
+        // append_blocks validates the full batch before modifying the tail.
+        self.append_blocks(blocks)?;
         self.append_tokens(tokens);
-        self.append_blocks(blocks)
+        Ok(())
     }
 
     /// Decode the combined shared-prefix + branch-tail state for one
