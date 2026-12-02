@@ -656,8 +656,11 @@ pub struct PreparedCompressedIndex {
 
 #[cfg(feature = "fibquant-adapter")]
 impl SharedKvPool {
-    /// Score compressed FibQuant codes for one layer/head, select top-k,
-    /// decode only selected values, return receipt proving no full decode.
+    /// Legacy Fib value-code ranking. This is not transformer attention:
+    /// it does not score keys or bind the requested layer.
+    ///
+    /// For attention, use [Self::attention_topk_q8_fib]. For semantic embedding
+    /// candidates, use [Self::prepare_fib_embedding_index].
     pub fn attention_topk_compressed(
         &self,
         layer_idx: usize,
@@ -764,7 +767,8 @@ impl SharedKvPool {
         Ok(CompressedAttentionSelection { hits, receipt })
     }
 
-    /// Build a prepared compressed index for repeated scoring.
+    /// Prepare legacy Fib value-code ranking, not transformer attention.
+    /// For attention, use [Self::prepare_q8_fib_attention_index].
     pub fn prepare_compressed_index(
         &self,
         layer_idx: usize,
@@ -811,7 +815,8 @@ impl SharedKvPool {
         })
     }
 
-    /// Score using a prepared index (avoids rebuilding codec state).
+    /// Score legacy Fib value codes (not keys) with a prepared legacy index.
+    /// For attention, use [Self::attention_topk_q8_fib_prepared].
     pub fn attention_topk_compressed_prepared(
         &self,
         index: &PreparedCompressedIndex,
