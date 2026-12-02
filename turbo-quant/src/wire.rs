@@ -9,13 +9,17 @@ use crate::{
     polar::PolarCode,
     qjl::QjlSketch,
     rotation::RotationKind,
-    turbo::{TurboCode, TurboMode, TurboQuantizer},
+    turbo::{TurboCode, TurboCodeV2, TurboMode, TurboQuantizer},
 };
 
 /// Magic bytes for TurboCode wire format v1.
 pub const TURBO_CODE_WIRE_MAGIC: &[u8; 4] = b"TQW1";
 
-const VERSION: u16 = 1;
+/// Magic bytes for norm-aware TurboQuant wire format v2.
+pub const TURBO_CODE_WIRE_V2_MAGIC: &[u8; 4] = b"TQW2";
+
+const V1: u16 = 1;
+const V2: u16 = 2;
 const VARIANT_TURBO_CODE: u8 = 1;
 
 /// Encoder/decoder for TurboCode wire format v1.
@@ -24,6 +28,52 @@ pub struct TurboCodeWireV1;
 impl TurboCodeWireV1 {
     /// Encode a validated TurboCode using the supplied quantizer profile.
     pub fn encode(code: &TurboCode, profile: &TurboQuantizer) -> Result<Vec<u8>> {
+        FrameCodec::encode(code, profile, V1, None)
+    }
+
+    /// Decode and validate legacy v1 bytes against the supplied profile.
+    pub fn decode(bytes: &[u8], profile: &TurboQuantizer) -> Result<TurboCode> {
+        FrameCodec::decode(bytes, profile, V1).map(|(code, _)| code)
+    }
+}
+
+/// Encoder/decoder for the norm-aware v2 wire format.
+pub struct TurboCodeWireV2;
+
+impl TurboCodeWireV2 {
+    /// Encode a profile-bound code with its explicit residual norm.
+    pub fn encode(code: &TurboCodeV2, profile: &TurboQuantizer) -> Result<Vec<u8>> {
+        code.validate_profile(profile)?;
+        FrameCodec::encode(&code.legacy, profile, V2, Some(code.residual_norm()))
+    }
+
+    /// Decode only a v2 frame. Missing v1 residual norms cannot be inferred.
+    pub fn decode(bytes: &[u8], profile: &TurboQuantizer) -> Result<TurboCodeV2> {
+        let (legacy, norm) = FrameCodec::decode(bytes, profile, V2)?;
+        let norm = norm.ok_or_else(|| TurboQuantError::MalformedCode {
+            reason: "v2 TurboQuant residual norm missing".into(),
+        })?;
+        TurboCodeV2::new(legacy, norm, profile)
+    }
+}
+
+fn magic(version: u16) -> &'static [u8; 4] {
+    if version == V2 {
+        TURBO_CODE_WIRE_V2_MAGIC
+    } else {
+        TURBO_CODE_WIRE_MAGIC
+    }
+}
+
+struct FrameCodec;
+
+impl FrameCodec {
+    fn encode(
+        code: &TurboCode,
+        profile: &TurboQuantizer,
+        version: u16,
+        norm: Option<f32>,
+    ) -> Result<Vec<u8>> {
         code.validate_for(
             profile.dim(),
             profile.bits(),
@@ -33,7 +83,7 @@ impl TurboCodeWireV1 {
 
         let dim = checked_u32(profile.dim(), "dimension")?;
         let polar_bits = code.polar_code.bits;
-        let qjl_projections = checked_u32(profile.projections(), "projection count")?;
+        let qjl_projections = checked_u32(wire_projections(profile, version), "projection count")?;
         let polar_block_count = checked_u32(code.polar_code.radii.len(), "polar block count")?;
         let qjl_sign_count = checked_u32(
             match profile.mode() {
@@ -49,13 +99,14 @@ impl TurboCodeWireV1 {
             TurboMode::PolarWithQjl => bitpack::pack_signs(&code.residual_sketch.signs)?,
         };
         let payload_len = checked_u64(
-            code.polar_code.radii.len() * 4 + packed_angle_indices.len() + packed_signs.len(),
+            code.polar_code.radii.len() * 4 + packed_angle_indices.len() + packed_signs.len()
+                + if norm.is_some() { 4 } else { 0 },
             "payload length",
         )?;
 
         let mut bytes = Vec::with_capacity(42 + payload_len as usize);
-        bytes.extend_from_slice(TURBO_CODE_WIRE_MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(magic(version));
+        bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&rotation_flag(profile.rotation_kind()).to_le_bytes());
         bytes.push(VARIANT_TURBO_CODE);
         bytes.push(0);
@@ -73,19 +124,25 @@ impl TurboCodeWireV1 {
         }
         bytes.extend_from_slice(&packed_angle_indices);
         bytes.extend_from_slice(&packed_signs);
+        if let Some(norm) = norm {
+            bytes.extend_from_slice(&norm.to_le_bytes());
+        }
         Ok(bytes)
     }
 
-    /// Decode and validate TurboCode wire bytes against the supplied profile.
-    pub fn decode(bytes: &[u8], profile: &TurboQuantizer) -> Result<TurboCode> {
+    fn decode(
+        bytes: &[u8],
+        profile: &TurboQuantizer,
+        expected_version: u16,
+    ) -> Result<(TurboCode, Option<f32>)> {
         let mut cursor = WireCursor::new(bytes);
-        if cursor.read_exact(TURBO_CODE_WIRE_MAGIC.len())? != TURBO_CODE_WIRE_MAGIC {
+        if cursor.read_exact(4)? != magic(expected_version) {
             return Err(TurboQuantError::MalformedCode {
                 reason: "wrong TurboQuant wire magic".into(),
             });
         }
         let version = cursor.read_u16()?;
-        if version != VERSION {
+        if version != expected_version {
             return Err(TurboQuantError::MalformedCode {
                 reason: format!("unsupported TurboQuant wire version {version}"),
             });
@@ -133,7 +190,7 @@ impl TurboCodeWireV1 {
         };
         if dim != profile.dim()
             || polar_bits != expected_polar_bits
-            || qjl_projections != profile.projections()
+            || qjl_projections != wire_projections(profile, version)
         {
             return Err(TurboQuantError::MalformedCode {
                 reason: "wire header does not match quantizer profile".into(),
@@ -171,7 +228,7 @@ impl TurboCodeWireV1 {
             TurboMode::PolarOnly => 0,
             TurboMode::PolarWithQjl => profile.projections().div_ceil(8),
         };
-        let residual_bytes = sign_bytes;
+        let residual_bytes = sign_bytes + if version == V2 { 4 } else { 0 };
         let expected_payload_len = checked_u64(
             polar_block_count * 4 + angle_bytes + residual_bytes,
             "expected payload length",
@@ -212,6 +269,11 @@ impl TurboCodeWireV1 {
                 }
             }
         };
+        let norm = if version == V2 {
+            Some(cursor.read_f32()?)
+        } else {
+            None
+        };
         if cursor.offset() - payload_start != payload_len as usize {
             return Err(TurboQuantError::MalformedCode {
                 reason: "TurboQuant wire payload length mismatch".into(),
@@ -234,7 +296,15 @@ impl TurboCodeWireV1 {
             profile.projections(),
             profile.mode(),
         )?;
-        Ok(code)
+        Ok((code, norm))
+    }
+}
+
+fn wire_projections(profile: &TurboQuantizer, version: u16) -> usize {
+    if version == V2 && profile.mode() == TurboMode::PolarOnly {
+        0
+    } else {
+        profile.projections()
     }
 }
 

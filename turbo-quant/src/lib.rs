@@ -31,16 +31,21 @@
 //! let query_vector: Vec<f32> = vec![0.1; dim];    // your query here
 //!
 //! // Create a compressed sidecar for the database vector.
-//! let code = q.encode(&database_vector).unwrap();
+//! let code = q.encode_v2(&database_vector).unwrap();
 //!
 //! // At query time: estimate inner product without decompressing.
-//! let score = q.inner_product_estimate(&code, &query_vector).unwrap();
+//! let score = q.inner_product_estimate_v2(&code, &query_vector).unwrap();
 //!
 //! // Or just use PolarQuant for a simpler single-stage compressor.
 //! let pq = PolarQuantizer::new(dim, 8, 42).unwrap();
 //! let polar_code = pq.encode(&database_vector).unwrap();
 //! let polar_score = pq.inner_product_estimate(&polar_code, &query_vector).unwrap();
 //! ```
+//!
+//! For persisted v2 sidecars, pair [TurboQuantizer::encode_to_bytes_v2] with
+//! [TurboQuantizer::decode_code_from_bytes_v2] and distinguish the generation
+//! using [TurboQuantizer::profile_v2]. Legacy wire data cannot be upgraded in
+//! place: re-encode from the original vectors.
 //!
 //! ## Choosing Parameters
 //!
@@ -89,5 +94,10 @@ pub use profile::{CodecProfileV1, CompressionPolicyV1, CompressionReceiptV1, Val
 pub use qjl::{QjlProjectedQuery, QjlQuantizer, QjlSketch, QjlSketchProvenanceV1};
 pub use radius::{CompressedRadiiV1, RadiusCodecProfileV1};
 pub use rotation::{FastHadamardRotation, Rotation, RotationBackend, RotationKind, StoredRotation};
-pub use turbo::{BatchStats, TurboCode, TurboMode, TurboProjectedQuery, TurboQuantizer};
-pub use wire::{TurboCodeWireV1, TURBO_CODE_WIRE_MAGIC};
+pub use turbo::{
+    BatchStats, TurboCode, TurboCodeV2, TurboMode, TurboProjectedQuery, TurboProjectedQueryV2,
+    TurboQuantizer,
+};
+pub use wire::{
+    TurboCodeWireV1, TurboCodeWireV2, TURBO_CODE_WIRE_MAGIC, TURBO_CODE_WIRE_V2_MAGIC,
+};

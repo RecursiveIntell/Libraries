@@ -87,6 +87,81 @@ impl TurboCode {
     }
 }
 
+/// A norm-aware TurboQuant code bound to the profile that created it.
+///
+/// The legacy [TurboCode] shape cannot recover a residual scale. Persist
+/// this type with the v2 wire API; rebuilding v1 QJL frames requires their
+/// original vectors. The correction remains an approximate estimate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurboCodeV2 {
+    pub(crate) legacy: TurboCode,
+    residual_norm: f32,
+    profile: ProfileKeyV2,
+}
+
+impl TurboCodeV2 {
+    pub(crate) fn new(legacy: TurboCode, residual_norm: f32, q: &TurboQuantizer) -> Result<Self> {
+        if !residual_norm.is_finite() || residual_norm.is_sign_negative() {
+            return Err(TurboQuantError::MalformedCode {
+                reason: "v2 residual norm must be finite and non-negative (canonical positive zero)".into(),
+            });
+        }
+        if q.mode == TurboMode::PolarOnly && residual_norm != 0.0 {
+            return Err(TurboQuantError::MalformedCode {
+                reason: "v2 polar-only code cannot have a non-zero residual norm".into(),
+            });
+        }
+        legacy.validate_for(q.dim, q.bits, q.projections, q.mode)?;
+        Ok(Self {
+            legacy,
+            residual_norm,
+            profile: q.key_v2(),
+        })
+    }
+
+    /// Encoded Euclidean norm of the pre-sketch residual.
+    pub fn residual_norm(&self) -> f32 {
+        self.residual_norm
+    }
+
+    /// Packed radius/sign/angle payload bytes plus the norm, excluding the frame.
+    pub fn encoded_bytes(&self) -> usize {
+        self.legacy.encoded_bytes() + std::mem::size_of::<f32>()
+    }
+
+    pub(crate) fn validate_profile(&self, q: &TurboQuantizer) -> Result<()> {
+        self.profile.validate(q)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProfileKeyV2 {
+    dim: usize,
+    bits: u8,
+    projections: usize,
+    seed: u64,
+    mode: TurboMode,
+    rotation_kind: RotationKind,
+}
+
+impl ProfileKeyV2 {
+    fn validate(self, q: &TurboQuantizer) -> Result<()> {
+        if self != q.key_v2() {
+            return Err(TurboQuantError::MalformedCode {
+                reason: "v2 TurboQuant profile mismatch".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Profile-bound query preparation for norm-aware v2 scoring.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurboProjectedQueryV2 {
+    prepared: TurboProjectedQuery,
+    profile: ProfileKeyV2,
+}
+
 /// TurboQuant compressor: encodes vectors and estimates inner products.
 ///
 /// Configuration `(dim, bits, projections, seed)` fully determines the
@@ -246,6 +321,33 @@ impl TurboQuantizer {
         )
     }
 
+    /// Stable profile for the norm-aware wire format and scorer.
+    pub fn profile_v2(&self) -> CodecProfileV1 {
+        let mut profile = self.profile();
+        profile.storage_layout.push_str("_residual_norm_f32_wire_v2");
+        if self.mode == TurboMode::PolarWithQjl {
+            profile.score_semantics =
+                "approximate_inner_product_polar_plus_norm_scaled_qjl_residual".into();
+        }
+        profile.profile_digest = Some(profile.compute_digest());
+        profile
+    }
+
+    fn key_v2(&self) -> ProfileKeyV2 {
+        ProfileKeyV2 {
+            dim: self.dim,
+            bits: self.bits,
+            projections: if self.mode == TurboMode::PolarOnly {
+                0
+            } else {
+                self.projections
+            },
+            seed: self.seed,
+            mode: self.mode,
+            rotation_kind: self.rotation_kind(),
+        }
+    }
+
     /// Encode a vector into a [`TurboCode`].
     ///
     /// # Steps
@@ -254,6 +356,16 @@ impl TurboQuantizer {
     /// 3. Compute residual = original - reconstruction.
     /// 4. Sketch the residual with QJL.
     pub fn encode(&self, vector: &[f32]) -> Result<TurboCode> {
+        self.encode_components(vector, false).map(|(code, _)| code)
+    }
+
+    /// Encode a vector and retain the norm required for QJL residual scoring.
+    pub fn encode_v2(&self, vector: &[f32]) -> Result<TurboCodeV2> {
+        let (legacy, residual_norm) = self.encode_components(vector, true)?;
+        TurboCodeV2::new(legacy, residual_norm, self)
+    }
+
+    fn encode_components(&self, vector: &[f32], retain_norm: bool) -> Result<(TurboCode, f32)> {
         if vector.len() != self.dim {
             return Err(TurboQuantError::DimensionMismatch {
                 expected: self.dim,
@@ -281,10 +393,24 @@ impl TurboQuantizer {
             },
         };
 
-        Ok(TurboCode {
-            polar_code,
-            residual_sketch,
-        })
+        let residual_norm = if retain_norm && self.qjl.is_some() {
+            // Accumulate in f64 so a finite residual's norm is not lost to f32
+            // intermediate square overflow or underflow.
+            residual
+                .iter()
+                .map(|&r| f64::from(r).powi(2))
+                .sum::<f64>()
+                .sqrt() as f32
+        } else {
+            0.0
+        };
+        Ok((
+            TurboCode {
+                polar_code,
+                residual_sketch,
+            },
+            residual_norm,
+        ))
     }
 
     /// Encode a vector and return a receipt bound to the quantizer profile.
@@ -311,8 +437,9 @@ impl TurboQuantizer {
 
     /// Estimate ⟨original_vector, query⟩ from a [`TurboCode`] and raw query.
     ///
-    /// Combines the PolarQuant inner product estimate with the optional QJL
-    /// residual correction.
+    /// Historical compatibility API: in QJL mode this uses a unit residual
+    /// norm because the v1 code cannot store the true norm. For new QJL
+    /// integrations, use [Self::inner_product_estimate_v2].
     pub fn inner_product_estimate(&self, code: &TurboCode, query: &[f32]) -> Result<f32> {
         let projected = self.prepare_query(query)?;
         self.inner_product_estimate_prepared(code, &projected)
@@ -336,11 +463,44 @@ impl TurboQuantizer {
         })
     }
 
-    /// Estimate inner product using a prepared query.
+    /// Estimate inner product using a prepared query and the legacy unit-norm convention.
     pub fn inner_product_estimate_prepared(
         &self,
         code: &TurboCode,
         query: &TurboProjectedQuery,
+    ) -> Result<f32> {
+        self.score_prepared_with_norm(code, query, 1.0)
+    }
+
+    /// Prepare a v2 query, binding its projections to this codec profile.
+    pub fn prepare_query_v2(&self, query: &[f32]) -> Result<TurboProjectedQueryV2> {
+        Ok(TurboProjectedQueryV2 {
+            prepared: self.prepare_query(query)?,
+            profile: self.key_v2(),
+        })
+    }
+
+    /// Estimate inner product using a v2 code and its original residual norm.
+    pub fn inner_product_estimate_v2(&self, code: &TurboCodeV2, query: &[f32]) -> Result<f32> {
+        self.inner_product_estimate_prepared_v2(code, &self.prepare_query_v2(query)?)
+    }
+
+    /// Score a v2 code with projections prepared by the same codec profile.
+    pub fn inner_product_estimate_prepared_v2(
+        &self,
+        code: &TurboCodeV2,
+        query: &TurboProjectedQueryV2,
+    ) -> Result<f32> {
+        code.validate_profile(self)?;
+        query.profile.validate(self)?;
+        self.score_prepared_with_norm(&code.legacy, &query.prepared, code.residual_norm)
+    }
+
+    fn score_prepared_with_norm(
+        &self,
+        code: &TurboCode,
+        query: &TurboProjectedQuery,
+        residual_norm: f32,
     ) -> Result<f32> {
         code.validate_for(self.dim, self.bits, self.projections, self.mode)?;
 
@@ -349,7 +509,15 @@ impl TurboQuantizer {
             .inner_product_estimate_with_projected_query(&code.polar_code, &query.polar)?;
         let qjl_correction = match (&self.qjl, &query.qjl) {
             (Some(qjl), Some(qjl_query)) => {
-                qjl.inner_product_estimate_with_projected_query(&code.residual_sketch, qjl_query)?
+                if residual_norm == 0.0 {
+                    0.0
+                } else {
+                    qjl.inner_product_estimate_with_projected_query_and_source_norm(
+                        &code.residual_sketch,
+                        residual_norm,
+                        qjl_query,
+                    )?
+                }
             }
             (None, None) => 0.0,
             _ => {
@@ -385,7 +553,19 @@ impl TurboQuantizer {
     /// Uses: ||x - y||² = ||x||² + ||y||² - 2⟨x, y⟩.
     /// The code's norm is derived from stored polar radii (lossless).
     pub fn l2_distance_estimate(&self, code: &TurboCode, query: &[f32]) -> Result<f32> {
-        let ip = self.inner_product_estimate(code, query)?;
+        Self::squared_distance(code, query, self.inner_product_estimate(code, query)?)
+    }
+
+    /// Estimate squared L2 using the v2 norm-aware inner product.
+    pub fn l2_distance_estimate_v2(&self, code: &TurboCodeV2, query: &[f32]) -> Result<f32> {
+        Self::squared_distance(
+            &code.legacy,
+            query,
+            self.inner_product_estimate_v2(code, query)?,
+        )
+    }
+
+    fn squared_distance(code: &TurboCode, query: &[f32], ip: f32) -> Result<f32> {
         let query_norm_sq: f32 = query.iter().map(|x| x * x).sum();
         let code_norm_sq: f32 = code.polar_code.radii.iter().map(|r| r * r).sum();
         let distance = (query_norm_sq + code_norm_sq - 2.0 * ip).max(0.0);
@@ -422,6 +602,27 @@ impl TurboQuantizer {
         let code = self.decode_code_from_bytes(bytes)?;
         let prepared = self.prepare_query(query)?;
         self.inner_product_estimate_prepared(&code, &prepared)
+    }
+
+    /// Encode a norm-aware v2 wire artifact.
+    pub fn encode_to_bytes_v2(&self, vector: &[f32]) -> Result<Vec<u8>> {
+        crate::wire::TurboCodeWireV2::encode(&self.encode_v2(vector)?, self)
+    }
+
+    /// Decode a v2 wire artifact; legacy v1 is rejected rather than guessed.
+    pub fn decode_code_from_bytes_v2(&self, bytes: &[u8]) -> Result<TurboCodeV2> {
+        crate::wire::TurboCodeWireV2::decode(bytes, self)
+    }
+
+    /// Score norm-aware wire bytes against a raw query.
+    pub fn score_inner_product_from_bytes_v2(&self, bytes: &[u8], query: &[f32]) -> Result<f32> {
+        self.inner_product_estimate_v2(&self.decode_code_from_bytes_v2(bytes)?, query)
+    }
+
+    /// Approximate reconstruction of the v2 PolarQuant component.
+    pub fn decode_approximate_v2(&self, code: &TurboCodeV2) -> Result<Vec<f32>> {
+        code.validate_profile(self)?;
+        self.decode_approximate(&code.legacy)
     }
 
     /// Summary statistics for a batch of encoded vectors.
