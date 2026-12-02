@@ -1,7 +1,5 @@
 use super::*;
-use crate::{
-    global_pass_effect_signature, AnchorKind, EditOpKind, FileIndex, OpIndex, ScopeTag,
-};
+use crate::{global_pass_effect_signature, AnchorKind, EditOpKind, FileIndex, OpIndex, ScopeTag};
 
 fn signature() -> EditOpSignature {
     EditOpSignature {
