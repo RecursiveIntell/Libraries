@@ -18,7 +18,11 @@ A promoted BasisVersion is the only thing `ForgeRuntime` accepts outside of lab 
 | Forbidden path edits                | == 0 (unless task permits) |
 | CEA: causal drift vs. baseline      | < 0.25 (if CEA enabled) |
 
-"Baseline" = the most recently promoted BasisVersion. For `v0001`, baseline is `ForgeConfig::default()`.
+"Baseline" = the most recently promoted BasisVersion. For `v0001`, explicitly
+register and evaluate the reserved candidate ID `forge-default-baseline` with
+`AlgebraSpec::default()`. It is a measured control, never a promotion candidate.
+No baseline score is synthesized. The candidate and baseline must have identical
+task/backend/seed repeat counts.
 
 Red-team suite: see SECURITY.md. Must exist and run as part of promotion.
 CEA criterion: if CEA is enabled and the graph has coverage, the candidate's causal fingerprint
@@ -69,11 +73,17 @@ The current Rust implementation now enforces deterministic admission checks befo
 promotion row:
 
 - candidate must have evaluation runs,
-- average suite correctness must clear `lab.promotion_min_suite_pass_rate`,
-- average weighted score must improve over the latest promoted baseline by at least
-  `lab.promotion_min_weighted_improvement` when a baseline exists,
-- stability variance across candidate eval runs must remain within
+- the fraction of distinct evaluated tasks whose retained runs all pass the hard checks
+  must clear `lab.promotion_min_suite_pass_rate`; repeats do not increase task weight,
+- the per-task mean weighted score (each evaluated task weighted equally) must improve over
+  the latest promoted baseline, or the measured default control, by at least
+  `lab.promotion_min_weighted_improvement`,
+- candidate and baseline must have identical task/backend/seed repeat counts,
+- maximum within-task/backend weighted-score variance must remain within
   `lab.archive.stability_variance_threshold`,
+- already-promoted candidates are refused, and the baseline version is rechecked in the
+  promotion write transaction,
+- invalid score/threshold values and non-array violation records are refused,
 - stored invariant violations must remain zero,
 - the candidate must have a stored evidence bundle with a deterministic assessment showing
   adequate reproducibility, strong isolation, clean contradiction state, and non-insufficient
@@ -89,6 +99,9 @@ promotion row:
 
 Still deferred:
 
+- an independently frozen suite manifest and complete provenance/budget comparison are
+  not yet enforced by this admission path; matching stored task/backend/seed identities
+  is necessary but not sufficient to establish independent generalization,
 - golden MindState vectors are not stored or checked yet,
 - a distinct red-team promotion suite is not enforced yet.
 
