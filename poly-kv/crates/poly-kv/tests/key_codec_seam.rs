@@ -1,0 +1,393 @@
+mod common;
+
+use common::{blocks_for, build_pool, shape_mha};
+use poly_kv::*;
+use std::fs;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+#[derive(Debug, Clone)]
+struct TestKeyCodec {
+    id: &'static str,
+    version: &'static str,
+    revision: u8,
+    short_write: bool,
+    decode_calls: Arc<AtomicUsize>,
+}
+
+impl Default for TestKeyCodec {
+    fn default() -> Self {
+        Self {
+            id: "poly-kv-test:key:fixed-sixteenths",
+            version: "1",
+            revision: 0,
+            short_write: false,
+            decode_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl CodecProfile for TestKeyCodec {
+    fn codec_id(&self) -> CodecId {
+        CodecId::new(self.id).unwrap()
+    }
+    fn codec_version(&self) -> &str {
+        self.version
+    }
+    fn profile_digest(&self) -> CodecProfileDigest {
+        CodecProfileDigest::from_parts(&[b"private fixture profile", &[self.revision]])
+    }
+    fn fixed_rate_bits(&self) -> Option<u16> {
+        Some(8)
+    }
+    fn block_dim(&self) -> Option<u16> {
+        None
+    }
+    fn is_lossy(&self) -> bool {
+        true
+    }
+}
+
+impl TestKeyCodec {
+    fn header(shape: &KvTensorShape, layer: LayerId) -> [u8; 4] {
+        // Fit the synthetic fixture only; this is not a production codec.
+        [
+            0xa6,
+            layer.0 as u8,
+            shape.head_dim as u8,
+            u8::from(shape.layout == KvLayout::LayersTokensHeadsDim),
+        ]
+    }
+
+    fn quantize(x: f32) -> i8 {
+        (x * 16.0).round() as i8
+    }
+    fn reconstruct(x: i8) -> f32 {
+        f32::from(x) / 16.0
+    }
+}
+
+impl KeyCodec for TestKeyCodec {
+    fn encode_keys(
+        &self,
+        shape: &KvTensorShape,
+        layer: LayerId,
+        input: &[f32],
+    ) -> Result<Vec<u8>, PolyKvError> {
+        let mut bytes = Self::header(shape, layer).to_vec();
+        bytes.extend(input.iter().map(|&x| Self::quantize(x).to_le_bytes()[0]));
+        Ok(bytes)
+    }
+
+    fn decode_keys(
+        &self,
+        shape: &KvTensorShape,
+        layer: LayerId,
+        bytes: &[u8],
+        out: &mut [f32],
+    ) -> Result<(), PolyKvError> {
+        self.decode_calls.fetch_add(1, Ordering::Relaxed);
+        if !bytes.starts_with(&Self::header(shape, layer)) || bytes.len() != out.len() + 4 {
+            return Err(PolyKvError::Codec(
+                "fixture wire coordinate or length mismatch".into(),
+            ));
+        }
+        if !self.short_write {
+            for (value, &byte) in out.iter_mut().zip(&bytes[4..]) {
+                *value = Self::reconstruct(i8::from_le_bytes([byte]));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn builder(shape: KvTensorShape, max_key_mse: f64) -> PoolBuilder {
+    let mut policy = CompressionPolicyV1::alpha_reference();
+    policy.quality_gate.max_key_mse = max_key_mse;
+    SharedKvPool::builder()
+        .shape(shape)
+        .model_fingerprint(ModelFingerprint::new("synthetic:key-seam-model").unwrap())
+        .tokenizer_fingerprint(TokenizerFingerprint::new("synthetic:key-seam-tokenizer").unwrap())
+        .policy(policy)
+}
+
+fn custom() -> SharedKvPool {
+    let mut shape = shape_mha();
+    shape.layout = KvLayout::LayersTokensHeadsDim;
+    let blocks = blocks_for(&shape);
+    builder(shape, 0.01)
+        .custom_key_codec(TestKeyCodec::default())
+        .build_from_exact_blocks(blocks)
+        .unwrap()
+}
+
+fn with_store(test: &str, run: impl FnOnce(&KvPoolStore)) {
+    let dir = std::env::temp_dir().join(format!("key-codec-seam-{}-{test}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    run(&KvPoolStore::open(&dir).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn custom_keys_dispatch_on_build_read_bundle_directory_and_exact_tail() {
+    let original = custom();
+    let bundle = encode_pool_bundle(&original).unwrap();
+    let from_bundle =
+        decode_pool_bundle_with_codecs(&bundle, TestKeyCodec::default(), RawExactValueCodec)
+            .unwrap();
+    assert_eq!(encode_pool_bundle(&from_bundle).unwrap(), bundle);
+    with_store("roundtrip", |store| {
+        let stored = store.persist(&original).unwrap();
+        let from_disk = store
+            .load_pool_with_codecs(
+                &stored.manifest.manifest_digest,
+                TestKeyCodec::default(),
+                RawExactValueCodec,
+            )
+            .unwrap();
+
+        let shape = original.manifest().shape.clone();
+        let blocks = blocks_for(&shape);
+        let request =
+            KvSliceRequest::layer_span(LayerId(1), TokenSpan::new(0, shape.seq_len).unwrap())
+                .for_role(KvRole::Key);
+        let key_exact = blocks
+            .iter()
+            .find(|b| b.layer == LayerId(1) && b.role == KvRole::Key)
+            .unwrap();
+        let value_exact = blocks
+            .iter()
+            .find(|b| b.layer == LayerId(1) && b.role == KvRole::Value)
+            .unwrap();
+        let expected: Vec<_> = key_exact
+            .data
+            .iter()
+            .map(|&x| TestKeyCodec::reconstruct(TestKeyCodec::quantize(x)))
+            .collect();
+        assert_ne!(
+            expected, key_exact.data,
+            "the fixture must detect exact fallback"
+        );
+        let q8 = builder(shape.clone(), 0.01)
+            .build_from_exact_blocks(blocks.clone())
+            .unwrap();
+        assert_ne!(
+            q8.attach_reader(ReaderConfig::default())
+                .unwrap()
+                .decode_slice(request.clone())
+                .unwrap()
+                .data,
+            expected,
+            "the fixture must detect accidental Q8 fallback",
+        );
+
+        for pool in [&original, &from_bundle, &from_disk] {
+            assert_eq!(pool.manifest(), original.manifest());
+            let receipt = pool.build_receipt();
+            let expected_receipt = original.build_receipt();
+            assert_eq!(receipt.manifest_digest, expected_receipt.manifest_digest);
+            assert_eq!(receipt.input_digest, expected_receipt.input_digest);
+            assert_eq!(receipt.memory, expected_receipt.memory);
+            assert_eq!(receipt.quality_gate, expected_receipt.quality_gate);
+            // Directory receipts pass through legacy serde_json F64 parsing, which
+            // can round an evaluation metric by one ulp. The binary owner bundle
+            // is compared byte-for-byte separately.
+            for (reopened, original) in receipt
+                .compression_evals
+                .iter()
+                .zip(&expected_receipt.compression_evals)
+            {
+                assert_eq!(
+                    reopened.realized_encoded_bytes,
+                    original.realized_encoded_bytes
+                );
+                let reopened = &reopened.eval;
+                let original = &original.eval;
+                assert_eq!(reopened.passed, original.passed);
+                assert!((reopened.mse.unwrap() - original.mse.unwrap()).abs() <= f64::EPSILON);
+                assert!(
+                    (reopened.cosine_similarity.unwrap() - original.cosine_similarity.unwrap())
+                        .abs()
+                        <= f64::EPSILON
+                );
+                assert!(
+                    (reopened.max_abs_error.unwrap() - original.max_abs_error.unwrap()).abs()
+                        <= f64::EPSILON
+                );
+            }
+            let reader = pool.attach_reader(ReaderConfig::default()).unwrap();
+            let key = reader.decode_slice(request.clone()).unwrap();
+            assert_eq!(key.data, expected);
+            assert!(key.receipt.fallback.is_none());
+            assert_eq!(
+                key.receipt.source_encoded_bytes,
+                (expected.len() + 4) as u64
+            );
+            let fallback = reader.decode_slice_exact_fallback(request.clone()).unwrap();
+            assert_eq!(fallback.data, key_exact.data);
+            assert_eq!(fallback.receipt.fallback.unwrap().role, KvRole::Key);
+            let value = reader.decode_layer(LayerId(1)).unwrap().value.data;
+            assert_eq!(value, value_exact.data);
+
+            let mut branch = pool.fork(BranchConfig::new("fixture-branch")).unwrap();
+            branch
+                .append(&vec![7; shape.seq_len as usize], blocks.clone())
+                .unwrap();
+            let branch_state = branch.decode_combined_layer(LayerId(1)).unwrap();
+            assert_eq!(
+                branch_state.0,
+                [expected.as_slice(), &key_exact.data].concat()
+            );
+            assert_eq!(
+                branch_state.1,
+                [value_exact.data.as_slice(), &value_exact.data].concat()
+            );
+            assert_eq!(reader.decode_slice(request.clone()).unwrap().data, expected);
+        }
+
+        assert_eq!(
+            original.manifest().policy.key_codec_id,
+            TestKeyCodec::default().codec_id()
+        );
+        assert!(
+            original
+                .build_receipt()
+                .quality_gate
+                .observed_key_mse
+                .unwrap()
+                > 0.0
+        );
+        for report in original
+            .build_receipt()
+            .compression_evals
+            .iter()
+            .filter(|r| r.role == KvRole::Key)
+        {
+            assert_eq!(report.realized_encoded_bytes, (expected.len() + 4) as u64);
+            assert!(report.eval.passed);
+        }
+    });
+}
+
+#[test]
+fn unknown_codec_and_identity_mismatches_never_invoke_decoder() {
+    let pool = custom();
+    let bundle = encode_pool_bundle(&pool).unwrap();
+    let digest = pool.manifest().manifest_digest;
+    let q8_bundle = encode_pool_bundle(&build_pool(shape_mha())).unwrap();
+    assert!(decode_pool_bundle_with_value_codec(&bundle, RawExactValueCodec).is_err());
+    with_store("wrong-codec", |store| {
+        store.persist(&pool).unwrap();
+        assert!(store
+            .load_pool_with_value_codec(&digest, RawExactValueCodec)
+            .is_err());
+
+        let candidates = [
+            TestKeyCodec {
+                id: "poly-kv-test:another-key",
+                ..Default::default()
+            },
+            TestKeyCodec {
+                version: "2",
+                ..Default::default()
+            },
+            TestKeyCodec {
+                revision: 1,
+                ..Default::default()
+            },
+            TestKeyCodec {
+                id: "poly-kv:q8-key:symmetric-per-block",
+                ..Default::default()
+            },
+        ];
+        for custom in candidates {
+            let bundle_error =
+                decode_pool_bundle_with_codecs(&bundle, custom.clone(), RawExactValueCodec)
+                    .unwrap_err();
+            let disk_error = store
+                .load_pool_with_codecs(&digest, custom.clone(), RawExactValueCodec)
+                .unwrap_err();
+            assert!(matches!(bundle_error, PolyKvError::Manifest(_)));
+            assert!(matches!(disk_error, PolyKvError::Manifest(_)));
+            assert_eq!(custom.decode_calls.load(Ordering::Relaxed), 0);
+        }
+        let custom = TestKeyCodec::default();
+        assert!(
+            decode_pool_bundle_with_codecs(&q8_bundle, custom.clone(), RawExactValueCodec).is_err()
+        );
+        assert_eq!(custom.decode_calls.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn custom_codec_quality_is_independently_measured_and_partial_writes_are_rejected() {
+    let shape = shape_mha();
+    let blocks = blocks_for(&shape);
+    let too_low = builder(shape.clone(), 0.0)
+        .custom_key_codec(TestKeyCodec::default())
+        .build_from_exact_blocks(blocks.clone())
+        .unwrap_err();
+    assert!(matches!(too_low, PolyKvError::QualityGateFailed(_)));
+    let short = TestKeyCodec {
+        short_write: true,
+        ..Default::default()
+    };
+    let short_error = builder(shape.clone(), 0.01)
+        .custom_key_codec(short.clone())
+        .build_from_exact_blocks(blocks.clone())
+        .unwrap_err();
+    assert!(matches!(short_error, PolyKvError::Codec(reason) if reason.contains("did not fill")));
+
+    let reserved = TestKeyCodec {
+        id: "poly-kv:q8-key:symmetric-per-block",
+        ..Default::default()
+    };
+    let reserved_error = builder(shape, 0.01)
+        .custom_key_codec(reserved.clone())
+        .build_from_exact_blocks(blocks)
+        .unwrap_err();
+    assert!(
+        matches!(reserved_error, PolyKvError::Manifest(reason) if reason.contains("reserved legacy Q8"))
+    );
+    assert_eq!(reserved.decode_calls.load(Ordering::Relaxed), 0);
+
+    let bundle = encode_pool_bundle(&custom()).unwrap();
+    assert!(matches!(
+        decode_pool_bundle_with_codecs(&bundle, short, RawExactValueCodec),
+        Err(PolyKvError::Codec(reason)) if reason.contains("did not fill")
+    ));
+}
+
+#[cfg(feature = "fibquant-adapter")]
+#[test]
+fn q8_attention_and_fib_convenience_reopen_do_not_choose_a_custom_key_fallback() {
+    use poly_kv::adapters::fibquant::FibQuantValueCodec;
+    let shape = shape_mha();
+    let blocks = blocks_for(&shape);
+    let mut policy = CompressionPolicyV1::alpha_reference();
+    policy.quality_gate.max_key_mse = 0.01;
+    policy.quality_gate.max_value_mse = 1.0;
+    let value_codec = FibQuantValueCodec::new(shape.head_dim as usize, 2, 4, 7)
+        .unwrap()
+        .with_max_mse(1.0)
+        .unwrap();
+    let custom = builder(shape, 0.01)
+        .policy(policy)
+        .custom_key_codec(TestKeyCodec::default())
+        .value_codec(value_codec.clone())
+        .build_from_exact_blocks(blocks)
+        .unwrap();
+    let bundle = encode_pool_bundle(&custom).unwrap();
+    assert!(matches!(decode_fibquant_pool_bundle(&bundle, 1.0),
+        Err(PolyKvError::Manifest(reason)) if reason.contains("explicit codec admission")));
+    assert!(decode_pool_bundle_with_codecs(&bundle, TestKeyCodec::default(), value_codec).is_ok());
+    assert!(matches!(
+        custom.prepare_q8_fib_attention_index(0, 0),
+        Err(PolyKvError::UnsupportedAdapter {
+            adapter: "q8-fib-attention",
+            ..
+        })
+    ));
+}
