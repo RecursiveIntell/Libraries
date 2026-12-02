@@ -98,6 +98,4 @@ pub use turbo::{
     BatchStats, TurboCode, TurboCodeV2, TurboMode, TurboProjectedQuery, TurboProjectedQueryV2,
     TurboQuantizer,
 };
-pub use wire::{
-    TurboCodeWireV1, TurboCodeWireV2, TURBO_CODE_WIRE_MAGIC, TURBO_CODE_WIRE_V2_MAGIC,
-};
+pub use wire::{TurboCodeWireV1, TurboCodeWireV2, TURBO_CODE_WIRE_MAGIC, TURBO_CODE_WIRE_V2_MAGIC};

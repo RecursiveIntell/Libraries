@@ -103,7 +103,9 @@ impl TurboCodeV2 {
     pub(crate) fn new(legacy: TurboCode, residual_norm: f32, q: &TurboQuantizer) -> Result<Self> {
         if !residual_norm.is_finite() || residual_norm.is_sign_negative() {
             return Err(TurboQuantError::MalformedCode {
-                reason: "v2 residual norm must be finite and non-negative (canonical positive zero)".into(),
+                reason:
+                    "v2 residual norm must be finite and non-negative (canonical positive zero)"
+                        .into(),
             });
         }
         if q.mode == TurboMode::PolarOnly && residual_norm != 0.0 {
@@ -324,7 +326,9 @@ impl TurboQuantizer {
     /// Stable profile for the norm-aware wire format and scorer.
     pub fn profile_v2(&self) -> CodecProfileV1 {
         let mut profile = self.profile();
-        profile.storage_layout.push_str("_residual_norm_f32_wire_v2");
+        profile
+            .storage_layout
+            .push_str("_residual_norm_f32_wire_v2");
         if self.mode == TurboMode::PolarWithQjl {
             profile.score_semantics =
                 "approximate_inner_product_polar_plus_norm_scaled_qjl_residual".into();

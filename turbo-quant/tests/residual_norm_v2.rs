@@ -22,11 +22,15 @@ fn zero_defect_is_reproduced_in_legacy_and_absent_in_v2() {
     assert_eq!(q.inner_product_estimate_v2(&code, &query).unwrap(), 0.0);
     let prepared = q.prepare_query_v2(&query).unwrap();
     assert_eq!(
-        q.inner_product_estimate_prepared_v2(&code, &prepared).unwrap(),
+        q.inner_product_estimate_prepared_v2(&code, &prepared)
+            .unwrap(),
         0.0
     );
     let v2 = q.encode_to_bytes_v2(&zero).unwrap();
-    assert_eq!(q.score_inner_product_from_bytes_v2(&v2, &query).unwrap(), 0.0);
+    assert_eq!(
+        q.score_inner_product_from_bytes_v2(&v2, &query).unwrap(),
+        0.0
+    );
     assert_eq!(q.l2_distance_estimate_v2(&code, &query).unwrap(), 1.0);
 }
 
@@ -34,27 +38,47 @@ fn zero_defect_is_reproduced_in_legacy_and_absent_in_v2() {
 fn nonzero_residual_scales_and_prepared_and_wire_scores_match() {
     for rotation in [RotationKind::FastHadamard, RotationKind::StoredQr] {
         let q = TurboQuantizer::new_with_mode_and_rotation(
-            32, 4, 32, 71, TurboMode::PolarWithQjl, rotation,
-        ).unwrap();
-        let v: Vec<_> = (0..32).map(|i| ((i * 11 % 43) as f32 - 21.0) / 20.0).collect();
+            32,
+            4,
+            32,
+            71,
+            TurboMode::PolarWithQjl,
+            rotation,
+        )
+        .unwrap();
+        let v: Vec<_> = (0..32)
+            .map(|i| ((i * 11 % 43) as f32 - 21.0) / 20.0)
+            .collect();
         let v10: Vec<_> = v.iter().map(|x| x * 10.0).collect();
         let query = basis(32, 8);
         let c = q.encode_v2(&v).unwrap();
         let c10 = q.encode_v2(&v10).unwrap();
         let recon = q.decode_approximate_v2(&c).unwrap();
-        let expected = v.iter().zip(recon).map(|(a,b)| f64::from(a-b).powi(2))
-            .sum::<f64>().sqrt() as f32;
+        let expected = v
+            .iter()
+            .zip(recon)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            .sqrt() as f32;
         assert!(expected > 0.0);
         assert_eq!(c.residual_norm(), expected);
         assert!((c10.residual_norm() - 10.0 * expected).abs() < 1e-4);
         let prepared = q.prepare_query_v2(&query).unwrap();
         let score = q.inner_product_estimate_v2(&c, &query).unwrap();
-        let score10 = q.inner_product_estimate_prepared_v2(&c10, &prepared).unwrap();
+        let score10 = q
+            .inner_product_estimate_prepared_v2(&c10, &prepared)
+            .unwrap();
         assert!((score10 - 10.0 * score).abs() < 1e-4, "{score10} / {score}");
-        assert_eq!(score, q.inner_product_estimate_prepared_v2(&c, &prepared).unwrap());
+        assert_eq!(
+            score,
+            q.inner_product_estimate_prepared_v2(&c, &prepared).unwrap()
+        );
         let bytes = q.encode_to_bytes_v2(&v).unwrap();
         assert_eq!(q.decode_code_from_bytes_v2(&bytes).unwrap(), c);
-        assert_eq!(q.score_inner_product_from_bytes_v2(&bytes, &query).unwrap(), score);
+        assert_eq!(
+            q.score_inner_product_from_bytes_v2(&bytes, &query).unwrap(),
+            score
+        );
     }
 }
 
@@ -89,11 +113,18 @@ fn v2_code_wire_and_prepared_query_refuse_other_profile() {
     let query = basis(16, 0);
     let code = q.encode_v2(&query).unwrap();
     assert_ne!(q.profile_v2().profile_digest, q.profile().profile_digest);
-    assert_ne!(q.profile_v2().profile_digest, q2.profile_v2().profile_digest);
-    assert!(q2.decode_code_from_bytes_v2(&q.encode_to_bytes_v2(&query).unwrap()).is_err());
+    assert_ne!(
+        q.profile_v2().profile_digest,
+        q2.profile_v2().profile_digest
+    );
+    assert!(q2
+        .decode_code_from_bytes_v2(&q.encode_to_bytes_v2(&query).unwrap())
+        .is_err());
     assert!(q2.inner_product_estimate_v2(&code, &query).is_err());
     let other_prepared = q2.prepare_query_v2(&query).unwrap();
-    assert!(q.inner_product_estimate_prepared_v2(&code, &other_prepared).is_err());
+    assert!(q
+        .inner_product_estimate_prepared_v2(&code, &other_prepared)
+        .is_err());
 }
 
 #[test]
@@ -103,7 +134,12 @@ fn polar_only_normalizes_unused_projections_and_forbids_nonzero_norm() {
     let query = basis(16, 0);
     let mut bytes = q.encode_to_bytes_v2(&query).unwrap();
     assert_eq!(bytes, q0.encode_to_bytes_v2(&query).unwrap());
-    assert_eq!(q0.decode_code_from_bytes_v2(&bytes).unwrap().residual_norm(), 0.0);
+    assert_eq!(
+        q0.decode_code_from_bytes_v2(&bytes)
+            .unwrap()
+            .residual_norm(),
+        0.0
+    );
     let tail = bytes.len() - 4;
     bytes[tail..].copy_from_slice(&1.0f32.to_le_bytes());
     assert!(q.decode_code_from_bytes_v2(&bytes).is_err());
@@ -128,8 +164,7 @@ fn legacy_wire_matches_pre_fix_golden() {
 #[test]
 fn standalone_stages_agree_on_sparse_near_ties() {
     let seed = 42u64;
-    let polar = PolarQuantizer::new_with_rotation(16, 3, seed, RotationKind::FastHadamard)
-        .unwrap();
+    let polar = PolarQuantizer::new_with_rotation(16, 3, seed, RotationKind::FastHadamard).unwrap();
     let qjl = QjlQuantizer::new(16, 32, seed.wrapping_add(0xCAFE_BABE_0000_0001)).unwrap();
     let turbo = TurboQuantizer::new(16, 4, 32, seed).unwrap();
     let mut query = basis(16, 0);
@@ -144,10 +179,14 @@ fn standalone_stages_agree_on_sparse_near_ties() {
         let residual: Vec<_> = input.iter().zip(&recon).map(|(a, b)| a - b).collect();
         let (sketch, provenance) = qjl.sketch_with_provenance(&residual, None).unwrap();
         let expected = polar.inner_product_estimate(&polar_code, &query).unwrap()
-            + qjl.inner_product_estimate_with_provenance(&sketch, &provenance, &query).unwrap();
+            + qjl
+                .inner_product_estimate_with_provenance(&sketch, &provenance, &query)
+                .unwrap();
 
         let code = turbo.encode_v2(&input).unwrap();
-        let score = turbo.inner_product_estimate_prepared_v2(&code, &prepared).unwrap();
+        let score = turbo
+            .inner_product_estimate_prepared_v2(&code, &prepared)
+            .unwrap();
         assert!((score - expected).abs() < 1e-6, "{score} vs {expected}");
         scores.push(score);
     }

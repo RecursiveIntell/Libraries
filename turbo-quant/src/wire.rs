@@ -99,7 +99,9 @@ impl FrameCodec {
             TurboMode::PolarWithQjl => bitpack::pack_signs(&code.residual_sketch.signs)?,
         };
         let payload_len = checked_u64(
-            code.polar_code.radii.len() * 4 + packed_angle_indices.len() + packed_signs.len()
+            code.polar_code.radii.len() * 4
+                + packed_angle_indices.len()
+                + packed_signs.len()
                 + if norm.is_some() { 4 } else { 0 },
             "payload length",
         )?;
