@@ -1128,7 +1128,7 @@ impl FibGenerationRejection {
 struct AdmittedFibQuantGeneration {
     generation: ProveKvPoolGenerationV1,
     pool: poly_kv::SharedKvPool,
-    prepared: poly_kv::pool::PreparedCompressedIndex,
+    prepared: poly_kv::PreparedFibEmbeddingIndex,
     item_map: Vec<ProveKvPoolItemMapEntryV1>,
     rows_by_id: HashMap<String, VectorRow>,
 }
@@ -1263,11 +1263,11 @@ fn admit_fibquant_generation(
             ));
         }
     }
-    let prepared = pool.prepare_compressed_index(0, 0).map_err(|error| {
+    let prepared = pool.prepare_fib_embedding_index().map_err(|error| {
         FibGenerationRejection::new("fibquant_generation_bundle_invalid", error.to_string())
     })?;
-    if prepared.fib_profile_digest != generation.codec_profile
-        || prepared.num_tokens != generation.item_count
+    if prepared.fib_profile_digest() != generation.codec_profile
+        || prepared.num_tokens() != generation.item_count
     {
         return Err(FibGenerationRejection::new(
             "fibquant_generation_profile_mismatch",
@@ -1433,14 +1433,12 @@ fn fibquant_vector_outcome(
         .max(pool_size)
         .min(item_count);
     let score_candidates = |top_k| {
-        admitted.pool.attention_topk_compressed_prepared(
-            &admitted.prepared,
-            &normalized_query,
-            top_k,
-        )
+        admitted
+            .pool
+            .fib_embedding_topk_prepared(&admitted.prepared, &normalized_query, top_k)
     };
-    let mut selection = match score_candidates(candidate_cap) {
-        Ok(selection) => selection,
+    let mut candidates = match score_candidates(candidate_cap) {
+        Ok(candidates) => candidates,
         Err(error) => {
             return compressed_vector_fallback(
                 conn,
@@ -1460,8 +1458,8 @@ fn fibquant_vector_outcome(
         }
     };
 
-    let collect_hits = |hits: &[poly_kv::pool::CompressedAttentionHit]| {
-        hits.iter()
+    let collect_hits = |candidates: &[poly_kv::FibEmbeddingCandidate]| {
+        candidates.iter()
             .enumerate()
             .filter_map(|(approximate_rank, candidate)| {
                 let entry = admitted.item_map.get(candidate.token_index)?;
@@ -1486,12 +1484,12 @@ fn fibquant_vector_outcome(
             })
             .collect::<Vec<_>>()
     };
-    let mut exact_hits = collect_hits(&selection.hits);
+    let mut exact_hits = collect_hits(&candidates);
     let mut degradations = Vec::new();
     if exact_hits.len() < pool_size && candidate_cap < item_count {
         candidate_cap = item_count;
-        selection = match score_candidates(candidate_cap) {
-            Ok(selection) => selection,
+        candidates = match score_candidates(candidate_cap) {
+            Ok(candidates) => candidates,
             Err(error) => {
                 return compressed_vector_fallback(
                     conn,
@@ -1510,15 +1508,15 @@ fn fibquant_vector_outcome(
                 )
             }
         };
-        exact_hits = collect_hits(&selection.hits);
+        exact_hits = collect_hits(&candidates);
         degradations.push(
             "post-filter candidates under-returned; compressed scoring expanded to the complete admitted generation before exact rerank"
                 .to_string(),
         );
     }
     metadata.approximate_scanned_count = Some(item_count);
-    metadata.approximate_candidate_count = Some(selection.hits.len());
-    metadata.approximate_returned_count = Some(selection.hits.len());
+    metadata.approximate_candidate_count = Some(candidates.len());
+    metadata.approximate_returned_count = Some(candidates.len());
     metadata.exact_rerank_count = Some(exact_hits.len());
     exact_hits.sort_by(|left, right| {
         right
@@ -4717,6 +4715,112 @@ mod tests {
 
     #[cfg(feature = "fib-quant-codec")]
     #[test]
+    fn fibquant_mixed_slots_reject_generation_and_preserve_filtered_exact_fallback() {
+        use poly_kv::adapters::fibquant::FibQuantValueCodec;
+
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        crate::db::run_migrations(&conn).expect("schema migrations");
+        insert_hostile_fibquant_facts(&conn);
+        let config = hostile_fibquant_config();
+        let published =
+            rebuild_fibquant_pool_generation(&conn, 8, &config).expect("valid generation");
+        let mut generation = crate::db::latest_ready_provekv_pool_generation(&conn)
+            .unwrap()
+            .unwrap()
+            .generation;
+        let mut item_map =
+            crate::db::load_provekv_pool_item_map(&conn, &published.generation_id).unwrap();
+        let valid_payload =
+            crate::db::load_provekv_pool_payload(&conn, &published.generation_id).unwrap();
+        let valid_pool =
+            decode_fibquant_pool_bundle(&valid_payload, config.fib_quant_max_value_mse).unwrap();
+        let shape = valid_pool.manifest().shape.clone();
+        let mut embeddings = valid_pool
+            .exact_fallback_ref()
+            .unwrap()
+            .find(KvRole::Key, LayerId(0))
+            .unwrap()
+            .data
+            .clone();
+        // The normal builder rejects zero-norm embeddings. Emulate an older or
+        // externally prepared ready bundle with an internally valid mixed wire
+        // encoding, while leaving SQLite's authoritative rows intact.
+        embeddings[8..16].fill(0.0);
+        let blocks: Vec<_> = [KvRole::Key, KvRole::Value]
+            .into_iter()
+            .map(|role| {
+                ExactKvBlock::new(role, LayerId(0), shape.clone(), embeddings.clone()).unwrap()
+            })
+            .collect();
+        let codec = FibQuantValueCodec::new(
+            8,
+            config.fib_quant_block_size,
+            config.fib_quant_codebook_size,
+            config.fib_quant_seed,
+        )
+        .unwrap()
+        .with_max_mse(config.fib_quant_max_value_mse)
+        .unwrap();
+        let mixed = PoolBuilder::default()
+            .shape(shape)
+            .model_fingerprint(valid_pool.manifest().model_fingerprint.clone())
+            .tokenizer_fingerprint(valid_pool.manifest().tokenizer_fingerprint.clone())
+            .policy(valid_pool.manifest().policy.clone())
+            .exact_fallback(ExactFallback::from_blocks(blocks.clone()))
+            .key_codec(Q8KeyCodec::symmetric_per_block())
+            .value_codec(codec)
+            .build_from_blocks(blocks)
+            .unwrap();
+        let payload = encode_pool_bundle(&mixed).unwrap();
+        generation.pool_manifest_digest = mixed.manifest().manifest_digest.to_string();
+        generation.source_digest = mixed.build_receipt().input_digest.to_string();
+        generation.payload_bytes = payload.len() as u64;
+        generation.created_at += chrono::Duration::seconds(1);
+        generation.generation_id = generation_identity(
+            &generation.embedding_snapshot_digest,
+            &generation.source_digest,
+            &generation.pool_manifest_digest,
+            &generation.codec_profile,
+            8,
+            &payload,
+            &item_map,
+        );
+        for entry in &mut item_map {
+            entry.generation_id.clone_from(&generation.generation_id);
+        }
+        crate::db::insert_provekv_pool_generation(&conn, &generation, &payload, &item_map).unwrap();
+        let ready = crate::db::latest_ready_provekv_pool_generation(&conn)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.generation, generation);
+
+        let rejection = admit_fibquant_generation(&conn, 8, &config)
+            .err()
+            .expect("mixed bundle must fail generation admission");
+        assert_eq!(rejection.code, "fibquant_generation_bundle_invalid");
+        assert!(rejection.detail.contains("raw fallback rows"));
+
+        let query = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let namespaces = Some(&["keep"][..]);
+        let sources = Some(&[SearchSourceType::Facts][..]);
+        let fallback =
+            fibquant_vector_outcome(&conn, &query, 1, -1.0, &config, namespaces, sources, None)
+                .unwrap();
+        let exact =
+            brute_force_vector_outcome(&conn, &query, 1, -1.0, namespaces, sources, None).unwrap();
+        assert_eq!(fallback.candidate_backend, "exact_f32_fallback");
+        assert_eq!(fallback.fallback.as_deref(), Some(rejection.code));
+        assert_eq!(fallback.exact_rerank, exact.exact_rerank);
+        assert!(fallback.receipt_metadata.artifact_generation_id.is_none());
+        assert!(fallback.receipt_metadata.approximate_candidate_count.is_none());
+        assert_eq!(fallback.hits.len(), 1);
+        assert_eq!(fallback.hits[0].id, "fact:b");
+        assert_eq!(fallback.hits[0].id, exact.hits[0].id);
+        assert_eq!(fallback.hits[0].similarity, exact.hits[0].similarity);
+    }
+
+    #[cfg(feature = "fib-quant-codec")]
+    #[test]
     fn fibquant_namespace_filter_expands_candidates_before_exact_rerank() {
         let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
         crate::db::run_migrations(&conn).expect("schema migrations");
@@ -4823,10 +4927,9 @@ mod tests {
                 .expect("normalize query");
             let selection = admitted
                 .pool
-                .attention_topk_compressed_prepared(&admitted.prepared, &normalized, 64)
+                .fib_embedding_topk_prepared(&admitted.prepared, &normalized, 64)
                 .expect("compressed candidates");
             let approximate_rank = selection
-                .hits
                 .iter()
                 .position(|hit| hit.token_index == index)
                 .expect("self candidate");
@@ -4852,6 +4955,15 @@ mod tests {
         assert_eq!(outcome.hits[0].source_rank, Some(approximate_rank));
         assert!(approximate_rank > 1);
         assert!(outcome.hits[0].reranked_from_f32);
+        assert_eq!(
+            outcome.hits[0].similarity,
+            f64::from(cosine_similarity(&query, &query).unwrap())
+        );
+        assert_eq!(
+            outcome.receipt_metadata.approximate_candidate_count,
+            Some(64)
+        );
+        assert_eq!(outcome.receipt_metadata.exact_rerank_count, Some(64));
     }
 
     #[cfg(feature = "fib-quant-codec")]
