@@ -1147,6 +1147,113 @@ impl BranchHandle {
         Ok(())
     }
 
+    /// Atomically append a checked batch of tokens and exact layer/role blocks.
+    ///
+    /// Each block must use the pool shape with its sequence length replaced by
+    /// this batch's token count. A nonempty batch must provide exactly one block
+    /// for every layer and role. Values must be finite and cover complete rows.
+    /// An empty token and block batch is a no-op.
+    ///
+    /// This validates only the new batch. It does not validate existing tails
+    /// created by the legacy append APIs, or prove that supplied KV values were
+    /// computed from the supplied token IDs.
+    pub fn append_checked(
+        &mut self,
+        tokens: &[u32],
+        blocks: Vec<ExactKvBlock>,
+    ) -> Result<(), PolyKvError> {
+        if tokens.is_empty() {
+            return if blocks.is_empty() {
+                Ok(())
+            } else {
+                Err(PolyKvError::InvalidShape {
+                    reason: "a checked append with no tokens must have no blocks".into(),
+                })
+            };
+        }
+
+        let token_count = u64::try_from(tokens.len()).map_err(|_| PolyKvError::InvalidShape {
+            reason: "checked branch token count overflows u64".into(),
+        })?;
+        let next_seq_len = self
+            .current_seq_len
+            .checked_add(token_count)
+            .ok_or_else(|| PolyKvError::InvalidShape {
+                reason: "checked branch sequence length overflows u64".into(),
+            })?;
+        let mut shape = self.pool.inner.manifest.shape.clone();
+        shape.seq_len = token_count;
+        if matches!(shape.layout, KvLayout::RuntimeSpecific(_)) {
+            return Err(PolyKvError::InvalidShape {
+                reason: "checked branch append requires a canonical layout".into(),
+            });
+        }
+        let slot_count =
+            (shape.layers as usize)
+                .checked_mul(2)
+                .ok_or_else(|| PolyKvError::InvalidShape {
+                    reason: "checked branch layer/role count overflows usize".into(),
+                })?;
+        if blocks.len() != slot_count {
+            return Err(PolyKvError::ShapeMismatch {
+                reason: format!(
+                    "checked branch append requires {slot_count} layer/role blocks, got {}",
+                    blocks.len()
+                ),
+            });
+        }
+
+        let key_len = shape.layer_element_count(KvRole::Key)?;
+        let value_len = shape.layer_element_count(KvRole::Value)?;
+        let mut seen = vec![false; slot_count];
+        for block in &blocks {
+            if block.layer.0 >= shape.layers || block.shape != shape {
+                return Err(PolyKvError::ShapeMismatch {
+                    reason: format!(
+                        "checked tail {:?} layer {} does not match batch shape",
+                        block.role, block.layer.0
+                    ),
+                });
+            }
+            let (role_index, expected_len) = match block.role {
+                KvRole::Key => (0, key_len),
+                KvRole::Value => (1, value_len),
+            };
+            let slot = block.layer.0 as usize * 2 + role_index;
+            if std::mem::replace(&mut seen[slot], true) {
+                return Err(PolyKvError::ShapeMismatch {
+                    reason: format!(
+                        "duplicate checked tail {:?} layer {}",
+                        block.role, block.layer.0
+                    ),
+                });
+            }
+            if block.data.len() != expected_len || block.data.iter().any(|value| !value.is_finite())
+            {
+                return Err(PolyKvError::ShapeMismatch {
+                    reason: format!(
+                        "checked tail {:?} layer {} requires {expected_len} finite values",
+                        block.role, block.layer.0
+                    ),
+                });
+            }
+        }
+
+        let reserve_error = |error| PolyKvError::InvalidShape {
+            reason: format!("cannot reserve checked branch tail: {error}"),
+        };
+        self.tail_tokens
+            .try_reserve(tokens.len())
+            .map_err(reserve_error)?;
+        self.tail_blocks
+            .try_reserve(blocks.len())
+            .map_err(reserve_error)?;
+        self.tail_tokens.extend_from_slice(tokens);
+        self.tail_blocks.extend(blocks);
+        self.current_seq_len = next_seq_len;
+        Ok(())
+    }
+
     /// Decode the shared prefix and exact branch tail in the pool's declared
     /// layout. Tail blocks are joined in append order within each layer/role.
     ///
@@ -1247,5 +1354,44 @@ impl Drop for BranchHandle {
     fn drop(&mut self) {
         // Branch cleanup: no shared state mutation needed.
         // The pool reference is released via Arc drop.
+    }
+}
+
+#[cfg(test)]
+mod checked_tail_tests {
+    use super::*;
+
+    #[test]
+    fn checked_tail_rejects_sequence_overflow_without_changing_branch() {
+        let shape = KvTensorShape::gqa(
+            1,
+            1,
+            1,
+            1,
+            1,
+            KvLayout::LayersHeadsTokensDim,
+            crate::DType::F32,
+        )
+        .unwrap();
+        let blocks: Vec<_> = [KvRole::Key, KvRole::Value]
+            .into_iter()
+            .map(|role| ExactKvBlock::new(role, LayerId(0), shape.clone(), vec![1.0]).unwrap())
+            .collect();
+        let pool = SharedKvPool::builder()
+            .shape(shape)
+            .model_fingerprint(ModelFingerprint::new("synthetic:checked-overflow").unwrap())
+            .tokenizer_fingerprint(TokenizerFingerprint::new("synthetic:checked-overflow").unwrap())
+            .exact_fallback(ExactFallback::from_blocks(blocks.clone()))
+            .build_from_blocks(blocks.clone())
+            .unwrap();
+        let mut branch = pool.fork(BranchConfig::new("checked-overflow")).unwrap();
+        branch.current_seq_len = u64::MAX;
+        assert!(matches!(
+            branch.append_checked(&[1], blocks),
+            Err(PolyKvError::InvalidShape { reason }) if reason.contains("sequence length overflows")
+        ));
+        assert_eq!(branch.current_seq_len(), u64::MAX);
+        assert!(branch.tail_tokens.is_empty());
+        assert!(branch.tail_blocks.is_empty());
     }
 }
