@@ -388,3 +388,86 @@ fn h6_anti_fluff_guard() {
         "Novelty should be 0.0 due to anti-fluff guard, got {novelty}"
     );
 }
+
+#[test]
+fn archive_uses_retained_repeat_evidence_for_stability_niches() {
+    let (_dir, store) = open_test_store();
+    let config = ForgeConfig::default();
+    let patch = StructuredPatch {
+        patch_id: uuid::Uuid::new_v4(),
+        summary: "stability witness".into(),
+        edits: vec![],
+        notes: vec![],
+    };
+    let score = |weighted_total| ScoreVector {
+        correctness: 1.0,
+        novelty: 0.1,
+        stability: 0.0,
+        weighted_total,
+        cea_confidence: None,
+        cea_predicted_correctness: None,
+    };
+    for (candidate, values, expected) in [
+        ("no-repeat", vec![0.9], "unmeasured"),
+        ("consistent", vec![0.8, 0.8], "stable"),
+        ("variable", vec![0.0, 1.0], "variable"),
+    ] {
+        for (index, value) in values.into_iter().enumerate() {
+            let eval_id = format!("{candidate}-{index}");
+            store
+                .insert_eval_run(
+                    &eval_id,
+                    candidate,
+                    "task",
+                    "host",
+                    0,
+                    "mind",
+                    "patch",
+                    "structure",
+                    &serde_json::to_string(&score(value)).unwrap(),
+                    "[]",
+                    "inline:test",
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            archive_insert(&store, candidate, &score(0.9), &patch, &config, None).unwrap(),
+            ArchiveUpdate::Inserted
+        );
+        let unknown = compute_cell_key(&score(0.9), &patch, &config);
+        let key = unknown.replace(":unmeasured:", &format!(":{expected}:"));
+        assert_eq!(
+            store.get_archive_cell(&key).unwrap().unwrap().candidate_id,
+            candidate
+        );
+    }
+}
+
+#[test]
+fn archive_refuses_nonfinite_scores() {
+    let (_dir, store) = open_test_store();
+    let patch = StructuredPatch {
+        patch_id: uuid::Uuid::new_v4(),
+        summary: "invalid score".into(),
+        edits: vec![],
+        notes: vec![],
+    };
+    let scores = ScoreVector {
+        correctness: f64::NAN,
+        novelty: 0.0,
+        stability: 0.0,
+        weighted_total: 0.0,
+        cea_confidence: None,
+        cea_predicted_correctness: None,
+    };
+    assert!(archive_insert(
+        &store,
+        "invalid",
+        &scores,
+        &patch,
+        &ForgeConfig::default(),
+        None,
+    )
+    .is_err());
+}
