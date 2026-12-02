@@ -121,10 +121,23 @@ fn branch_isolation_under_mutation() {
     let (keys_a, _) = branch_a.decode_combined_layer(LayerId(0)).unwrap();
     let (keys_b, _) = branch_b.decode_combined_layer(LayerId(0)).unwrap();
     assert_ne!(keys_a, keys_b, "branches must be isolated");
-    // But shared prefix portions should still match.
-    let shared_len =
-        (shape.key_heads as usize) * (shape.seq_len as usize) * (shape.head_dim as usize);
-    assert_eq!(&keys_a[..shared_len], &keys_b[..shared_len]);
+    // The shared prefix still matches within each head. The legacy key-only
+    // append adds one exact row per head without requiring token bookkeeping.
+    let shared_head_len = shape.seq_len as usize * shape.head_dim as usize;
+    let combined_head_len = shared_head_len + shape.head_dim as usize;
+    let prefix = pool
+        .attach_reader(Default::default())
+        .unwrap()
+        .decode_layer(LayerId(0))
+        .unwrap()
+        .key
+        .data;
+    for head in 0..shape.key_heads as usize {
+        let start = head * combined_head_len;
+        let expected = &prefix[head * shared_head_len..(head + 1) * shared_head_len];
+        assert_eq!(&keys_a[start..start + shared_head_len], expected);
+        assert_eq!(&keys_b[start..start + shared_head_len], expected);
+    }
 }
 
 #[test]
