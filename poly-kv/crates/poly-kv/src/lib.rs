@@ -1,6 +1,8 @@
 #![doc = "Shared KV-cache pool primitives for receipt-bearing compression experiments."]
 
 pub mod adapters;
+#[cfg(feature = "fibquant-adapter")]
+mod attention;
 pub mod codecs;
 #[cfg(feature = "fibquant-adapter")]
 mod embedding;
@@ -13,6 +15,8 @@ pub mod reader;
 pub mod receipts;
 pub mod store;
 
+#[cfg(feature = "fibquant-adapter")]
+pub use attention::PreparedQ8FibAttentionIndex;
 pub use codecs::q8_keys::{Q8KeyBlock, Q8KeyCodec};
 pub use codecs::raw_exact::{ExactFallback, ExactFallbackRef, ExactKvBlock, RawExactCodec};
 pub use codecs::value::{RawExactValueCodec, ValueCodec};
