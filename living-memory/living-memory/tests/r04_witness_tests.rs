@@ -62,6 +62,34 @@ fn insert_eval_run(store: &ForgeStore, candidate_id: &str, eval_id: &str, weight
             None,
         )
         .unwrap();
+    // Explicit synthetic default-control evaluations for bootstrap witnesses.
+    if candidate_id != "baseline" && store.count_promotions().unwrap() == 0 {
+        let baseline_id = "forge-default-baseline";
+        if store.get_candidate_spec(baseline_id).is_err() {
+            insert_candidate(store, baseline_id);
+        }
+        let baseline_scores = ScoreVector {
+            correctness: 0.0,
+            weighted_total: 0.0,
+            ..scores
+        };
+        store
+            .insert_eval_run(
+                &format!("default-control:{eval_id}"),
+                baseline_id,
+                "task-1",
+                "host",
+                0,
+                "default-mindstate",
+                "default-patch",
+                "default-structure",
+                &serde_json::to_string(&baseline_scores).unwrap(),
+                "[]",
+                "inline:test",
+                None,
+            )
+            .unwrap();
+    }
 }
 
 fn clean_assessment() -> EvidenceAssessment {

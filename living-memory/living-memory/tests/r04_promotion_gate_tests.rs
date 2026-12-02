@@ -105,6 +105,30 @@ fn store_with_stored_bundle(bundle: &ExperimentEvidenceBundle) -> (TempDir, Forg
         )
         .unwrap();
     store
+        .insert_candidate("forge-default-baseline", &spec, "[]", "active")
+        .unwrap();
+    let baseline_scores = ScoreVector {
+        correctness: 0.0,
+        weighted_total: 0.0,
+        ..scores
+    };
+    store
+        .insert_eval_run(
+            "eval-default",
+            "forge-default-baseline",
+            "task-1",
+            "host",
+            0,
+            "default-mindstate",
+            "default-patch",
+            "default-structure",
+            &serde_json::to_string(&baseline_scores).unwrap(),
+            "[]",
+            "inline:test",
+            None,
+        )
+        .unwrap();
+    store
         .insert_evidence_bundle(
             "bundle-gap",
             "cand",
