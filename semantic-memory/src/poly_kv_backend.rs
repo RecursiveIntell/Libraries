@@ -501,6 +501,21 @@ impl VectorBackend for PolyKvBackend {
     }
 }
 
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let (dot, na, nb) = a
+        .iter()
+        .zip(b.iter())
+        .fold((0.0f32, 0.0f32, 0.0f32), |(d, na, nb), (x, y)| {
+            (d + x * y, na + x * x, nb + y * y)
+        });
+    let denom = (na * nb).sqrt();
+    if denom < 1e-12 {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,20 +705,5 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("key map count"));
-    }
-}
-
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    let (dot, na, nb) = a
-        .iter()
-        .zip(b.iter())
-        .fold((0.0f32, 0.0f32, 0.0f32), |(d, na, nb), (x, y)| {
-            (d + x * y, na + x * x, nb + y * y)
-        });
-    let denom = (na * nb).sqrt();
-    if denom < 1e-12 {
-        0.0
-    } else {
-        (dot / denom).clamp(-1.0, 1.0)
     }
 }
