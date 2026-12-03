@@ -8,6 +8,14 @@ on:
       - feat/full-integration
   pull_request:
 
+permissions:
+  contents: read
+
+# Superseded PR runs may stop; each push keeps its own evidence run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   hardening-gate:
     runs-on: ubuntu-latest
