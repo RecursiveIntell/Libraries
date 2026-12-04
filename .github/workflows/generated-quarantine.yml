@@ -1,9 +1,8 @@
 name: generated-quarantine
 
 on:
-  pull_request:
-  push:
-    branches: [main]
+  # MSI CI: manual dispatch only. Previous triggers: pull_request, push
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,7 +14,7 @@ concurrency:
 
 jobs:
   recovery-contract:
-    runs-on: ubuntu-latest
+    runs-on: msi
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
