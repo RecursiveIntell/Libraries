@@ -23,16 +23,31 @@ fn main() -> turbo_quant::Result<()> {
     let query = vec![0.1_f32; dim];
 
     // Encode & decode
-    let code = quantizer.encode(&vector)?;
-    let decoded = quantizer.decode_approximate(&code)?;
+    let code = quantizer.encode_v2(&vector)?;
+    let decoded = quantizer.decode_approximate_v2(&code)?;
 
     // Approximate inner product without full decompression
-    let score = quantizer.inner_product_estimate(&code, &query)?;
+    let score = quantizer.inner_product_estimate_v2(&code, &query)?;
     println!("score: {score:.4}");
 
     Ok(())
 }
 ```
+
+## Wire format and migration
+
+For new QJL integrations, use `encode_to_bytes_v2` and the matching v2 decoder
+and scoring APIs. Persist and check `profile_v2()` at the consumer boundary.
+`TQW2` adds four bytes per vector to retain the L2 norm of the polar
+reconstruction residual. This corrects the legacy unit-norm residual score,
+including an erroneous nonzero score on some zero vectors.
+
+`TQW1` remains readable by the legacy APIs, but its stored sketch does not
+contain enough information to recover the norm. Neither wire reader accepts
+the other version. Treat v2 as a new derived generation: rebuild from the
+authoritative vectors, never relabel v1 bytes, and measure quality before
+activating the resulting sidecar. The legacy packed, sidecar index, and KV
+APIs are not migrated by this change.
 
 ## Integration boundary
 
