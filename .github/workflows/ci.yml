@@ -1,12 +1,8 @@
 name: hardening-and-release
 
 on:
-  push:
-    branches:
-      - main
-      - master
-      - feat/full-integration
-  pull_request:
+  # MSI CI: manual dispatch only. Previous triggers: push, pull_request
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,7 +14,7 @@ concurrency:
 
 jobs:
   hardening-gate:
-    runs-on: ubuntu-latest
+    runs-on: msi
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,7 +75,7 @@ jobs:
       - run: make gate
 
   receipt-foundation:
-    runs-on: ubuntu-latest
+    runs-on: msi
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -107,7 +103,7 @@ jobs:
           - AiDENs
           - Primitives
           - poly-kv
-    runs-on: ubuntu-latest
+    runs-on: msi
     steps:
       - name: Free runner disk for the root workspace
         # The root lane builds, tests and documents the whole workspace with
@@ -174,7 +170,7 @@ jobs:
           - "--no-default-features --features brute-force"
           - "--no-default-features --features hnsw"
           - "--no-default-features --features brute-force,turbo-quant-codec"
-    runs-on: ubuntu-latest
+    runs-on: msi
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -196,7 +192,7 @@ jobs:
           - "--no-default-features --features turbo"
           - "--no-default-features --features fib"
           - "--all-features"
-    runs-on: ubuntu-latest
+    runs-on: msi
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
