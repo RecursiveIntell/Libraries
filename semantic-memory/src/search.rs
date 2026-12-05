@@ -728,8 +728,13 @@ pub(crate) fn bm25_search(
     Ok(hits)
 }
 
+struct ExactVectorScan {
+    hits: Vec<VectorHit>,
+    rows_loaded: usize,
+}
+
 /// Run brute-force vector search over facts, chunks, episodes, and optionally messages.
-pub(crate) fn vector_search(
+fn scan_exact_vectors(
     conn: &Connection,
     query_embedding: &[f32],
     pool_size: usize,
@@ -737,8 +742,9 @@ pub(crate) fn vector_search(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
-) -> Result<Vec<VectorHit>, MemoryError> {
+) -> Result<ExactVectorScan, MemoryError> {
     let mut hits = Vec::new();
+    let mut rows_loaded = 0;
 
     let search_facts = source_types
         .map(|st| st.contains(&SearchSourceType::Facts))
@@ -786,6 +792,7 @@ pub(crate) fn vector_search(
 
         let (fact_hits, fact_count) =
             scan_vector_rows(rows, query_embedding, min_similarity, "fact")?;
+        rows_loaded += fact_count;
         hits.extend(fact_hits);
 
         if vector_scan_warn_exceeded(fact_count) {
@@ -836,6 +843,7 @@ pub(crate) fn vector_search(
 
         let (chunk_hits, chunk_count) =
             scan_vector_rows(rows, query_embedding, min_similarity, "chunk")?;
+        rows_loaded += chunk_count;
         hits.extend(chunk_hits);
 
         if vector_scan_warn_exceeded(chunk_count) {
@@ -882,6 +890,7 @@ pub(crate) fn vector_search(
 
         let (message_hits, message_count) =
             scan_vector_rows(rows, query_embedding, min_similarity, "message")?;
+        rows_loaded += message_count;
         hits.extend(message_hits);
 
         if vector_scan_warn_exceeded(message_count) {
@@ -932,6 +941,7 @@ pub(crate) fn vector_search(
 
         let (episode_hits, episode_count) =
             scan_vector_rows(rows, query_embedding, min_similarity, "episode")?;
+        rows_loaded += episode_count;
         hits.extend(episode_hits);
 
         if vector_scan_warn_exceeded(episode_count) {
@@ -943,7 +953,32 @@ pub(crate) fn vector_search(
         }
     }
 
-    Ok(rank_vector_hits(hits, pool_size))
+    Ok(ExactVectorScan {
+        hits: rank_vector_hits(hits, pool_size),
+        rows_loaded,
+    })
+}
+
+#[cfg(feature = "hnsw")]
+fn vector_search(
+    conn: &Connection,
+    query_embedding: &[f32],
+    pool_size: usize,
+    min_similarity: f64,
+    namespaces: Option<&[&str]>,
+    source_types: Option<&[SearchSourceType]>,
+    session_ids: Option<&[&str]>,
+) -> Result<Vec<VectorHit>, MemoryError> {
+    Ok(scan_exact_vectors(
+        conn,
+        query_embedding,
+        pool_size,
+        min_similarity,
+        namespaces,
+        source_types,
+        session_ids,
+    )?
+    .hits)
 }
 
 fn brute_force_vector_outcome(
@@ -955,7 +990,7 @@ fn brute_force_vector_outcome(
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
 ) -> Result<VectorSearchOutcome, MemoryError> {
-    let hits = vector_search(
+    let ExactVectorScan { hits, rows_loaded } = scan_exact_vectors(
         conn,
         query_embedding,
         pool_size,
@@ -973,7 +1008,10 @@ fn brute_force_vector_outcome(
         fallback: None,
         exact_rerank: true,
         degradations: Vec::new(),
-        receipt_metadata: VectorReceiptMetadata::default(),
+        receipt_metadata: VectorReceiptMetadata {
+            raw_rows_loaded_count: Some(rows_loaded),
+            ..VectorReceiptMetadata::default()
+        },
     })
 }
 
@@ -1072,7 +1110,8 @@ fn compressed_vector_fallback(
     outcome.candidate_backend = backend.to_string();
     outcome.fallback = Some(reason.to_string());
     outcome.degradations.push(degradation);
-    metadata.raw_rows_loaded_count = Some(outcome.hits.len());
+    // Count rows loaded by the exact fallback, including skipped rows.
+    metadata.raw_rows_loaded_count = outcome.receipt_metadata.raw_rows_loaded_count;
     outcome.receipt_metadata = metadata;
     Ok(outcome)
 }
@@ -4451,6 +4490,45 @@ mod tests {
             Some("provekv_pool_generation_not_materialized")
         );
         assert!(outcome.exact_rerank);
+    }
+
+    #[test]
+    fn compressed_fallback_counts_rows_loaded_not_ranked_hits() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+        crate::db::run_migrations(&conn).expect("schema migrations");
+        let valid: [f32; 2] = [1.0, 0.0];
+        let distant: [f32; 2] = [0.0, 1.0];
+        let cases: [(&str, &str, &[u8]); 4] = [
+            ("selected", "keep", bytemuck::cast_slice(&valid)),
+            ("below_threshold", "keep", bytemuck::cast_slice(&distant)),
+            ("malformed", "keep", &[42]),
+            ("out_of_scope", "other", bytemuck::cast_slice(&valid)),
+        ];
+        for (id, namespace, embedding) in cases {
+            conn.execute(
+                "INSERT INTO facts (id, namespace, content, embedding) VALUES (?1, ?2, ?1, ?3)",
+                rusqlite::params![id, namespace, embedding],
+            )
+            .expect("insert fixture fact");
+        }
+        let outcome = compressed_vector_fallback(
+            &conn,
+            &valid,
+            1,
+            0.5,
+            Some(&["keep"]),
+            Some(&[SearchSourceType::Facts]),
+            None,
+            "exact_f32_fallback",
+            "fixture_fallback",
+            VectorReceiptMetadata::default(),
+            "fixture degradation".to_string(),
+        )
+        .expect("exact fallback");
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].id, "fact:selected");
+        assert_eq!(outcome.fallback.as_deref(), Some("fixture_fallback"));
+        assert_eq!(outcome.receipt_metadata.raw_rows_loaded_count, Some(3));
     }
 
     #[cfg(feature = "fib-quant-codec")]
