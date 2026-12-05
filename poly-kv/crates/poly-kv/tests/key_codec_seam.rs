@@ -528,3 +528,166 @@ fn decoded_key_reference_ranks_reconstructed_keys_and_only_decodes_selected_fib_
         ));
     }
 }
+
+fn run_checked_branches_across_reopen<V: ValueCodec + Clone + 'static>(
+    value: V,
+    wrong_profile: Option<V>,
+) {
+    for layout in [
+        KvLayout::LayersHeadsTokensDim,
+        KvLayout::LayersTokensHeadsDim,
+    ] {
+        let mut shape = shape_mha();
+        shape.layout = layout;
+        let key = TestKeyCodec::default();
+        let mut policy = CompressionPolicyV1::alpha_reference();
+        policy.quality_gate.max_key_mse = 0.01;
+        policy.quality_gate.max_value_mse = 1.0;
+        let exact_prefix = blocks_for(&shape);
+        let original = builder(shape.clone(), 0.01)
+            .policy(policy)
+            .custom_key_codec(key.clone())
+            .value_codec(value.clone())
+            .build_from_exact_blocks(exact_prefix.clone())
+            .unwrap();
+        let bundle = encode_pool_bundle(&original).unwrap();
+        with_store("checked-branches", |store| {
+            let stored = store.persist(&original).unwrap();
+            let digest = &stored.manifest.manifest_digest;
+            if let Some(wrong) = &wrong_profile {
+                let before = key.decode_calls.load(Ordering::Relaxed);
+                assert!(
+                    decode_pool_bundle_with_codecs(&bundle, key.clone(), wrong.clone()).is_err()
+                );
+                assert!(store
+                    .load_pool_with_codecs(digest, key.clone(), wrong.clone())
+                    .is_err());
+                assert_eq!(key.decode_calls.load(Ordering::Relaxed), before);
+            }
+            let bundled =
+                decode_pool_bundle_with_codecs(&bundle, key.clone(), value.clone()).unwrap();
+            let stored = store
+                .load_pool_with_codecs(digest, key.clone(), value.clone())
+                .unwrap();
+            let exact_tail = |tokens: &[u32]| {
+                let mut batch_shape = shape.clone();
+                batch_shape.seq_len = tokens.len() as u64;
+                let mut batch = blocks_for(&batch_shape);
+                for block in &mut batch {
+                    for (i, x) in block.data.iter_mut().enumerate() {
+                        // Use exactly representable and distinguishable tail tensors.
+                        // These are synthetic token IDs, not model-captured caches.
+                        *x = tokens[0] as f32
+                            + block.layer.0 as f32 / 8.0
+                            + (if block.role == KvRole::Key { 0.25 } else { 0.5 })
+                            + i as f32 / 256.0;
+                    }
+                }
+                batch
+            };
+            let a1 = exact_tail(&[101]);
+            let a2 = exact_tail(&[102, 103]);
+            let b1 = exact_tail(&[201, 202]);
+            let layer = LayerId(1);
+            let reader = original.attach_reader(ReaderConfig::default()).unwrap();
+            let prefix = reader.decode_layer(layer).unwrap();
+            assert_eq!(prefix.key.receipt.fallback, None);
+            assert_eq!(prefix.value.receipt.fallback, None);
+            let request =
+                KvSliceRequest::layer_span(layer, TokenSpan::new(0, shape.seq_len).unwrap());
+            assert!(encode_pool_bundle(&bundled).unwrap() == bundle);
+            for pool in [&original, &bundled, &stored] {
+                assert_eq!(pool.manifest(), original.manifest());
+                let before_branches = encode_pool_bundle(pool).unwrap();
+                let mut a = pool.fork(BranchConfig::new("a")).unwrap();
+                let mut b = pool.fork(BranchConfig::new("b")).unwrap();
+                a.append_checked(&[101], a1.clone()).unwrap();
+                let before_a = a.decode_combined_layer(layer).unwrap();
+                let before_b = b.decode_combined_layer(layer).unwrap();
+                let mut invalid = a2.clone();
+                invalid.last_mut().unwrap().data[0] = f32::INFINITY;
+                assert!(a.append_checked(&[102, 103], invalid).is_err());
+                assert_eq!(a.tail_len(), 1);
+                assert_eq!(a.current_seq_len(), shape.seq_len + 1);
+                assert_eq!(a.decode_combined_layer(layer).unwrap(), before_a);
+                assert_eq!(b.decode_combined_layer(layer).unwrap(), before_b);
+                b.append_checked(&[201, 202], b1.clone()).unwrap();
+                a.append_checked(&[102, 103], a2.clone()).unwrap();
+                assert_eq!((a.tail_len(), b.tail_len()), (3, 2));
+                for (branch, batches) in [
+                    (&a, vec![a1.as_slice(), a2.as_slice()]),
+                    (&b, vec![b1.as_slice()]),
+                ] {
+                    let (keys, values) = branch.decode_combined_layer(layer).unwrap();
+                    let reader = pool.attach_reader(ReaderConfig::default()).unwrap();
+                    for (role, prefix_rows, combined) in [
+                        (KvRole::Key, prefix.key.data.as_slice(), keys),
+                        (KvRole::Value, prefix.value.data.as_slice(), values),
+                    ] {
+                        let in_role =
+                            |block: &&ExactKvBlock| block.layer == layer && block.role == role;
+                        let fallback = reader
+                            .decode_slice_exact_fallback(request.clone().for_role(role))
+                            .unwrap();
+                        assert_eq!(fallback.receipt.fallback.unwrap().role, role);
+                        assert_eq!(
+                            fallback.data,
+                            exact_prefix.iter().find(in_role).unwrap().data
+                        );
+                        let heads = shape.heads_for(role) as usize;
+                        let dim = shape.head_dim as usize;
+                        let total = branch.current_seq_len() as usize;
+                        let offset = |length, head, token| {
+                            dim * match shape.layout {
+                                KvLayout::LayersHeadsTokensDim => head * length + token,
+                                KvLayout::LayersTokensHeadsDim => token * heads + head,
+                                KvLayout::RuntimeSpecific(_) => unreachable!(),
+                            }
+                        };
+                        assert_eq!(combined.len(), total * heads * dim);
+                        for head in 0..heads {
+                            let mut cursor = 0;
+                            for (length, input) in
+                                std::iter::once((shape.seq_len as usize, prefix_rows)).chain(
+                                    batches.iter().map(|batch| {
+                                        let block = batch.iter().find(in_role).unwrap();
+                                        (block.shape.seq_len as usize, block.data.as_slice())
+                                    }),
+                                )
+                            {
+                                for token in 0..length {
+                                    let src = offset(length, head, token);
+                                    let dst = offset(total, head, cursor + token);
+                                    assert_eq!(&combined[dst..dst + dim], &input[src..src + dim]);
+                                }
+                                cursor += length;
+                            }
+                            assert_eq!(cursor, total);
+                        }
+                    }
+                }
+                // Compare each owner to itself: the directory receipt passes
+                // through the legacy JSON f64 reader, unlike the binary bundle.
+                assert!(encode_pool_bundle(pool).unwrap() == before_branches);
+            }
+        });
+    }
+}
+
+#[test]
+fn alternate_key_raw_value_checked_branches_from_reopened_prefix() {
+    run_checked_branches_across_reopen(RawExactValueCodec, None);
+}
+
+#[cfg(feature = "fibquant-adapter")]
+#[test]
+fn alternate_key_fib_value_checked_branches_from_reopened_prefix() {
+    use poly_kv::adapters::fibquant::FibQuantValueCodec;
+    let fib = |seed| {
+        FibQuantValueCodec::new(4, 2, 4, seed)
+            .unwrap()
+            .with_max_mse(1.0)
+            .unwrap()
+    };
+    run_checked_branches_across_reopen(fib(7), Some(fib(8)));
+}
