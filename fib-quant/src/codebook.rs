@@ -61,6 +61,11 @@ impl FibCodebookV1 {
 
     /// Validate shape and digest fields.
     pub fn validate(&self) -> Result<()> {
+        self.validated_rotation().map(|_| ())
+    }
+
+    /// Return the same rotation whose digest was checked during validation.
+    pub(crate) fn validated_rotation(&self) -> Result<StoredRotation> {
         if self.schema_version != CODEBOOK_SCHEMA {
             return Err(FibQuantError::CorruptPayload(format!(
                 "codebook schema_version {}, expected {CODEBOOK_SCHEMA}",
@@ -77,11 +82,11 @@ impl FibCodebookV1 {
                 actual: self.profile_digest.clone(),
             });
         }
-        let expected_rotation = StoredRotation::new(
+        let rotation = StoredRotation::new(
             self.profile.ambient_dim as usize,
             self.profile.rotation_seed,
-        )?
-        .digest()?;
+        )?;
+        let expected_rotation = rotation.digest()?;
         if self.rotation_digest != expected_rotation {
             return Err(FibQuantError::RotationDigestMismatch {
                 expected: expected_rotation,
@@ -111,7 +116,7 @@ impl FibCodebookV1 {
                 "codebook contains non-finite value".into(),
             ));
         }
-        Ok(())
+        Ok(rotation)
     }
 
     /// Return codeword `index` as f64 values.
