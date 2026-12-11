@@ -1008,35 +1008,108 @@ impl BranchHandle {
     }
 
     /// Append tokens and their associated KV blocks atomically.
+    ///
+    /// If block validation fails, the branch tail and sequence length are unchanged.
     pub fn append(&mut self, tokens: &[u32], blocks: Vec<ExactKvBlock>) -> Result<(), PolyKvError> {
+        // append_blocks validates the full batch before modifying the tail.
+        self.append_blocks(blocks)?;
         self.append_tokens(tokens);
-        self.append_blocks(blocks)
+        Ok(())
     }
 
-    /// Decode the combined shared-prefix + branch-tail state for one
-    /// layer, returning the full (key_data, value_data) tensors.
+    /// Decode the shared prefix and exact branch tail in the pool's declared
+    /// layout. Tail blocks are joined in append order within each layer/role.
     ///
-    /// This decodes the shared prefix blocks and concatenates the
-    /// branch-tail exact blocks.
+    /// The legacy append API admits blocks labeled with the prefix shape. Here
+    /// the row count of each tail block is inferred from its complete payload
+    /// rows for that role, independent of the token-only append API's bookkeeping.
     pub fn decode_combined_layer(
         &self,
         layer: LayerId,
     ) -> Result<(Vec<f32>, Vec<f32>), PolyKvError> {
         let scratch = 64 * 1024;
         let decoded = decode_layer_from_inner(&self.pool.inner, layer, scratch)?;
-        let mut keys = decoded.key.data;
-        let mut values = decoded.value.data;
+        let keys = self.join_layer_role(layer, KvRole::Key, decoded.key.data)?;
+        let values = self.join_layer_role(layer, KvRole::Value, decoded.value.data)?;
+        Ok((keys, values))
+    }
 
-        // Append branch-tail blocks for this layer.
-        for block in &self.tail_blocks {
-            if block.layer == layer {
-                match block.role {
-                    KvRole::Key => keys.extend_from_slice(&block.data),
-                    KvRole::Value => values.extend_from_slice(&block.data),
-                }
+    fn join_layer_role(
+        &self,
+        layer: LayerId,
+        role: KvRole,
+        mut prefix: Vec<f32>,
+    ) -> Result<Vec<f32>, PolyKvError> {
+        let tail: Vec<&[f32]> = self
+            .tail_blocks
+            .iter()
+            .filter(|block| block.layer == layer && block.role == role)
+            .map(|block| block.data.as_slice())
+            .collect();
+        if tail.is_empty() {
+            return Ok(prefix);
+        }
+
+        let shape = &self.pool.inner.manifest.shape;
+        let heads = shape.heads_for(role) as usize;
+        let row_width = heads
+            .checked_mul(shape.head_dim as usize)
+            .filter(|width| *width != 0)
+            .ok_or_else(|| PolyKvError::InvalidShape {
+                reason: "branch row width is zero or overflows".into(),
+            })?;
+        let tail_len = tail.iter().try_fold(0usize, |len, block| {
+            if block.len() % row_width != 0 {
+                return Err(PolyKvError::ShapeMismatch {
+                    reason: format!(
+                        "branch {role:?} layer {} tail block has {} values, not whole rows of {row_width}",
+                        layer.0,
+                        block.len()
+                    ),
+                });
+            }
+            len.checked_add(block.len())
+                .ok_or_else(|| PolyKvError::InvalidShape {
+                    reason: "branch tail size overflows".into(),
+                })
+        })?;
+
+        let reserve_error = |error| PolyKvError::InvalidShape {
+            reason: format!("cannot allocate combined branch layer: {error}"),
+        };
+        if shape.layout == KvLayout::LayersTokensHeadsDim || heads == 1 {
+            prefix.try_reserve_exact(tail_len).map_err(reserve_error)?;
+            for block in tail {
+                prefix.extend_from_slice(block);
+            }
+            return Ok(prefix);
+        }
+
+        // The prefix reader has validated its layer size and rejected
+        // runtime-specific layouts. Head-major blocks must be joined within each
+        // head, not by concatenating complete blocks.
+        let total_len =
+            prefix
+                .len()
+                .checked_add(tail_len)
+                .ok_or_else(|| PolyKvError::InvalidShape {
+                    reason: "combined branch layer size overflows".into(),
+                })?;
+        let mut combined = Vec::new();
+        combined
+            .try_reserve_exact(total_len)
+            .map_err(reserve_error)?;
+        let slice_head = |block: &[f32], head: usize| {
+            let stride = block.len() / heads;
+            head * stride..(head + 1) * stride
+        };
+        for head in 0..heads {
+            combined.extend_from_slice(&prefix[slice_head(&prefix, head)]);
+            for block in &tail {
+                combined.extend_from_slice(&block[slice_head(block, head)]);
             }
         }
-        Ok((keys, values))
+        Ok(combined)
     }
 }
 
