@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
+
 use crate::config::ForgeConfig;
-use crate::error::ForgeResult;
+use crate::error::{ForgeError, ForgeResult};
 use crate::lab::evaluate::ScoreVector;
 use crate::runtime::novelty;
 use crate::runtime::patch::types::StructuredPatch;
-use crate::store::ForgeStore;
+use crate::store::{db::EvalRunRow, ForgeStore};
 
 /// Result of an archive insertion attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,14 +16,23 @@ pub enum ArchiveUpdate {
     NoChange,
 }
 
-/// Compute the cell key for a candidate.
+/// Compute the cell key when repeat-run evidence is unavailable.
+/// A single ScoreVector is not a measurement of variance.
 pub fn compute_cell_key(
     score_vector: &ScoreVector,
     patch: &StructuredPatch,
     config: &ForgeConfig,
 ) -> String {
+    cell_key(score_vector, patch, config, "unmeasured")
+}
+
+fn cell_key(
+    score_vector: &ScoreVector,
+    patch: &StructuredPatch,
+    config: &ForgeConfig,
+    stability_bin: &str,
+) -> String {
     let novelty_bin = compute_novelty_bin(score_vector.novelty, config);
-    let stability_bin = compute_stability_bin(score_vector.stability, config);
     let tags = novelty::extract_strategy_tags(patch);
     let approach_family = novelty::determine_approach_family(&tags);
 
@@ -44,10 +55,63 @@ fn compute_novelty_bin(novelty: f64, config: &ForgeConfig) -> String {
     "low".to_string()
 }
 
-/// Determine stability bin.
-fn compute_stability_bin(_stability: f64, _config: &ForgeConfig) -> &'static str {
-    // Single-run tasks use "stable" by default
-    "stable"
+/// Derive a conservative repeat-score variance descriptor from retained runs.
+/// Compare scores only within the same task/backend, not across different
+/// workloads. A group with fewer than two runs supplies no repeat evidence.
+fn compute_stability_bin(runs: &[EvalRunRow], config: &ForgeConfig) -> ForgeResult<&'static str> {
+    let threshold = config.lab.archive.stability_variance_threshold;
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err(ForgeError::Config(
+            "archive stability variance threshold must be finite and in [0, 1]".into(),
+        ));
+    }
+    let mut groups = BTreeMap::<(&str, &str), Vec<f64>>::new();
+    for run in runs {
+        let scores: ScoreVector = serde_json::from_str(&run.scores_json)?;
+        validate_scores(&scores)?;
+        groups
+            .entry((&run.task_id, &run.backend))
+            .or_default()
+            .push(scores.weighted_total);
+    }
+    let mut fully_measured = !groups.is_empty();
+    for scores in groups.values() {
+        if scores.len() < 2 {
+            fully_measured = false;
+            continue;
+        }
+        let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+        let variance = scores
+            .iter()
+            .map(|score| (score - mean).powi(2))
+            .sum::<f64>()
+            / scores.len() as f64;
+        if variance >= threshold {
+            return Ok("variable");
+        }
+    }
+    Ok(if fully_measured {
+        "stable"
+    } else {
+        "unmeasured"
+    })
+}
+
+fn validate_scores(scores: &ScoreVector) -> ForgeResult<()> {
+    if [
+        scores.correctness,
+        scores.novelty,
+        scores.stability,
+        scores.weighted_total,
+    ]
+    .iter()
+    .any(|score| !score.is_finite() || !(0.0..=1.0).contains(score))
+    {
+        return Err(ForgeError::Config(
+            "archive scores must be finite and in [0, 1]".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Compare two candidates for archive dominance.
@@ -68,12 +132,21 @@ pub fn archive_insert(
     config: &ForgeConfig,
     cea_fingerprint: Option<&str>,
 ) -> ForgeResult<ArchiveUpdate> {
+    validate_scores(scores)?;
+    let gate = config.lab.archive.correctness_gate;
+    if !gate.is_finite() || !(0.0..=1.0).contains(&gate) {
+        return Err(ForgeError::Config(
+            "archive correctness gate must be finite and in [0, 1]".into(),
+        ));
+    }
     // Correctness gate
-    if scores.correctness < config.lab.archive.correctness_gate {
+    if scores.correctness < gate {
         return Ok(ArchiveUpdate::BelowGate);
     }
 
-    let cell_key = compute_cell_key(scores, patch, config);
+    let runs = store.get_eval_runs_for_candidate(candidate_id)?;
+    let stability_bin = compute_stability_bin(&runs, config)?;
+    let cell_key = cell_key(scores, patch, config, stability_bin);
     let score_summary = compute_score_summary(scores);
 
     // Check existing cell

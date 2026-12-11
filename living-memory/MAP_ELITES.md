@@ -25,10 +25,14 @@ Derived from `ScoreVector.novelty`.
 ### Dimension 2: stability_bin
 | Bin      | Condition                       |
 |----------|---------------------------------|
-| stable   | strategy tag variance < 0.15    |
-| variable | otherwise                       |
+| stable     | all retained task/backend groups have at least two runs and variance < 0.15 |
+| variable   | any measured group has weighted-score variance >= 0.15 |
+| unmeasured | no measured variable group and at least one group lacks repeat evidence |
 
-Single-run tasks use `stable` by default (variance undefined).
+The current operational descriptor is within-task/backend weighted-score variance, not
+strategy-tag variance. The latter requires retained per-run strategy tags and remains a
+future refinement. A single score is not evidence of stability. Historical stable cells
+from before this change must be re-evaluated before being interpreted as measured.
 
 ### Dimension 3: approach_family
 Derived from `extract_strategy_tags(patch)`:
@@ -54,7 +58,7 @@ cell_key = "{novelty_bin}:{stability_bin}:{approach_family}"
 ```
 Example: `"high:stable:pattern_refactor"`
 
-Maximum cells: 3 × 2 × 5 = 30
+Maximum cells: 3 × 3 × 5 = 45 (30 measured niches and 15 unmeasured niches).
 
 ---
 

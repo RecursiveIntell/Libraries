@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+
+use rusqlite::OptionalExtension;
+
 use crate::config::ForgeConfig;
 use crate::error::{ForgeError, ForgeResult};
 use crate::lab::emitters::AlgebraSpec;
@@ -5,7 +9,7 @@ use crate::lab::evaluate::ScoreVector;
 use crate::lab::evidence::{
     AssessmentCategory, ContradictionState, ExperimentEvidenceBundle, ReceiptStorage, SampleSupport,
 };
-use crate::store::db::EvalRunRow;
+use crate::store::db::{EvalRunRow, PromotionRow};
 use crate::store::ForgeStore;
 
 /// BasisVersion — a promoted, immutable algebra version.
@@ -72,8 +76,12 @@ impl GraduationContract {
     }
 }
 
+// Reserved identity for an explicitly evaluated default algebra.
+const INITIAL_BASELINE_ID: &str = "forge-default-baseline";
+
 #[derive(Debug)]
 struct CandidatePromotionSnapshot {
+    cohort: BTreeMap<(String, String, i64), usize>,
     average_suite_pass_rate: f64,
     average_weighted_total: f64,
     stability_variance: f64,
@@ -87,9 +95,36 @@ pub fn promote(
     candidate_id: &str,
     config: &ForgeConfig,
 ) -> ForgeResult<BasisVersion> {
+    if candidate_id == INITIAL_BASELINE_ID {
+        return Err(ForgeError::PromotionFailed {
+            criterion: "baseline_candidate".into(),
+            value: "the default baseline is a control, not a promotion candidate".into(),
+        });
+    }
+    let already_promoted = store.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM promotions WHERE candidate_id = ?1)",
+            [candidate_id],
+            |row| row.get::<_, bool>(0),
+        )?)
+    })?;
+    if already_promoted {
+        return Err(ForgeError::PromotionFailed {
+            criterion: "already_promoted".into(),
+            value: candidate_id.into(),
+        });
+    }
+    let baseline = store.get_latest_promotion()?;
     let contract = GraduationContract::from_config(config);
     let snapshot = candidate_promotion_snapshot(store, candidate_id, config)?;
-    enforce_graduation_contract(store, candidate_id, &contract, &snapshot, config)?;
+    enforce_graduation_contract(
+        store,
+        candidate_id,
+        &contract,
+        &snapshot,
+        baseline.as_ref(),
+        config,
+    )?;
 
     // Get candidate spec
     let spec_json = store.get_candidate_spec(candidate_id)?;
@@ -120,6 +155,30 @@ pub fn promote(
     // Transaction: insert promotion + update candidate status atomically.
     // If either step fails, neither takes effect.
     store.with_transaction(|tx| {
+        let already_promoted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM promotions WHERE candidate_id = ?1)",
+            [candidate_id],
+            |row| row.get(0),
+        )?;
+        if already_promoted {
+            return Err(ForgeError::PromotionFailed {
+                criterion: "already_promoted".into(),
+                value: candidate_id.into(),
+            });
+        }
+        let current_baseline: Option<String> = tx
+            .query_row(
+                "SELECT version_id FROM promotions ORDER BY version_id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current_baseline.as_deref() != baseline.as_ref().map(|row| row.version_id.as_str()) {
+            return Err(ForgeError::PromotionFailed {
+                criterion: "baseline_changed".into(),
+                value: "baseline changed during admission; re-evaluate".into(),
+            });
+        }
         tx.execute(
             "INSERT INTO promotions (version_id, candidate_id, frozen_spec_json, bounds_json, invariants_json, checksum, cea_fingerprint_json, promoted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![&version_id, candidate_id, &spec_json, &bounds_json, invariants_json, &checksum, cea_fingerprint_json.as_deref(), &now],
@@ -149,8 +208,23 @@ fn enforce_graduation_contract(
     candidate_id: &str,
     contract: &GraduationContract,
     snapshot: &CandidatePromotionSnapshot,
+    baseline: Option<&PromotionRow>,
     config: &ForgeConfig,
 ) -> ForgeResult<()> {
+    if [
+        contract.min_suite_pass_rate,
+        contract.min_weighted_improvement,
+        contract.max_stability_variance,
+        contract.max_causal_drift,
+    ]
+    .iter()
+    .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+        || contract.min_weighted_improvement == 0.0
+    {
+        return Err(ForgeError::Config(
+            "promotion thresholds must be finite and in [0, 1], with positive improvement".into(),
+        ));
+    }
     if snapshot.average_suite_pass_rate < contract.min_suite_pass_rate {
         return Err(ForgeError::PromotionFailed {
             criterion: "suite_pass_rate".into(),
@@ -161,7 +235,7 @@ fn enforce_graduation_contract(
         });
     }
 
-    let baseline_average = latest_baseline_weighted_total(store, candidate_id, config)?;
+    let baseline_average = baseline_weighted_total(store, snapshot, baseline, config)?;
     let weighted_improvement = snapshot.average_weighted_total - baseline_average;
     if weighted_improvement < contract.min_weighted_improvement {
         return Err(ForgeError::PromotionFailed {
@@ -196,7 +270,7 @@ fn enforce_graduation_contract(
     enforce_verification_evidence(store, candidate_id, config)?;
 
     if config.cea.enabled {
-        enforce_causal_drift(store, contract, snapshot)?;
+        enforce_causal_drift(baseline, contract, snapshot)?;
     }
 
     Ok(())
@@ -215,20 +289,51 @@ fn candidate_promotion_snapshot(
         });
     }
 
-    let mut suite_sum = 0.0_f64;
-    let mut weighted_scores = Vec::with_capacity(runs.len());
+    let mut task_scores = BTreeMap::<&str, Vec<f64>>::new();
+    let mut task_pass = BTreeMap::<&str, bool>::new();
+    let mut repeat_scores = BTreeMap::<(&str, &str), Vec<f64>>::new();
+    let mut cohort = BTreeMap::new();
     let mut invariant_violations = 0usize;
 
     for run in &runs {
         let scores: ScoreVector = serde_json::from_str(&run.scores_json)?;
-        suite_sum += scores.correctness;
-        weighted_scores.push(scores.weighted_total);
+        if [scores.correctness, scores.weighted_total]
+            .iter()
+            .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+        {
+            return Err(ForgeError::PromotionFailed {
+                criterion: "invalid_score".into(),
+                value: run.eval_id.clone(),
+            });
+        }
+        let passed = (1.0 - scores.correctness).abs() <= f64::EPSILON;
+        *task_pass.entry(&run.task_id).or_insert(true) &= passed;
+        task_scores
+            .entry(&run.task_id)
+            .or_default()
+            .push(scores.weighted_total);
+        repeat_scores
+            .entry((&run.task_id, &run.backend))
+            .or_default()
+            .push(scores.weighted_total);
+        *cohort
+            .entry((run.task_id.clone(), run.backend.clone(), run.seed))
+            .or_insert(0) += 1;
         invariant_violations += violation_count(run)?;
     }
 
-    let average_suite_pass_rate = suite_sum / runs.len() as f64;
-    let average_weighted_total = weighted_scores.iter().sum::<f64>() / weighted_scores.len() as f64;
-    let stability_variance = variance(&weighted_scores);
+    // Count each task once. Repeating an easy task cannot conceal a failed task.
+    let average_suite_pass_rate =
+        task_pass.values().filter(|passed| **passed).count() as f64 / task_pass.len() as f64;
+    let average_weighted_total = task_scores
+        .values()
+        .map(|scores| scores.iter().sum::<f64>() / scores.len() as f64)
+        .sum::<f64>()
+        / task_scores.len() as f64;
+    let stability_variance = repeat_scores
+        .values()
+        .map(|scores| variance(scores))
+        .fold(0.0_f64, f64::max);
     let cea_fingerprint = if config.cea.enabled {
         compute_causal_fingerprint(&runs)
     } else {
@@ -236,6 +341,7 @@ fn candidate_promotion_snapshot(
     };
 
     Ok(CandidatePromotionSnapshot {
+        cohort,
         average_suite_pass_rate,
         average_weighted_total,
         stability_variance,
@@ -244,20 +350,42 @@ fn candidate_promotion_snapshot(
     })
 }
 
-fn latest_baseline_weighted_total(
+fn baseline_weighted_total(
     store: &ForgeStore,
-    candidate_id: &str,
+    candidate: &CandidatePromotionSnapshot,
+    baseline: Option<&PromotionRow>,
     config: &ForgeConfig,
 ) -> ForgeResult<f64> {
-    let Some(baseline) = store.get_latest_promotion()? else {
-        return Ok(0.0);
+    let baseline_id = match baseline {
+        Some(row) => row.candidate_id.as_str(),
+        None => {
+            let spec_json =
+                store
+                    .get_candidate_spec(INITIAL_BASELINE_ID)
+                    .map_err(|err| match err {
+                        ForgeError::NotFound(_) => ForgeError::PromotionFailed {
+                            criterion: "initial_baseline".into(),
+                            value: "evaluate and register forge-default-baseline first".into(),
+                        },
+                        other => other,
+                    })?;
+            let spec: AlgebraSpec = serde_json::from_str(&spec_json)?;
+            if serde_json::to_value(spec)? != serde_json::to_value(AlgebraSpec::default())? {
+                return Err(ForgeError::PromotionFailed {
+                    criterion: "initial_baseline".into(),
+                    value: "initial control does not use AlgebraSpec::default()".into(),
+                });
+            }
+            INITIAL_BASELINE_ID
+        }
     };
-
-    if baseline.candidate_id == candidate_id {
-        return Ok(0.0);
+    let baseline_snapshot = candidate_promotion_snapshot(store, baseline_id, config)?;
+    if baseline_snapshot.cohort != candidate.cohort {
+        return Err(ForgeError::PromotionFailed {
+            criterion: "baseline_cohort".into(),
+            value: "candidate and baseline task/backend/seed repeat counts differ".into(),
+        });
     }
-
-    let baseline_snapshot = candidate_promotion_snapshot(store, &baseline.candidate_id, config)?;
     Ok(baseline_snapshot.average_weighted_total)
 }
 
@@ -286,7 +414,7 @@ fn enforce_verification_evidence(
             value: format!("{gap:?}"),
         });
     }
-    enforce_raw_artifacts_present(store, &bundle)?;
+    enforce_raw_artifact_integrity(store, &bundle)?;
     enforce_evidence_freshness(config, &evidence_created_at)?;
 
     let Some(assessment) = bundle.assessment else {
@@ -330,25 +458,35 @@ fn enforce_verification_evidence(
     Ok(())
 }
 
-/// A receipt that claims a raw artifact in the store must resolve to a stored
-/// row. Only `tool_receipts` is a store table this crate can resolve; a
-/// `StoreRow` naming any other table cannot be checked and is refused rather
-/// than assumed present. `Inline` payloads are carried by the bundle itself.
-/// `ArtifactPath` receipts are not resolved here (no operator-defined artifact
-/// root exists in this crate).
-fn enforce_raw_artifacts_present(
+/// Check raw evidence at the effectful promotion boundary. For a
+/// `tool_receipts` row the artifact is the receipt sink's `raw_payload_json`,
+/// hashed as stored, not a reconstruction or any output it references.
+/// Refuse paths without an artifact custodian rather than opening a filesystem
+/// path supplied by the evidence bundle.
+fn enforce_raw_artifact_integrity(
     store: &ForgeStore,
     bundle: &ExperimentEvidenceBundle,
 ) -> ForgeResult<()> {
     for receipt in &bundle.receipts {
-        let ReceiptStorage::StoreRow { table, key } = &receipt.storage else {
-            continue;
+        let failure = match &receipt.storage {
+            ReceiptStorage::Inline(payload) => (!receipt.verify_content(payload.as_bytes()))
+                .then_some("inline content digest mismatch"),
+            ReceiptStorage::StoreRow { table, key } if table == "tool_receipts" => {
+                match store.get_tool_receipt(key)? {
+                    Some(row) if receipt.verify_content(row.raw_payload_json.as_bytes()) => None,
+                    Some(_) => Some("store row content digest mismatch"),
+                    None => Some("store row unresolved"),
+                }
+            }
+            ReceiptStorage::StoreRow { .. } => Some("store row unresolved"),
+            ReceiptStorage::ArtifactPath(_) => {
+                Some("filesystem evidence has no artifact custodian")
+            }
         };
-        let resolved = table == "tool_receipts" && store.get_tool_receipt(key)?.is_some();
-        if !resolved {
+        if let Some(reason) = failure {
             return Err(ForgeError::PromotionFailed {
                 criterion: "raw_artifact".into(),
-                value: format!("receipt {} -> {table}:{key} unresolved", receipt.receipt_id),
+                value: format!("receipt {}: {reason}", receipt.receipt_id),
             });
         }
     }
@@ -383,14 +521,14 @@ fn enforce_evidence_freshness(config: &ForgeConfig, created_at: &str) -> ForgeRe
 }
 
 fn enforce_causal_drift(
-    store: &ForgeStore,
+    baseline: Option<&PromotionRow>,
     contract: &GraduationContract,
     snapshot: &CandidatePromotionSnapshot,
 ) -> ForgeResult<()> {
     let Some(candidate) = snapshot.cea_fingerprint.as_ref() else {
         return Ok(());
     };
-    let Some(baseline) = store.get_latest_promotion()? else {
+    let Some(baseline) = baseline else {
         return Ok(());
     };
     let Some(baseline_json) = baseline.cea_fingerprint_json.as_deref() else {
@@ -414,6 +552,7 @@ fn compute_causal_fingerprint(runs: &[EvalRunRow]) -> Option<CausalFingerprint> 
     }
 
     edge_hashes.sort();
+    edge_hashes.dedup();
     edge_hashes.truncate(20);
 
     let fp_content = edge_hashes.join(",");
@@ -451,8 +590,8 @@ fn causal_drift(candidate: &CausalFingerprint, baseline: &CausalFingerprint) -> 
 }
 
 fn violation_count(run: &EvalRunRow) -> ForgeResult<usize> {
-    let value: serde_json::Value = serde_json::from_str(&run.violations_json)?;
-    Ok(value.as_array().map_or(0, Vec::len))
+    let violations: Vec<serde_json::Value> = serde_json::from_str(&run.violations_json)?;
+    Ok(violations.len())
 }
 
 fn variance(values: &[f64]) -> f64 {

@@ -57,6 +57,34 @@ fn insert_eval_run(
             cea_run_hash,
         )
         .unwrap();
+    // Explicit synthetic default-control evaluations for bootstrap witnesses.
+    if candidate_id != "baseline" && store.count_promotions().unwrap() == 0 {
+        let baseline_id = "forge-default-baseline";
+        if store.get_candidate_spec(baseline_id).is_err() {
+            insert_candidate(store, baseline_id);
+        }
+        let baseline_scores = ScoreVector {
+            correctness: 0.0,
+            weighted_total: 0.0,
+            ..scores
+        };
+        store
+            .insert_eval_run(
+                &format!("default-control:{eval_id}"),
+                baseline_id,
+                "task-1",
+                "host",
+                0,
+                "default-mindstate",
+                "default-patch",
+                "default-structure",
+                &serde_json::to_string(&baseline_scores).unwrap(),
+                "[]",
+                "inline:test",
+                None,
+            )
+            .unwrap();
+    }
 }
 
 fn insert_evidence_assessment(
@@ -377,4 +405,97 @@ fn promotion_reads_assessment_from_canonical_bundle_not_legacy_split_column() {
         candidate_status(&store, "cand-canonical-assessment"),
         "promoted"
     );
+}
+
+#[test]
+fn promotion_requires_measured_initial_baseline() {
+    let (_dir, store) = open_test_store();
+    insert_candidate(&store, "cand");
+    insert_eval_run(&store, "cand", "eval-1", 1.0, 0.4, "[]", None);
+    insert_evidence_assessment(&store, "cand", "bundle", clean_assessment());
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM candidates WHERE candidate_id = 'forge-default-baseline'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err = promote(&store, "cand", &ForgeConfig::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        ForgeError::PromotionFailed { criterion, .. } if criterion == "initial_baseline"
+    ));
+    assert_eq!(store.count_promotions().unwrap(), 0);
+}
+
+#[test]
+fn promotion_rejects_unmatched_baseline_cohort() {
+    let (_dir, store) = open_test_store();
+    insert_candidate(&store, "cand");
+    insert_eval_run(&store, "cand", "eval-1", 1.0, 0.4, "[]", None);
+    insert_evidence_assessment(&store, "cand", "bundle", clean_assessment());
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE eval_runs SET seed = 123 WHERE candidate_id = 'forge-default-baseline'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err = promote(&store, "cand", &ForgeConfig::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        ForgeError::PromotionFailed { criterion, .. } if criterion == "baseline_cohort"
+    ));
+}
+
+#[test]
+fn promotion_cannot_repromote_a_candidate() {
+    let (_dir, store) = open_test_store();
+    let config = ForgeConfig::default();
+    insert_candidate(&store, "cand");
+    insert_eval_run(&store, "cand", "eval-1", 1.0, 0.4, "[]", None);
+    insert_evidence_assessment(&store, "cand", "bundle", clean_assessment());
+    promote(&store, "cand", &config).unwrap();
+    let err = promote(&store, "cand", &config).unwrap_err();
+    assert!(matches!(
+        err,
+        ForgeError::PromotionFailed { criterion, .. } if criterion == "already_promoted"
+    ));
+    assert_eq!(store.count_promotions().unwrap(), 1);
+}
+
+#[test]
+fn repeated_easy_task_cannot_hide_failed_task() {
+    let (_dir, store) = open_test_store();
+    insert_candidate(&store, "cand");
+    for index in 0..30 {
+        insert_eval_run(
+            &store,
+            "cand",
+            &format!("easy-{index}"),
+            1.0,
+            0.8,
+            "[]",
+            None,
+        );
+    }
+    insert_eval_run(&store, "cand", "failed", 0.4, 0.3, "[]", None);
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE eval_runs SET task_id = 'task-2' WHERE eval_id IN ('failed', 'default-control:failed')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err = promote(&store, "cand", &ForgeConfig::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        ForgeError::PromotionFailed { criterion, .. } if criterion == "suite_pass_rate"
+    ));
 }
