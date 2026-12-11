@@ -1193,8 +1193,8 @@ fn python_admitted_toolchain() -> tempfile::TempDir {
 /// P7 S1 acceptance: a Python fixture (pyproject only) is selected by
 /// `select_adapter` at runtime and executed end-to-end, not refused as an
 /// unsupported fixture.
-#[test]
-fn python_fixture_executes_end_to_end_through_adapter_selection() {
+#[tokio::test]
+async fn python_fixture_executes_end_to_end_through_adapter_selection() {
     let (mut s, _) = stage(None);
     // Replace the Cargo fixture with a Python one.
     let fixture_dir = staged_fixture(&s);
@@ -1271,6 +1271,36 @@ fn python_fixture_executes_end_to_end_through_adapter_selection() {
                 receipt["toolchain_provenance"]["ecosystem"],
                 serde_json::json!("python")
             );
+
+            let scratch_before = tree(&s.scratch);
+            let stores = tempfile::tempdir().unwrap();
+            let forge = common::open_forge_store(stores.path());
+            let memory = common::open_memory_store(stores.path());
+            let imported = forge_pilot::import_executor_evidence(&evidence, &forge, &memory)
+                .await
+                .unwrap();
+            assert_eq!(imported.import_result.status, "complete");
+            drop(memory);
+            drop(forge);
+            let memory = common::open_memory_store(stores.path());
+            let reopened = forge_pilot::reopen_imported_run(
+                &memory,
+                &evidence.scope_namespace,
+                &evidence.run_id,
+                50,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(reopened.run_id, local.run_id);
+            assert_eq!(reopened.patch_hash, local.patch_hash);
+            assert_eq!(
+                reopened
+                    .experiment_diff
+                    .map(|diff| (diff.improvements, diff.regressions)),
+                Some((1, 0))
+            );
+            assert_eq!(tree(&s.scratch), scratch_before);
         }
         other => panic!("expected a completed Python record, got {other:?}"),
     }
