@@ -5,8 +5,8 @@
 
 use poly_kv::{
     BranchConfig, CompressionPolicyV1, DType, ExactFallback, ExactKvBlock, KvLayout, KvRole,
-    KvTensorShape, LayerId, ModelFingerprint, PoolBuilder, QualityGateResultV1, SharedKvPool,
-    TokenizerFingerprint,
+    KvTensorShape, LayerId, ModelFingerprint, PolyKvError, PoolBuilder, QualityGateResultV1,
+    SharedKvPool, TokenizerFingerprint,
 };
 
 fn synthetic_shape() -> KvTensorShape {
@@ -194,4 +194,50 @@ fn append_increases_seq_len() {
         )
         .unwrap();
     assert_eq!(branch.current_seq_len(), shape.seq_len + 1);
+}
+
+#[test]
+fn rejected_append_preserves_branch_and_retry_matches_clean_append() {
+    let (pool, shape) = build_pool();
+    let mut branch = pool.fork(BranchConfig::new("retry")).unwrap();
+    let mut control = pool.fork(BranchConfig::new("control")).unwrap();
+    let valid_blocks: Vec<_> = (0..shape.layers)
+        .flat_map(|layer| [KvRole::Key, KvRole::Value].map(move |role| (layer, role)))
+        .map(|(layer, role)| ExactKvBlock {
+            role,
+            layer: LayerId(layer),
+            shape: shape.clone(),
+            data: vec![9.0; shape.key_heads as usize * shape.head_dim as usize],
+        })
+        .collect();
+
+    branch.append(&[101], valid_blocks.clone()).unwrap();
+    control.append(&[101], valid_blocks.clone()).unwrap();
+    let before: Vec<_> = (0..shape.layers)
+        .map(|layer| branch.decode_combined_layer(LayerId(layer)).unwrap())
+        .collect();
+
+    let mut mixed_blocks = valid_blocks.clone();
+    mixed_blocks.last_mut().unwrap().shape.seq_len += 1;
+    let err = branch.append(&[102], mixed_blocks).unwrap_err();
+    assert!(matches!(err, PolyKvError::ShapeMismatch { .. }));
+    assert_eq!(branch.tail_len(), 1);
+    assert_eq!(branch.current_seq_len(), shape.seq_len + 1);
+    for (layer, expected) in (0..shape.layers).zip(&before) {
+        assert_eq!(
+            &branch.decode_combined_layer(LayerId(layer)).unwrap(),
+            expected
+        );
+    }
+
+    branch.append(&[102], valid_blocks.clone()).unwrap();
+    control.append(&[102], valid_blocks).unwrap();
+    assert_eq!(branch.tail_len(), control.tail_len());
+    assert_eq!(branch.current_seq_len(), control.current_seq_len());
+    for layer in 0..shape.layers {
+        assert_eq!(
+            branch.decode_combined_layer(LayerId(layer)).unwrap(),
+            control.decode_combined_layer(LayerId(layer)).unwrap()
+        );
+    }
 }
