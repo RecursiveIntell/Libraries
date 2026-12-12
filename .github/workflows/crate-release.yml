@@ -1,0 +1,71 @@
+name: Verify and publish a crate
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        type: choice
+        description: Package and version to publish from main
+        required: true
+        options:
+          - claim-ledger@0.3.0
+          - stack-observation@0.1.0
+          - llm-pipeline@0.3.0
+  push:
+    branches: [release/claim-ledger-v0.3.0]
+permissions:
+  contents: read
+concurrency:
+  group: crates-io-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      package: ${{ steps.select.outputs.package }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: select
+        env:
+          REQUESTED: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            REQUESTED=claim-ledger@0.3.0
+          else
+            test "$GITHUB_REF" = refs/heads/main
+          fi
+          case "$REQUESTED" in
+            claim-ledger@0.3.0) bash scripts/release/check_packages.sh ledger ;;
+            stack-observation@0.1.0|llm-pipeline@0.3.0)
+              cargo test --locked -p stack-observation
+              bash scripts/release/check_packages.sh pipeline
+              ;;
+            *) exit 2 ;;
+          esac
+          cargo publish --dry-run --locked -p "$REQUESTED"
+          echo "package=$REQUESTED" >> "$GITHUB_OUTPUT"
+  publish:
+    runs-on: ubuntu-latest
+    needs: verify
+    environment: crates-io
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Publish verified version
+        env:
+          PACKAGE: ${{ needs.verify.outputs.package }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CARGO_REGISTRY_TOKEN" ]]; then
+            echo "::error::Configure CARGO_REGISTRY_TOKEN for the crates-io environment."
+            exit 1
+          fi
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          cargo publish --locked -p "$PACKAGE"

@@ -1,0 +1,14 @@
+{
+  "fib-quant": "6b4dc3be36da2eb2b96535ecb44e3059b26a41c0",
+  "llm-pipeline": "d195a9d32dbfdfca0998f41cf9ff1ca4ab64c796",
+  "proveKV": "9ef62cab05d44f00585ec286557849993912e0f4",
+  "semantic-memory-mcp": "f8f8af10a9301050aead763befcc8948c068acee",
+  "agent-graph-mcp": "2c6a7452e0f30b0e238f38bfb2443c1ff8c963ad",
+  "ri-agent-graph": "92fa582ca78a9df8eae993feac3efa83243aa859",
+  "forge-memory-bridge": "b2b23b514fca881853b2b7a10f3f07ab92fd6eaa",
+  "semantic-memory-forge": "a141efe1e5bb6e9ef9493e81309fdfa4eee28f95",
+  "bitemporal-runtime": "92b020f57efdf14079188107c5dc29bd4f965fc5",
+  "boundary-compiler": "0a3fb567a199d9c306833c909a932470d9c09fb9",
+  "turbo-quant": "a27519711bdbc2ca557f4cdcc6abfb8ecf6dda35",
+  "Gloss": "65e814006bf6fe6d61386c177a847e9d2af8c17b"
+}

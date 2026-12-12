@@ -18,7 +18,7 @@ This crate may only be published as an experimental research implementation afte
 
 ## Release Posture
 
-- Version: `0.1.0-alpha.1`.
+- Version: `0.2.0-alpha.1`.
 - License: Apache-2.0.
 - Publish claim: experimental paper-faithful research implementation.
 - Forbidden claim: production KV-cache compressor.

@@ -1,6 +1,8 @@
 //! Core bitemporal types.
 
 use chrono::{DateTime, Utc};
+#[cfg(feature = "schema")]
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -14,6 +16,11 @@ pub type RecordId = String;
 /// - `valid_time`: when the value is true in the domain (business time)
 /// - `recorded_time`: when the system captured the value (system time)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(
+    feature = "schema",
+    schemars(bound = "T: ::schemars::JsonSchema + Default")
+)]
 pub struct BitemporalRecord<T = ()> {
     /// Unique identifier for this record (stable across versions).
     /// Used to link superseding records.
@@ -27,7 +34,10 @@ pub struct BitemporalRecord<T = ()> {
     /// Forward-bounded (recorded_time is the moment of system insertion).
     pub recorded_time: DateTime<Utc>,
 
-    /// The domain value this record captures.
+    /// The domain value this record captures. Defaults to `T::default()`
+    /// when missing from the wire format — both with and without the
+    /// `schema` feature. The schema feature adds `T: Default` to the
+    /// schemars bound, which is also the bound `serde(default)` requires.
     #[serde(default)]
     pub value: T,
 }
@@ -61,6 +71,7 @@ impl<T> BitemporalRecord<T> {
 
 /// Reference to the record that was superseded by a supersession event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SupersessionTarget {
     /// ID of the record that was superseded.
     pub superseded_id: RecordId,
@@ -73,6 +84,7 @@ pub struct SupersessionTarget {
 /// Cryptographically identifies both the superseded record and the superseding record,
 /// providing an auditable chain of custody.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SupersessionReceipt {
     /// ID of the record that superseded another.
     pub superseding_id: RecordId,

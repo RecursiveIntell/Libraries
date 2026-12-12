@@ -8,7 +8,7 @@ authors = ["Josh Stevenson <j.stevenson.cs@gmail.com>"]
 keywords = ["claims", "provenance", "evidence", "ledger"]
 categories = ["data-structures"]
 repository = "https://github.com/RecursiveIntell/Libraries"
-homepage = "https://github.com/RecursiveIntell/Libraries"
+include = ["Cargo.toml", "src/**", "tests/**", "examples/**", "README.md", "MIGRATION.md", "LICENSE"]
 documentation = "https://docs.rs/claim-ledger"
 readme = "README.md"
 
