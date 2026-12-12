@@ -117,7 +117,7 @@ impl SharedKvPool {
             ));
         }
 
-        let codes = adapter.decode_embedding_codes(wire, &exact_value.data)?;
+        let codes = adapter.decode_strict_fib_rows(wire, &exact_value.data)?;
         if u64::try_from(codes.len()).ok() != Some(shape.seq_len) {
             return Err(PolyKvError::ShapeMismatch {
                 reason: "Fib value codec vector boundaries do not match embedding rows".into(),
