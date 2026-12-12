@@ -1,45 +1,58 @@
-name: Snapshot verification
+name: Final archive verification
 on:
   push:
     branches: [audit/compare-published-sources]
 permissions:
   contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
 jobs:
-  verify:
+  staging:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [observation, server, pipeline, fib]
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: 368be8f4c5af9be8e07cfab482a5cfe897d417b8
           persist-credentials: false
-      - run: python3 scripts/check_public_api_docs.py
-      - name: Verify snapshot integrity
+      - if: matrix.package == 'observation'
         run: |
-          python3 - <<'PY'
-          import json, tomllib, subprocess as sp
-          from pathlib import Path
-          from tempfile import TemporaryDirectory
-          pins = {"fib-quant":["6b4dc3be36da2eb2b96535ecb44e3059b26a41c0","1aaadf55470ed4bee08d05d90234eb01f3e4775d"],"llm-pipeline":["d195a9d32dbfdfca0998f41cf9ff1ca4ab64c796","ac4a019df6bf7ea01198467dc89e4c943b3dfad5"],"turbo-quant":["a27519711bdbc2ca557f4cdcc6abfb8ecf6dda35","86c3c6160552ade406309414caa7a5b2de39f7a1"],"boundary-compiler":["0a3fb567a199d9c306833c909a932470d9c09fb9","3f70179bb1ce42aa9204ca47627217824ee8ef01"],"bitemporal-runtime":["92b020f57efdf14079188107c5dc29bd4f965fc5","d2bce39d811705090c1b26778267014f9159f7b6"],"forge-memory-bridge":["b2b23b514fca881853b2b7a10f3f07ab92fd6eaa","5297bc448ae765cfbbbadc4f17374ed4403cdd4b"],"semantic-memory-forge":["a141efe1e5bb6e9ef9493e81309fdfa4eee28f95","771cd8101178c3b004af1213a9bba90c63fe73fc"]}
-          for n,(old,new) in pins.items():
-              with TemporaryDirectory() as root:
-                  repo = 'https://github.com/RecursiveIntell/'+n
-                  sp.run(['git','init','-q',root],check=True)
-                  def run(*args):
-                      return sp.check_output(['git','-C',root,*args], text=True)
-                  run('fetch','-q','--no-tags','--depth=2',repo,new)
-                  assert run('rev-parse',new+'^').strip()==old
-                  files = set(run('diff','--name-only',old,new).splitlines())
-                  allowed = {'Cargo.toml','README.md'}
-                  if n=='fib-quant':
-                      allowed.update(['.github/workflows/ci.yml','.github/workflows/publish.yml'])
-                  assert files==allowed, (n,files)
-                  oldm,newm=[tomllib.loads(run('show',r+':Cargo.toml')) for r in [old,new]]
-                  assert newm['package'].pop('publish') is False
-                  assert oldm==newm
-                  readme = run('show',new+':README.md')
-                  assert 'https://github.com/RecursiveIntell/Libraries/tree/main/'+n in readme
-                  assert Path(n,'Cargo.toml').exists()
-                  assert Path(n,'src/lib.rs').exists()
-                  print('VERIFIED',n,new,'all implementation files unchanged')
-          PY
-      - name: Check publicly pinned sources
-        run: python3 scripts/reconcile_sources.py
+          cargo test --locked -p stack-observation
+          cargo publish --dry-run --locked -p stack-observation@0.1.0
+      - if: matrix.package == 'server'
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          mkdir package-test
+          cd package-test
+          git clone -q https://github.com/RecursiveIntell/semantic-memory-mcp server
+          git -C server checkout -q 9b5b987debf033a5cd72112fd7c357c45c701615
+          git -C server archive HEAD | tar -x -C .
+          rm -rf server
+          cp -R "$GITHUB_WORKSPACE/claim-ledger" .
+          # Stage the candidate and the executable in a disposable workspace.
+          sed -i -E 's/, path = "\.\.\/[^"]+"//g;s/^\[workspace\]$/[workspace]\nmembers = ["claim-ledger"]/;s/^claim-ledger = \{ version/claim-ledger = { path = "claim-ledger", version/' Cargo.toml
+          cargo package -p claim-ledger -p semantic-memory-mcp
+          tar -tzf target/package/semantic-memory-mcp-0.5.9.crate | head -40
+      - if: matrix.package == 'pipeline'
+        run: |
+          set -eu
+          cargo package -p stack-observation -p llm-pipeline
+          cd "$RUNNER_TEMP"
+          tar -xzf "$GITHUB_WORKSPACE/target/package/llm-pipeline-0.3.0.crate"
+          tar -xzf "$GITHUB_WORKSPACE/target/package/stack-observation-0.1.0.crate"
+          cd llm-pipeline-0.3.0
+          printf '\n[patch.crates-io]\nstack-observation = { path = "../stack-observation-0.1.0" }\n' >> Cargo.toml
+          cargo test --all-features --all-targets
+          cargo test --all-features --doc
+      - if: matrix.package == 'fib'
+        run: |
+          cd fib-quant
+          python3 scripts/publish_preflight.py
+          cargo publish --dry-run --locked -p fib-quant@0.2.0-alpha.1
+          python3 scripts/publish_final_assert.py
