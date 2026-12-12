@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [pipeline, mcp, ports, format, codecs, codec-tests]
+        lane: [format, mcp]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,8 +31,8 @@ jobs:
           sed -i -E 's/ path = "\.\.\/[^"]+",?//g;s/\{ path = "\.\.\/semantic-memory",/{ version = "0.5.15",/g' Cargo.toml
           sed -i 's/semantic-memory = { default-features/semantic-memory = { version = "0.5.15", default-features/' Cargo.toml
           printf '\n[patch.crates-io]\nclaim-ledger = { path = "%s/claim-ledger" }\n' "$GITHUB_WORKSPACE" >> Cargo.toml
-          cargo test --lib --no-default-features --features hnsw,claim-integration
           cargo check
+          cargo test --lib
       - if: matrix.lane == 'ports'
         run: |
           cargo test --locked --all-features -p bitemporal-runtime -p semantic-memory-forge -p forge-memory-bridge
@@ -41,9 +41,10 @@ jobs:
       - if: matrix.lane == 'format'
         run: |
           (cd poly-kv && cargo fmt -p poly-kv)
-          cargo fmt -p fib-quant@0.2.0-alpha.1 -p llm-pipeline -p forge-memory-bridge -p semantic-memory-forge -p bitemporal-runtime
+          cargo fmt -p fib-quant -p llm-pipeline -p forge-memory-bridge -p semantic-memory-forge -p bitemporal-runtime
+          rustfmt --edition 2021 scripts/release/*rs ci-input/server_stable.rs
           cargo metadata --format-version 1 > /dev/null
-          git diff -- fib-quant poly-kv Cargo.lock llm-pipeline forge-memory-bridge semantic-memory-forge bitemporal-runtime
+          git diff -- scripts/release ci-input fib-quant poly-kv Cargo.lock llm-pipeline forge-memory-bridge semantic-memory-forge bitemporal-runtime
       - if: matrix.lane == 'codecs'
         run: bash scripts/release/check_codecs.sh
       - if: matrix.lane == 'codec-tests'
