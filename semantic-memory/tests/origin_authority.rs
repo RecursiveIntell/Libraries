@@ -876,3 +876,235 @@ async fn rejected_revocations_leave_epoch_and_rows_unchanged() {
         0
     );
 }
+
+mod exact_append_replay {
+    use semantic_memory::{
+        AuthorityPermit, AuthorityScopeV1, AuthorityScopesV1, ElevationRequirementV1,
+        GovernedAccessPurposeV1, GovernedAccessRequestV1, MemoryConfig, MemoryError,
+        MemoryStore, MockEmbedder, OriginAuthorityLabelV1, OriginClassV1, OriginRiskV1,
+        RevocationStatusV1,
+    };
+
+    fn permit(principal: &str, caller: &str, risk: OriginRiskV1) -> AuthorityPermit {
+        let origin = OriginAuthorityLabelV1::new(
+            OriginClassV1::ExternalEvidence,
+            principal,
+            "synthetic-custody",
+            format!("blake3:{}", "a".repeat(64)),
+            risk,
+            AuthorityScopesV1 {
+                recall: AuthorityScopeV1::Universal,
+                assertion: AuthorityScopeV1::Denied,
+                action: AuthorityScopeV1::Denied,
+            },
+            ElevationRequirementV1::ExplicitOperatorApproval,
+            None,
+            RevocationStatusV1::Active,
+            vec![principal.to_string()],
+        ).unwrap();
+        AuthorityPermit::with_evidence(
+            principal,
+            caller,
+            AuthorityPermit::APPEND_CAPABILITY,
+            vec![format!("blake3:{}", "b".repeat(64))],
+        ).with_origin(origin)
+    }
+
+    #[tokio::test]
+    async fn replay_requires_exact_caller_origin_and_retains_only_historical_ack_after_revocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open_with_embedder(
+            MemoryConfig { base_dir: tmp.path().into(), ..Default::default() },
+            Box::new(MockEmbedder::new(768)),
+        ).unwrap();
+        let owner = store.authority();
+        let append = |credential| owner.append(
+            credential, "known-key".into(), "general".into(), "synthetic history".into(), None,
+        );
+        let original = append(permit("alice", "first", OriginRiskV1::Low)).await.unwrap();
+        for wrong in [
+            permit("alice", "different", OriginRiskV1::Low),
+            permit("bob", "first", OriginRiskV1::Low),
+            permit("alice", "first", OriginRiskV1::High),
+        ] {
+            assert!(matches!(append(wrong).await, Err(MemoryError::AuthorityIdempotencyConflict { .. })));
+        }
+        let id = &original.affected_ids[0];
+        owner.revoke_origin(
+            AuthorityPermit::operator_system("alice", "revoke", AuthorityPermit::REVOKE_ORIGIN_CAPABILITY),
+            "revoke-key".into(), id, "synthetic-revocation".into(),
+        ).await.unwrap();
+        let revoked = owner.current_state().await.unwrap();
+        assert_eq!(original, append(permit("alice", "first", OriginRiskV1::Low)).await.unwrap());
+        assert_eq!(owner.current_state().await.unwrap(), revoked);
+        let decision = owner.get_fact_governed(
+            id, GovernedAccessRequestV1::new("alice", "alice", GovernedAccessPurposeV1::Recall, "general"),
+        ).await.unwrap();
+        assert!(!decision.decision.allowed);
+    }
+
+    struct BarrierEmbedder {
+        inner: MockEmbedder,
+        gate: tokio::sync::Barrier,
+    }
+
+    impl Embedder for BarrierEmbedder {
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.gate.wait().await;
+                self.inner.embed(text).await
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: Vec<String>) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.gate.wait().await;
+                self.inner.embed_batch(texts).await
+            })
+        }
+
+        fn model_name(&self) -> &str {
+            self.inner.model_name()
+        }
+
+        fn dimensions(&self) -> usize {
+            self.inner.dimensions()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_new_key_is_still_decided_by_the_writer_transaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open_with_embedder(
+            MemoryConfig {
+                base_dir: tmp.path().into(),
+                ..Default::default()
+            },
+            Box::new(BarrierEmbedder {
+                inner: MockEmbedder::new(768),
+                gate: tokio::sync::Barrier::new(2),
+            }),
+        )
+        .unwrap();
+        let owner = store.authority();
+        let append = || {
+            owner.append(
+                permit("alice", "first", OriginRiskV1::Low),
+                "concurrent".into(),
+                "general".into(),
+                "same corpus".into(),
+                None,
+            )
+        };
+        // Both initially miss and reach embedding before either writer can commit.
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(append(), append())
+        })
+        .await
+        .unwrap();
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert_eq!(store.list_facts("general", 5, 0).await.unwrap().len(), 1);
+    }
+
+    use semantic_memory::{EmbedBatchFuture, EmbedFuture, Embedder};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct ControlledEmbedder {
+        inner: MockEmbedder,
+        denied_calls: Arc<AtomicUsize>,
+    }
+
+    impl Embedder for ControlledEmbedder {
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            if self.denied_calls.load(Ordering::SeqCst) != 0 {
+                self.denied_calls.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(MemoryError::EmbedderUnavailable("disposable fixture".into()))
+                });
+            }
+            self.inner.embed(text)
+        }
+
+        fn embed_batch<'a>(&'a self, texts: Vec<String>) -> EmbedBatchFuture<'a> {
+            if self.denied_calls.load(Ordering::SeqCst) != 0 {
+                self.denied_calls.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(MemoryError::EmbedderUnavailable("disposable fixture".into()))
+                });
+            }
+            self.inner.embed_batch(texts)
+        }
+
+        fn model_name(&self) -> &str {
+            self.inner.model_name()
+        }
+
+        fn dimensions(&self) -> usize {
+            self.inner.dimensions()
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_exact_append_replay_does_not_touch_failed_embedder() {
+        let root = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let open = || {
+            MemoryStore::open_with_embedder(
+                MemoryConfig {
+                    base_dir: root.path().into(),
+                    ..Default::default()
+                },
+                Box::new(ControlledEmbedder {
+                    inner: MockEmbedder::new(768),
+                    denied_calls: calls.clone(),
+                }),
+            )
+            .unwrap()
+        };
+        let store = open();
+        let original = store
+            .authority()
+            .append(
+                permit("alice", "first", OriginRiskV1::Low),
+                "cold-known".into(),
+                "general".into(),
+                "sealed synthetic memory".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        drop(store);
+        calls.store(1, Ordering::SeqCst);
+        let reopened = open();
+        let owner = reopened.authority();
+        let retry = owner
+            .append(
+                permit("alice", "first", OriginRiskV1::Low),
+                "cold-known".into(),
+                "general".into(),
+                "sealed synthetic memory".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry, original);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            owner
+                .append(
+                    permit("alice", "first", OriginRiskV1::Low),
+                    "different-new-key".into(),
+                    "general".into(),
+                    "sealed synthetic memory".into(),
+                    None,
+                )
+                .await,
+            Err(MemoryError::EmbedderUnavailable(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(reopened.list_facts("general", 5, 0).await.unwrap().len(), 1);
+    }
+}
