@@ -14,12 +14,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [ledger, pipeline, mcp]
+        lane: [ledger, pipeline, mcp, ports, format]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - if: matrix.lane != 'mcp'
+      - if: matrix.lane == 'ledger' || matrix.lane == 'pipeline'
         run: bash scripts/release/check_packages.sh ${{ matrix.lane }}
       - if: matrix.lane == 'mcp'
         run: |
@@ -27,8 +27,19 @@ jobs:
           git clone -q https://github.com/RecursiveIntell/semantic-memory-mcp "$RUNNER_TEMP/mcp"
           git -C "$RUNNER_TEMP/mcp" checkout -q f8f8af10a9301050aead763befcc8948c068acee
           cd "$RUNNER_TEMP/mcp"
+          cp "$GITHUB_WORKSPACE/ci-input/server_stable.rs" src/server_stable.rs
           sed -i -E 's/ path = "\.\.\/[^"]+",?//g;s/\{ path = "\.\.\/semantic-memory",/{ version = "0.5.15",/g' Cargo.toml
           sed -i 's/semantic-memory = { default-features/semantic-memory = { version = "0.5.15", default-features/' Cargo.toml
           printf '\n[patch.crates-io]\nclaim-ledger = { path = "%s/claim-ledger" }\n' "$GITHUB_WORKSPACE" >> Cargo.toml
-          cargo check --no-default-features --features hnsw,claim-integration
+          cargo test --lib stable_search_does_not_promote --no-default-features --features hnsw,claim-integration
           cargo check
+      - if: matrix.lane == 'ports'
+        run: |
+          cargo test --locked --all-features -p bitemporal-runtime -p semantic-memory-forge -p forge-memory-bridge
+          cargo test --locked --all-features -p llm-pipeline --test forge_receipts
+          cargo clippy --locked --all-features --all-targets -p bitemporal-runtime -p semantic-memory-forge -p forge-memory-bridge -p llm-pipeline -- -D warnings
+      - if: matrix.lane == 'format'
+        run: |
+          cargo fmt -p llm-pipeline -p forge-memory-bridge -p semantic-memory-forge -p bitemporal-runtime
+          cargo metadata --format-version 1 > /dev/null
+          git diff -- Cargo.lock llm-pipeline forge-memory-bridge semantic-memory-forge bitemporal-runtime

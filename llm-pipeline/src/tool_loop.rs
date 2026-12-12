@@ -913,15 +913,12 @@ fn tool_error_to_pipeline(error: ToolError) -> PipelineError {
 }
 
 #[cfg(test)]
+mod test_tools;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
-    use forge_engine::{ForgeStore, ForgeToolReceiptSink};
-    use llm_tool_runtime::{
-        Tool, ToolApprovalKind, ToolBackendKind, ToolDescriptor, ToolExposureMode,
-        ToolExposurePolicy, ToolIdempotencyClass, ToolOutputMode, ToolReceiptPersistence,
-        ToolSideEffectClass,
-    };
+    use super::test_tools::{add_descriptor, AddTool};
     use std::collections::VecDeque;
 
     #[test]
@@ -942,85 +939,12 @@ mod tests {
         assert!(borrowed.is_none() && shared.is_none() && owned.is_none());
     }
 
-    #[derive(Clone)]
-    struct AddTool {
-        descriptor: ToolDescriptor,
-    }
-
-    #[async_trait]
-    impl Tool for AddTool {
-        fn descriptor(&self) -> &ToolDescriptor {
-            &self.descriptor
-        }
-
-        async fn invoke(
-            &self,
-            _ctx: &ToolCtx,
-            call: &ToolCall,
-        ) -> std::result::Result<ToolResult, ToolError> {
-            let a = call
-                .arguments
-                .get("a")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(0);
-            let b = call
-                .arguments
-                .get("b")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(0);
-            Ok(ToolResult::text((a + b).to_string()))
-        }
-    }
-
-    fn add_descriptor() -> ToolDescriptor {
-        ToolDescriptor {
-            name: "add".into(),
-            version: "1.0.0".into(),
-            description: Some("Add two numbers".into()),
-            backend_kind: ToolBackendKind::LocalFunction,
-            input_schema: json!({
-                "type": "object",
-                "required": ["a", "b"],
-                "properties": {
-                    "a": {"type": "integer"},
-                    "b": {"type": "integer"}
-                },
-                "additionalProperties": false
-            }),
-            output_mode: ToolOutputMode::Text,
-            read_only: true,
-            side_effect_class: ToolSideEffectClass::ReadOnly,
-            idempotency_class: ToolIdempotencyClass::Idempotent,
-            approval_kind: ToolApprovalKind::None,
-            timeout_ms: 5_000,
-            concurrency_key: None,
-            cache_ttl_ms: None,
-            exposure_mode: ToolExposureMode::Auto,
-            mcp_surface_kind: llm_tool_runtime::McpSurfaceKind::Tool,
-            exposure_policy: ToolExposurePolicy::default(),
-            receipt_persistence: ToolReceiptPersistence::Ephemeral,
-            output_size_limit_bytes: None,
-            provider_payload: None,
-        }
-    }
-
     fn runner() -> ToolLoopRunner {
         let mut registry = llm_tool_runtime::ToolRegistry::new();
         registry.register(AddTool {
             descriptor: add_descriptor(),
         });
         ToolLoopRunner::from_registry(registry)
-    }
-
-    fn durable_runner(store: Arc<ForgeStore>) -> ToolLoopRunner {
-        let mut registry = llm_tool_runtime::ToolRegistry::new();
-        let mut descriptor = add_descriptor();
-        descriptor.receipt_persistence = ToolReceiptPersistence::ForgeRaw;
-        registry.register(AddTool { descriptor });
-        ToolLoopRunner::from_registry_with_receipt_sink(
-            registry,
-            Arc::new(ForgeToolReceiptSink::new(store)),
-        )
     }
 
     fn canned_fetcher(responses: Vec<Value>) -> impl FnMut(Value) -> JsonFetchFuture<'static> {
@@ -1105,54 +1029,6 @@ mod tests {
 
         assert_eq!(output.final_text, "10");
         assert_eq!(output.invocations.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn openai_tool_loop_persists_forge_raw_receipts_via_receipt_sink() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(ForgeStore::open(&dir.path().join("forge.db")).unwrap());
-        let ctx = ExecCtx::builder("http://provider.invalid").build();
-        let mut fetch = canned_fetcher(vec![
-            json!({
-                "id": "resp_receipt_1",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_receipt_1",
-                        "name": "add",
-                        "arguments": "{\"a\":1,\"b\":2}"
-                    }
-                ]
-            }),
-            json!({
-                "id": "resp_receipt_2",
-                "output_text": "3"
-            }),
-        ]);
-
-        let output = durable_runner(store.clone())
-            .run_openai_responses_with_fetcher(
-                &ctx,
-                ToolLoopRequest::new("gpt-4.1", "add 1 and 2"),
-                &mut fetch,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(output.final_text, "3");
-        assert_eq!(output.invocations.len(), 1);
-
-        let receipt_id = &output.invocations[0].receipt.receipt_id;
-        let stored = match store.get_tool_receipt(receipt_id) {
-            Ok(Some(stored)) => stored,
-            Ok(None) => panic!("receipt should persist to Forge"),
-            Err(err) => panic!("receipt lookup should succeed: {err}"),
-        };
-
-        assert_eq!(stored.tool_name, "add");
-        assert_eq!(stored.tool_version, "1.0.0");
-        assert_eq!(stored.provider_call_id.as_deref(), Some("call_receipt_1"));
-        assert_eq!(stored.trace_id, output.trace_ctx.trace_id);
     }
 
     #[tokio::test]

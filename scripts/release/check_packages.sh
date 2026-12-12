@@ -12,6 +12,7 @@ unpack() {
 case "${1:-}" in
   ledger)
     cargo publish --locked --dry-run -p claim-ledger
+    cargo package --locked -p claim-ledger
     unpack claim-ledger-0.3.0
     cp scripts/release/ledger_compat.rs "$stage/main.rs"
     cd "$stage"
