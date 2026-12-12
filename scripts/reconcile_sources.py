@@ -16,7 +16,6 @@ def get(url, dest, digest=None):
         raise ValueError(f'Checksum mismatch for {dest.name}')
 
 
-
 def source_tree(path):
     return {str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
             for d in ('src', 'c-kernels', 'build.rs')
@@ -44,15 +43,15 @@ def main():
             dest = root/(repo + '.tar.gz')
             get(f'https://codeload.github.com/RecursiveIntell/{repo}/tar.gz/{ref}', dest)
             with tarfile.open(dest) as tar:
-                tar.extractall(root, filter='data')
-            (root/f'{repo}-{ref}').rename(root/repo)
+                tar.extractall(root/'git' / repo, filter='data')
+            (root/'git'/repo/f'{repo}-{ref}').rename(root/repo)
         for name, (version, sha) in versions.items():
             pkg = f'{name}-{version}'
             dest = root/(pkg + '.crate')
             get(f'https://static.crates.io/crates/{name}/{pkg}.crate', dest, sha)
             with tarfile.open(dest) as tar:
-                tar.extractall(root, filter='data')
-            release = source_tree(root/pkg)
+                tar.extractall(root/'crates'/name, filter='data')
+            release = source_tree(root/'crates'/name/pkg)
             if not release:
                 raise ValueError(f'No source for {name}')
             print('ARCHIVE', pkg, sha, len(release))

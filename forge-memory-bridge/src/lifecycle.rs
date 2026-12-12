@@ -36,6 +36,7 @@ pub struct BridgeDerivedArtifactStatusV1 {
 }
 
 impl BridgeDerivedArtifactStatusV1 {
+    /// Record an outstanding rebuild request without claiming readiness.
     pub fn provekv_pool_requested() -> Self {
         Self {
             schema_version: BRIDGE_DERIVED_ARTIFACT_STATUS_V1_SCHEMA.into(),
@@ -51,6 +52,7 @@ impl BridgeDerivedArtifactStatusV1 {
         }
     }
 
+    /// Explain why the import skipped candidate pool construction.
     pub fn provekv_pool_disabled(reason: impl Into<String>) -> Self {
         Self {
             schema_version: BRIDGE_DERIVED_ARTIFACT_STATUS_V1_SCHEMA.into(),
@@ -66,6 +68,7 @@ impl BridgeDerivedArtifactStatusV1 {
         }
     }
 
+    /// Bind a ready pool to its generation, embedding snapshot and manifest.
     pub fn provekv_pool_ready(
         generation_id: impl Into<String>,
         embedding_snapshot_digest: impl Into<String>,
@@ -85,6 +88,7 @@ impl BridgeDerivedArtifactStatusV1 {
         }
     }
 
+    /// Check schema, candidate status, exact reranking and ready-state bindings.
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != BRIDGE_DERIVED_ARTIFACT_STATUS_V1_SCHEMA {
             return Err(format!(
