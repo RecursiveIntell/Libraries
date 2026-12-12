@@ -1,6 +1,7 @@
 [package]
 name = "ollama-vision"
 version = "0.2.0"
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 description = "Robust Ollama vision model toolkit for image tagging and captioning"
 license = "MIT"

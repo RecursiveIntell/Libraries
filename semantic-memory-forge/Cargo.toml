@@ -1,6 +1,7 @@
 [package]
 name = "semantic-memory-forge"
 version = "0.1.1"
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.75.0"
 description = "Forge verification truth: evidence bundles, export envelopes, and causal estimation substrate"

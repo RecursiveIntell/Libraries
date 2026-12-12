@@ -1,6 +1,7 @@
 [package]
 name = "agent-guard"
 version = "0.1.0"
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.75"
 
