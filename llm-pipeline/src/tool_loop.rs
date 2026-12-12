@@ -178,7 +178,7 @@ impl ToolLoopRunner {
             .execute(
                 &tool_ctx,
                 &call,
-                request.execution_permit.as_deref(),
+                PermitArg::from_shared(&request.execution_permit),
                 ctx.cancel_flag(),
             )
             .await;
@@ -552,6 +552,31 @@ struct OllamaFunctionCall {
     arguments: Value,
 }
 
+// The 0.1.1 registry runtime takes Arc in both slots. The workspace
+// runtime borrows for dispatch and stores an owned snapshot in ToolCtx.
+// Preserve the supplied permit in both slots without minting a new one.
+trait PermitArg<'a, T> {
+    fn from_shared(value: &'a Option<Arc<T>>) -> Self;
+}
+
+impl<'a, T> PermitArg<'a, T> for Option<&'a T> {
+    fn from_shared(value: &'a Option<Arc<T>>) -> Self {
+        value.as_deref()
+    }
+}
+
+impl<'a, T> PermitArg<'a, T> for Option<Arc<T>> {
+    fn from_shared(value: &'a Option<Arc<T>>) -> Self {
+        value.clone()
+    }
+}
+
+impl<'a, T: Clone> PermitArg<'a, T> for Option<T> {
+    fn from_shared(value: &'a Option<Arc<T>>) -> Self {
+        value.as_deref().cloned()
+    }
+}
+
 fn build_tool_ctx(ctx: &ExecCtx, request: &ToolLoopRequest, attempt_id: &AttemptId) -> ToolCtx {
     let deadline = chrono::Utc::now()
         + chrono::Duration::from_std(ctx.limits.request_timeout)
@@ -571,10 +596,7 @@ fn build_tool_ctx(ctx: &ExecCtx, request: &ToolLoopRequest, attempt_id: &Attempt
         scope: request.scope.clone(),
         dry_run: request.dry_run,
         approval_grant: request.approval_grant.clone(),
-        execution_permit: request
-            .execution_permit
-            .as_ref()
-            .map(|permit| (**permit).clone()),
+        execution_permit: PermitArg::from_shared(&request.execution_permit),
         idempotency_key: None,
         caller: format!("llm-pipeline:{}", request.model),
         planner_stage: request.planner_stage.clone(),
@@ -901,6 +923,24 @@ mod tests {
         ToolSideEffectClass,
     };
     use std::collections::VecDeque;
+
+    #[test]
+    fn permit_adapters_preserve_identity_and_absence() {
+        let original = Arc::new(String::from("scope"));
+        let supplied = Some(Arc::clone(&original));
+        let borrowed: Option<&String> = PermitArg::from_shared(&supplied);
+        let shared: Option<Arc<String>> = PermitArg::from_shared(&supplied);
+        let owned: Option<String> = PermitArg::from_shared(&supplied);
+        assert!(borrowed.is_some_and(|p| std::ptr::eq(p, original.as_ref())));
+        assert!(shared.is_some_and(|p| Arc::ptr_eq(&p, &original)));
+        assert_eq!(owned.as_ref(), supplied.as_deref());
+
+        let absent: Option<Arc<String>> = None;
+        let borrowed: Option<&String> = PermitArg::from_shared(&absent);
+        let shared: Option<Arc<String>> = PermitArg::from_shared(&absent);
+        let owned: Option<String> = PermitArg::from_shared(&absent);
+        assert!(borrowed.is_none() && shared.is_none() && owned.is_none());
+    }
 
     #[derive(Clone)]
     struct AddTool {
