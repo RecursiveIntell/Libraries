@@ -8,8 +8,11 @@ description = "Reusable node payloads for LLM workflows: prompt templating, Olla
 readme = "README.md"
 keywords = ["llm", "ai", "payload", "ollama", "langgraph"]
 categories = ["asynchronous", "api-bindings"]
-repository = "https://github.com/RecursiveIntell/llm-pipeline"
-homepage = "https://github.com/RecursiveIntell/llm-pipeline"
+repository = "https://github.com/RecursiveIntell/Libraries"
+documentation = "https://docs.rs/llm-pipeline"
+
+# Tests that exercise the local Forge sink require the workspace checkout.
+exclude = ["tests/forge_receipts.rs"]
 
 [features]
 default = []
@@ -22,8 +25,8 @@ anthropic = []
 # registry copy here creates duplicate ToolReceiptSink and ToolDescriptor types
 # alongside the local forge-engine integration.
 llm-output-parser = "0.2"
-llm-tool-runtime = { path = "../llm-tool-runtime" }
-stack-ids = { path = "../stack-ids" }
+llm-tool-runtime = { version = "0.1.0", path = "../llm-tool-runtime" }
+stack-ids = { version = "0.1.3", path = "../stack-ids" }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,7 +39,7 @@ chrono = "0.4"
 fastrand = "2"
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
-stack-observation = { path = "../stack-observation" }
+stack-observation = { version = "0.1.0", path = "../stack-observation" }
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"

@@ -1,0 +1,35 @@
+name: Packaged consumers
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/package-consumers.yml'
+      - '.github/workflows/crate-release.yml'
+      - 'scripts/release/**'
+      - 'claim-ledger/**'
+      - 'llm-pipeline/**'
+      - 'llm-tool-runtime/**'
+      - 'stack-observation/**'
+      - 'fib-quant/**'
+      - 'poly-kv/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [ledger, pipeline, codecs]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - if: matrix.lane != 'codecs'
+        run: bash scripts/release/check_packages.sh ${{ matrix.lane }}
+      - if: matrix.lane == 'codecs'
+        run: bash scripts/release/check_codecs.sh
