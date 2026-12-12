@@ -25,7 +25,6 @@ pub fn supersession_target_schema() -> RootSchema {
     schema_for!(SupersessionTarget)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

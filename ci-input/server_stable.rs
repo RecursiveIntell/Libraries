@@ -1333,7 +1333,7 @@ mod tests {
             BridgeConfig {
                 memory_dir: dir.path().to_path_buf(),
                 embedder_backend: EmbedderBackend::Mock,
-                embedding_url: String::new(),
+                embedding_url: "http://127.0.0.1:11434".into(),
                 embedding_model: "mock".into(),
                 embedding_dims: 768,
                 turbo_quant_enabled: false,
@@ -1411,7 +1411,7 @@ mod tests {
             BridgeConfig {
                 memory_dir: dir.path().join("other"),
                 embedder_backend: EmbedderBackend::Mock,
-                embedding_url: String::new(),
+                embedding_url: "http://127.0.0.1:11434".into(),
                 embedding_model: "mock".into(),
                 embedding_dims: 768,
                 turbo_quant_enabled: false,

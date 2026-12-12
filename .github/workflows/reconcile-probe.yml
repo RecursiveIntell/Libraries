@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [ledger, pipeline, mcp, ports, format]
+        lane: [pipeline, mcp, ports, format, codecs, codec-tests]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,7 +31,7 @@ jobs:
           sed -i -E 's/ path = "\.\.\/[^"]+",?//g;s/\{ path = "\.\.\/semantic-memory",/{ version = "0.5.15",/g' Cargo.toml
           sed -i 's/semantic-memory = { default-features/semantic-memory = { version = "0.5.15", default-features/' Cargo.toml
           printf '\n[patch.crates-io]\nclaim-ledger = { path = "%s/claim-ledger" }\n' "$GITHUB_WORKSPACE" >> Cargo.toml
-          cargo test --lib stable_search_does_not_promote --no-default-features --features hnsw,claim-integration
+          cargo test --lib --no-default-features --features hnsw,claim-integration
           cargo check
       - if: matrix.lane == 'ports'
         run: |
@@ -40,6 +40,15 @@ jobs:
           cargo clippy --locked --all-features --all-targets -p bitemporal-runtime -p semantic-memory-forge -p forge-memory-bridge -p llm-pipeline -- -D warnings
       - if: matrix.lane == 'format'
         run: |
-          cargo fmt -p llm-pipeline -p forge-memory-bridge -p semantic-memory-forge -p bitemporal-runtime
+          (cd poly-kv && cargo fmt -p poly-kv)
+          cargo fmt -p fib-quant@0.2.0-alpha.1 -p llm-pipeline -p forge-memory-bridge -p semantic-memory-forge -p bitemporal-runtime
           cargo metadata --format-version 1 > /dev/null
-          git diff -- Cargo.lock llm-pipeline forge-memory-bridge semantic-memory-forge bitemporal-runtime
+          git diff -- fib-quant poly-kv Cargo.lock llm-pipeline forge-memory-bridge semantic-memory-forge bitemporal-runtime
+      - if: matrix.lane == 'codecs'
+        run: bash scripts/release/check_codecs.sh
+      - if: matrix.lane == 'codec-tests'
+        run: |
+          cargo test --locked -p fib-quant@0.2.0-alpha.1 --all-features compact_requires
+          cd poly-kv
+          cargo test --locked -p poly-kv --all-features preserves_interleaving
+          cargo clippy --locked -p poly-kv --all-targets --all-features -- -D warnings

@@ -37,12 +37,13 @@ impl Tool for AddTool {
 }
 
 pub(super) fn add_descriptor() -> ToolDescriptor {
-    ToolDescriptor {
-        name: "add".into(),
-        version: "1.0.0".into(),
-        description: Some("Add two numbers".into()),
-        backend_kind: ToolBackendKind::LocalFunction,
-        input_schema: json!({
+    // Exercise the wire contract so additive runtime fields use their defaults.
+    serde_json::from_value(json!({
+        "name": "add",
+        "version": "1.0.0",
+        "description": "Add two numbers",
+        "backend_kind": ToolBackendKind::LocalFunction,
+        "input_schema": {
             "type": "object",
             "required": ["a", "b"],
             "properties": {
@@ -50,20 +51,17 @@ pub(super) fn add_descriptor() -> ToolDescriptor {
                 "b": {"type": "integer"}
             },
             "additionalProperties": false
-        }),
-        output_mode: ToolOutputMode::Text,
-        read_only: true,
-        side_effect_class: ToolSideEffectClass::ReadOnly,
-        idempotency_class: ToolIdempotencyClass::Idempotent,
-        approval_kind: ToolApprovalKind::None,
-        timeout_ms: 5_000,
-        concurrency_key: None,
-        cache_ttl_ms: None,
-        exposure_mode: ToolExposureMode::Auto,
-        mcp_surface_kind: llm_tool_runtime::McpSurfaceKind::Tool,
-        exposure_policy: ToolExposurePolicy::default(),
-        receipt_persistence: ToolReceiptPersistence::Ephemeral,
-        output_size_limit_bytes: None,
-        provider_payload: None,
-    }
+        },
+        "output_mode": ToolOutputMode::Text,
+        "read_only": true,
+        "side_effect_class": ToolSideEffectClass::ReadOnly,
+        "idempotency_class": ToolIdempotencyClass::Idempotent,
+        "approval_kind": ToolApprovalKind::None,
+        "timeout_ms": 5_000,
+        "exposure_mode": ToolExposureMode::Auto,
+        "mcp_surface_kind": llm_tool_runtime::McpSurfaceKind::Tool,
+        "exposure_policy": ToolExposurePolicy::default(),
+        "receipt_persistence": ToolReceiptPersistence::Ephemeral,
+    }))
+    .unwrap()
 }

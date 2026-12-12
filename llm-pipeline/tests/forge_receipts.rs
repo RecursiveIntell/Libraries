@@ -63,15 +63,16 @@ async fn openai_tool_loop_persists_forge_raw_receipts_via_receipt_sink() {
             stream.read_exact(&mut body).await.unwrap();
             let reply = reply.to_string();
             let message = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
-            stream.get_mut().write_all(message.as_bytes()).await.unwrap();
+            stream
+                .get_mut()
+                .write_all(message.as_bytes())
+                .await
+                .unwrap();
         }
     });
 
     let output = durable_runner(store.clone())
-        .run_openai_responses(
-            &ctx,
-            ToolLoopRequest::new("gpt-4.1", "add 1 and 2"),
-        )
+        .run_openai_responses(&ctx, ToolLoopRequest::new("gpt-4.1", "add 1 and 2"))
         .await
         .unwrap();
 

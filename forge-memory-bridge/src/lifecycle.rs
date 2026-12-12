@@ -105,14 +105,21 @@ impl BridgeDerivedArtifactStatusV1 {
             return Err("proveKV/poly-kv candidate artifacts require exact f32 rerank".into());
         }
         if self.status == "ready" {
-            if self.generation_id.as_deref().unwrap_or_default().trim().is_empty() {
+            if self
+                .generation_id
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
                 return Err("ready artifact requires generation_id".into());
             }
             if self
                 .embedding_snapshot_digest
                 .as_deref()
                 .unwrap_or_default()
-                .trim().is_empty()
+                .trim()
+                .is_empty()
             {
                 return Err("ready artifact requires embedding_snapshot_digest".into());
             }
@@ -120,7 +127,8 @@ impl BridgeDerivedArtifactStatusV1 {
                 .manifest_digest
                 .as_deref()
                 .unwrap_or_default()
-                .trim().is_empty()
+                .trim()
+                .is_empty()
             {
                 return Err("ready artifact requires manifest_digest".into());
             }

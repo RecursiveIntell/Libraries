@@ -186,7 +186,8 @@ mod tests {
     use chrono::DateTime;
 
     #[test]
-    fn snapshots_survive_reopen_and_duplicate_rolls_back() -> Result<(), Box<dyn std::error::Error>> {
+    fn snapshots_survive_reopen_and_duplicate_rolls_back() -> Result<(), Box<dyn std::error::Error>>
+    {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("events.db");
         let at = |seconds| DateTime::from_timestamp(seconds, 0).unwrap();

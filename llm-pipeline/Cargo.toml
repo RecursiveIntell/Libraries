@@ -8,8 +8,8 @@ description = "Reusable node payloads for LLM workflows: prompt templating, Olla
 readme = "README.md"
 keywords = ["llm", "ai", "payload", "ollama", "langgraph"]
 categories = ["asynchronous", "api-bindings"]
-repository = "https://github.com/RecursiveIntell/llm-pipeline"
-homepage = "https://github.com/RecursiveIntell/llm-pipeline"
+repository = "https://github.com/RecursiveIntell/Libraries"
+documentation = "https://docs.rs/llm-pipeline"
 
 # Tests that exercise the local Forge sink require the workspace checkout.
 exclude = ["tests/forge_receipts.rs"]

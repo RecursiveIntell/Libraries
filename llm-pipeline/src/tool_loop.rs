@@ -917,8 +917,8 @@ mod test_tools;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::test_tools::{add_descriptor, AddTool};
+    use super::*;
     use std::collections::VecDeque;
 
     #[test]
