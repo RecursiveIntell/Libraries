@@ -169,9 +169,12 @@ impl FibQuantValueCodec {
     /// exact profile that encoded the admitted value blocks.
     #[cfg(feature = "fibquant-adapter")]
     pub fn build_scorer(&self) -> Result<fib_quant::FibScorer, PolyKvError> {
-        let quantizer = FibQuantizer::new(self.profile.fib_profile.clone()).map_err(fib_error)?;
-        fib_quant::FibScorer::new(quantizer)
+        fib_quant::FibScorer::new(self.build_quantizer()?)
             .map_err(|e| PolyKvError::Codec(format!("fib scorer build: {e}")))
+    }
+
+    pub(crate) fn build_quantizer(&self) -> Result<FibQuantizer, PolyKvError> {
+        FibQuantizer::new(self.profile.fib_profile.clone()).map_err(fib_error)
     }
 
     /// Decode FQKV wire bytes into FibCodeV1 codes for compressed scoring.
@@ -193,9 +196,9 @@ impl FibQuantValueCodec {
         Ok(codes)
     }
 
-    /// Read exactly one admitted code per semantic embedding coordinate.
+    /// Read one admitted Fib code per flattened vector of the exact source block.
     /// Unlike the legacy code reader, this never compacts raw fallback rows.
-    pub(crate) fn decode_embedding_codes(
+    pub(crate) fn decode_strict_fib_rows(
         &self,
         wire_bytes: &[u8],
         exact_values: &[f32],
@@ -209,6 +212,7 @@ impl FibQuantValueCodec {
                 "fibquant payload exceeds {MAX_ADAPTER_ENCODED_BYTES} byte limit"
             )));
         }
+        self.validate_input(exact_values)?;
         let encoded = decode_kv_wire(wire_bytes).map_err(fib_error)?;
         let shape = self.shape_for_len(exact_values.len())?;
         let layout = KvCacheLayoutV1::canonical(&shape).map_err(fib_error)?;
@@ -229,13 +233,13 @@ impl FibQuantValueCodec {
             || receipt.rotation_digest != profile.rotation_digest
         {
             return Err(PolyKvError::Codec(
-                "Fib embedding wire does not match its admitted source, shape, or profile".into(),
+                "Fib value wire does not match its admitted source, shape, or profile".into(),
             ));
         }
         let tokens = shape.tokens as usize;
         if receipt.raw_fallback_blocks != 0 || !receipt.fallback_reasons.is_empty() {
             return Err(PolyKvError::Codec(
-                "Fib embedding projection cannot rank raw fallback rows".into(),
+                "Fib value wire contains raw fallback rows".into(),
             ));
         }
         // The adapter's admitted profile has one token per page.
@@ -245,7 +249,7 @@ impl FibQuantValueCodec {
             || receipt.compressed_blocks != shape.tokens
         {
             return Err(PolyKvError::Codec(
-                "Fib embedding wire does not cover every embedding row".into(),
+                "Fib value wire does not cover every value row".into(),
             ));
         }
 
@@ -260,19 +264,20 @@ impl FibQuantValueCodec {
                 || page.page_digest != receipt.page_digests[token]
             {
                 return Err(PolyKvError::Codec(
-                    "Fib embedding wire page has invalid row provenance".into(),
+                    "Fib value wire page has invalid row provenance".into(),
                 ));
             }
             page.validate(&shape).map_err(fib_error)?;
-            let block =
-                page.encoded_blocks.into_iter().next().ok_or_else(|| {
-                    PolyKvError::Codec("Fib embedding row block is missing".into())
-                })?;
+            let block = page
+                .encoded_blocks
+                .into_iter()
+                .next()
+                .ok_or_else(|| PolyKvError::Codec("Fib value row block is missing".into()))?;
             if let KvBlockEncodingV1::FibQuant { code } = block.encoding {
                 codes.push(*code);
             } else {
                 return Err(PolyKvError::Codec(
-                    "Fib embedding projection cannot rank raw fallback rows".into(),
+                    "Fib value wire contains raw fallback rows".into(),
                 ));
             }
         }
@@ -520,13 +525,13 @@ mod embedding_code_tests {
         let exact = [0.25, -0.5, 0.75, 1.0, 1.0, -0.5, 0.75, 0.25];
         let wire = codec.encode_values(&exact).unwrap();
         assert_eq!(
-            codec.decode_embedding_codes(&wire, &exact).unwrap().len(),
+            codec.decode_strict_fib_rows(&wire, &exact).unwrap().len(),
             2
         );
         let mut wrong_source = exact;
         wrong_source[0] += 0.125;
         assert!(matches!(
-            codec.decode_embedding_codes(&wire, &wrong_source),
+            codec.decode_strict_fib_rows(&wire, &wrong_source),
             Err(PolyKvError::Codec(reason)) if reason.contains("admitted source")
         ));
 
@@ -534,7 +539,7 @@ mod embedding_code_tests {
         reordered.pages.swap(0, 1);
         let reordered_wire = encode_kv_wire(&reordered).unwrap();
         assert!(matches!(
-            codec.decode_embedding_codes(&reordered_wire, &exact),
+            codec.decode_strict_fib_rows(&reordered_wire, &exact),
             Err(PolyKvError::Codec(reason)) if reason.contains("row provenance")
         ));
 
@@ -542,8 +547,8 @@ mod embedding_code_tests {
         truncated.pages.pop();
         let truncated_wire = encode_kv_wire(&truncated).unwrap();
         assert!(matches!(
-            codec.decode_embedding_codes(&truncated_wire, &exact),
-            Err(PolyKvError::Codec(reason)) if reason.contains("cover every embedding row")
+            codec.decode_strict_fib_rows(&truncated_wire, &exact),
+            Err(PolyKvError::Codec(reason)) if reason.contains("cover every value row")
         ));
     }
 }
