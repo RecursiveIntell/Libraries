@@ -1,5 +1,13 @@
 //! Public umbrella crate for AiDENs.
 
+/// Profile status only. These modules do not enable runtime capabilities.
+pub mod profiles {
+    pub mod daemon;
+    pub mod desktop;
+    pub mod memory;
+    pub mod research;
+}
+
 pub mod prelude {
     pub use aidens_agency_kit::{
         AgencyPolicyEngineV1, AgencyPolicyInputV1, AgencyPolicyOutcomeV1, AgencyPolicyReportV1,

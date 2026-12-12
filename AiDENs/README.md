@@ -4,6 +4,27 @@ An orchestration, inspection, packaging, and supported-local runtime layer for t
 
 AiDENs wires providers, tools, receipts, profiles, and execution flows together. Canonical memory, governance, kernel, identity, and tool-contract semantics remain with their owner crates.
 
+## Profile imports
+
+In this checkout, use the existing `aidens` crate for disabled profile status.
+The struct names, support tiers, default notes and legacy doctor IDs are unchanged.
+
+| Previous package | Import from this workspace |
+|---|---|
+| `aidens-profile-daemon` | `aidens::profiles::daemon::ProfileDaemonStatus` |
+| `aidens-profile-desktop` | `aidens::profiles::desktop::ProfileDesktopStatus` |
+| `aidens-profile-memory` | `aidens::profiles::memory::ProfileMemoryStatus` |
+| `aidens-profile-research` | `aidens::profiles::research::ProfileResearchStatus` |
+
+For a Git or path dependency, point it at `crates/aidens` and update the import.
+The umbrella brings the runner and other runtime dependencies. Consumers that
+need the small standalone packages can keep using their published 0.1.0 versions.
+The new imports require this source revision. The coding plan remains in
+`aidens-profile-coding` and is still available from `aidens::prelude`.
+
+Run `cargo test --locked -p aidens profiles::` from this directory to check the
+four disabled defaults.
+
 ## Recorded support status
 
 The checked-in [run record](docs/codex-runs/CURRENT_RUN.json) identifies `P32`, with certification status `candidate`, support label `p32-schema-compat-candidate`, and last certified run `P30`. It records schema compatibility as enabled and boundary-compiler work as no longer deferred.

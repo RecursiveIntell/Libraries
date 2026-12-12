@@ -1,6 +1,6 @@
 //! Research-workbench profile status.
 //!
-//! This crate is a deferred/example-only surface. It must not be presented as a
+//! This module is a deferred/example-only surface. It must not be presented as a
 //! completed research product profile without executable receipts and profile tests.
 
 pub const PROFILE_ID: &str = "research-workbench";

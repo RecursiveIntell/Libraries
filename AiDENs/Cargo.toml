@@ -30,10 +30,6 @@ members = [
     "crates/aidens-testkit",
     "crates/aidens-integration-tests",
     "crates/aidens-profile-coding",
-    "crates/aidens-profile-research",
-    "crates/aidens-profile-desktop",
-    "crates/aidens-profile-daemon",
-    "crates/aidens-profile-memory",
     "crates/boundary-compiler-core"
 ]
 
