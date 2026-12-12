@@ -1,12 +1,13 @@
 # Release checks and source ownership
 
-Run from a clean Libraries checkout with stable Rust. The three checks below
+Run from a clean Libraries checkout with stable Rust. The four checks below
 build disposable consumers. None uploads packages.
 
 ```sh
 bash scripts/release/check_packages.sh ledger
 bash scripts/release/check_packages.sh pipeline
 bash scripts/release/check_codecs.sh
+bash scripts/release/check_registry.sh
 ```
 
 ## Release order
@@ -29,6 +30,22 @@ The release/claim-ledger-v0.3.0 branch is a single-version trigger for
 the verified main commit. Jobs require the crates-io environment and a scoped
 CARGO_REGISTRY_TOKEN for the chosen package. Never put a token in a file.
 Confirm registry availability before starting a dependent release.
+
+## Historical formats
+
+Choose the original producer before verifying a stored digest. For a
+boundary-compiler 0.1.1 receipt, import `boundary_compiler::registry_v1`.
+This preserves the domain-separated digest, resource receipt, UTF-16 key
+ordering and numeric formatting. It shares the workspace duplicate-key
+parser and schema refusal. The original workspace root exports and V2
+continue to have their own digest inputs. Never retry a rejected receipt
+with another algorithm.
+
+For turbo-quant 0.2.3 data, use `TurboCodeWireV1::parse_header` to inspect
+the first 46 bytes, then `decode` with an independently selected profile to
+check the entire payload. The differential test round-trips a registry
+artifact through the Rust reader. It makes no claim about native kernel
+performance or numerical parity for other quantizer configurations.
 
 ## Standalone snapshots
 
