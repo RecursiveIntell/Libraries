@@ -11,6 +11,8 @@ on:
       - 'stack-observation/**'
       - 'fib-quant/**'
       - 'poly-kv/**'
+      - 'turbo-quant/**'
+      - 'boundary-compiler/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [ledger, pipeline, codecs]
+        lane: [ledger, pipeline, codecs, registry]
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -29,7 +31,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - if: matrix.lane != 'codecs'
+      - if: matrix.lane == 'ledger' || matrix.lane == 'pipeline'
         run: bash scripts/release/check_packages.sh ${{ matrix.lane }}
       - if: matrix.lane == 'codecs'
         run: bash scripts/release/check_codecs.sh
+      - if: matrix.lane == 'registry'
+        run: bash scripts/release/check_registry.sh
