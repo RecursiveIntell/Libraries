@@ -1,58 +1,23 @@
-name: Final archive verification
+name: Registry API comparison
 on:
   push:
     branches: [audit/compare-published-sources]
 permissions:
   contents: read
-env:
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
 jobs:
-  staging:
+  compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [observation, server, pipeline, fib]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 368be8f4c5af9be8e07cfab482a5cfe897d417b8
           persist-credentials: false
-      - if: matrix.package == 'observation'
-        run: |
-          cargo test --locked -p stack-observation
-          cargo publish --dry-run --locked -p stack-observation@0.1.0
-      - if: matrix.package == 'server'
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP"
-          mkdir package-test
-          cd package-test
-          git clone -q https://github.com/RecursiveIntell/semantic-memory-mcp server
-          git -C server checkout -q 9b5b987debf033a5cd72112fd7c357c45c701615
-          git -C server archive HEAD | tar -x -C .
-          rm -rf server
-          cp -R "$GITHUB_WORKSPACE/claim-ledger" .
-          # Stage the candidate and the executable in a disposable workspace.
-          sed -i -E 's/, path = "\.\.\/[^"]+"//g;s/^\[workspace\]$/[workspace]\nmembers = ["claim-ledger"]/;s/^claim-ledger = \{ version/claim-ledger = { path = "claim-ledger", version/' Cargo.toml
-          cargo package -p claim-ledger -p semantic-memory-mcp
-          tar -tzf target/package/semantic-memory-mcp-0.5.9.crate | head -40
-      - if: matrix.package == 'pipeline'
-        run: |
-          set -eu
-          cargo package -p stack-observation -p llm-pipeline
-          cd "$RUNNER_TEMP"
-          tar -xzf "$GITHUB_WORKSPACE/target/package/llm-pipeline-0.3.0.crate"
-          tar -xzf "$GITHUB_WORKSPACE/target/package/stack-observation-0.1.0.crate"
-          cd llm-pipeline-0.3.0
-          printf '\n[patch.crates-io]\nstack-observation = { path = "../stack-observation-0.1.0" }\n' >> Cargo.toml
-          cargo test --all-features --all-targets
-          cargo test --all-features --doc
-      - if: matrix.package == 'fib'
-        run: |
-          cd fib-quant
-          python3 scripts/publish_preflight.py
-          cargo publish --dry-run --locked -p fib-quant@0.2.0-alpha.1
-          python3 scripts/publish_final_assert.py
+      - run: |
+          cargo fmt -p boundary-compiler -p turbo-quant
+          git diff -- boundary-compiler turbo-quant
+          cargo test --locked -p boundary-compiler -p turbo-quant
+          cargo clippy --locked -p boundary-compiler -p turbo-quant --all-features --all-targets -- -D warnings
+      - if: always()
+        run: bash scripts/release/check_registry.sh
