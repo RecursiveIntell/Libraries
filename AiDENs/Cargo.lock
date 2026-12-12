@@ -300,22 +300,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aidens-profile-daemon"
-version = "0.1.0"
-
-[[package]]
-name = "aidens-profile-desktop"
-version = "0.1.0"
-
-[[package]]
-name = "aidens-profile-memory"
-version = "0.1.0"
-
-[[package]]
-name = "aidens-profile-research"
-version = "0.1.0"
-
-[[package]]
 name = "aidens-provider-kit"
 version = "0.1.0"
 dependencies = [

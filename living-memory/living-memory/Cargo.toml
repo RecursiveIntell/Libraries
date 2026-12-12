@@ -4,6 +4,7 @@
 # All workspace references use: forge-engine = { path = "../Libraries/living-memory/living-memory" }
 name = "forge-engine"
 version = "0.2.0"
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.75"
 description = "Causal edit attribution and structured patch evaluation engine"

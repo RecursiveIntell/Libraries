@@ -1,6 +1,6 @@
 //! Memory-agent profile status.
 //!
-//! This crate is a partial/proof-only surface. Canonical memory truth remains
+//! This module is a partial/proof-only surface. Canonical memory truth remains
 //! owned by the memory/runtime crates, not by this profile wrapper.
 
 pub const PROFILE_ID: &str = "memory-agent";

@@ -1,6 +1,7 @@
 [package]
 name = "assurance-runtime"
 version = "0.1.0"
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.75.0"
 description = "Typed deployability and certification surface crate with bounded readiness profiles; not an orchestration runtime"

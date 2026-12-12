@@ -1,6 +1,7 @@
 [package]
 name = "tauri-queue"
 version = "0.3.0"
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 authors = ["Josh"]
 license = "MIT"

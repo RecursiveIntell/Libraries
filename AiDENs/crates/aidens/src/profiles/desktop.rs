@@ -1,6 +1,6 @@
 //! Desktop profile status.
 //!
-//! This crate is deferred until desktop product wiring exists with receipt
+//! This module is deferred until desktop product wiring exists with receipt
 //! evidence. It exposes status only.
 
 pub const PROFILE_ID: &str = "desktop";

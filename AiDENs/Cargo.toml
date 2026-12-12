@@ -30,14 +30,11 @@ members = [
     "crates/aidens-testkit",
     "crates/aidens-integration-tests",
     "crates/aidens-profile-coding",
-    "crates/aidens-profile-research",
-    "crates/aidens-profile-desktop",
-    "crates/aidens-profile-daemon",
-    "crates/aidens-profile-memory",
     "crates/boundary-compiler-core"
 ]
 
 [workspace.package]
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.76"
 license = "MIT OR Apache-2.0"

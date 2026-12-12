@@ -10,5 +10,5 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/recursiveintell/poly-kv"
+repository = "https://github.com/RecursiveIntell/Libraries"
 rust-version = "1.75"

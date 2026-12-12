@@ -34,7 +34,11 @@ All 17 verification gates pass. P32 completed schema compatibility work: Conform
 | cargo_test | PASS |
 | cargo_clippy | PASS |
 
-## Crate Inventory
+## Crate inventory and legacy capability IDs
+
+The four scaffold-only profile IDs below are retained for doctor reports.
+Their status types now live under `aidens::profiles` and have no separate
+workspace packages. The gate results above describe the recorded P32 run.
 
 | Crate | Status |
 |---|---|

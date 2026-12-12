@@ -1,6 +1,7 @@
 [package]
 name = "check-runner-sys"
 version = "0.1.0"
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 description = "Unsafe syscall wrappers for check-runner process-group operations"
 [package.metadata.unsafe_justification]

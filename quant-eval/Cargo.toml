@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.75"
 description = "Compression and semantic search evaluation benchmark suite"
 license = "MIT"
-repository = "https://github.com/NousResearch/quant-eval"
+repository = "https://github.com/RecursiveIntell/Libraries"
 keywords = ["benchmark", "compression", "semantic-search", "quantization", "evaluation"]
 categories = ["development-tools", "performance", "testing"]
 

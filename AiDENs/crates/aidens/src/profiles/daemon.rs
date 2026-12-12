@@ -1,6 +1,6 @@
 //! Daemon profile status.
 //!
-//! This crate is a partial safe-mode status surface. Broad autonomous daemon
+//! This module is a partial safe-mode status surface. Broad autonomous daemon
 //! operation remains unsupported.
 
 pub const PROFILE_ID: &str = "autonomous-daemon";
