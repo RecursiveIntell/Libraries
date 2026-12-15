@@ -21,10 +21,12 @@
 mod control_plane;
 mod error;
 mod receipt;
+pub mod workspace_plane;
 
 pub use control_plane::ControlPlane;
 pub use error::{Error, Result};
 pub use receipt::{Action, ActionType, SecurityDecision, SecurityMechanism, Subject};
+pub use workspace_plane::{WorkspaceGuardPolicy, WorkspacePolicyControlPlane};
 
 #[cfg(test)]
 use chrono::Utc;
@@ -87,6 +89,32 @@ impl AgentGuard {
         self.initialized.load(Ordering::SeqCst)
     }
 
+    /// Evaluate an action through an injected [`ControlPlane`], requiring both this guard and the
+    /// plane to be initialized.
+    pub fn evaluate_with<C: ControlPlane>(
+        &self,
+        plane: &mut C,
+        subject: &Subject,
+        action: &Action,
+    ) -> Result<SecurityDecision> {
+        if !self.is_initialized() || !plane.is_initialized() {
+            return Err(Error::NotInitialized);
+        }
+        plane.evaluate(subject, action)
+    }
+
+    /// Evaluate and enforce an action in one fail-closed step through an injected [`ControlPlane`].
+    pub fn enforce_with<C: ControlPlane>(
+        &self,
+        plane: &mut C,
+        subject: &Subject,
+        action: &Action,
+    ) -> Result<SecurityDecision> {
+        let decision = self.evaluate_with(plane, subject, action)?;
+        plane.enforce(&decision)?;
+        Ok(decision)
+    }
+
     /// Create a security decision for a subject and action.
     #[cfg(test)]
     fn make_decision(&self, subject: &Subject, action: &Action) -> SecurityDecision {
@@ -143,6 +171,67 @@ mod tests {
         let decision = guard.make_decision(&subject, &action);
         assert!(decision.allowed);
         assert_eq!(decision.subject.name, "test-agent");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_workspace_policy_control_plane_confines_paths_and_blocks_escapes() {
+        let mut guard = AgentGuard::new();
+        guard.initialize().unwrap();
+
+        let policy = WorkspaceGuardPolicy::bounded_coding(
+            "/workspace/project",
+            vec!["/usr/bin/cargo".to_string()],
+        );
+        let mut plane = WorkspacePolicyControlPlane::new(policy);
+        plane.initialize().unwrap();
+
+        let subject = Subject {
+            pid: Some(4242),
+            name: "coding-worker".to_string(),
+            cgroup_path: Some("/sys/fs/cgroup/agents/worker-1".to_string()),
+        };
+
+        // 1. In-workspace write succeeds.
+        let ok_write = Action {
+            action_type: ActionType::FileWrite,
+            resource: "src/lib.rs".to_string(),
+            metadata: None,
+        };
+        let d1 = guard.enforce_with(&mut plane, &subject, &ok_write).unwrap();
+        assert!(d1.allowed);
+
+        // 2. Traversal outside workspace fails closed.
+        let escape_read = Action {
+            action_type: ActionType::FileRead,
+            resource: "../../etc/hostname".to_string(),
+            metadata: None,
+        };
+        assert!(guard.enforce_with(&mut plane, &subject, &escape_read).is_err());
+
+        // 3. Sensitive `.git/hooks` inside workspace is still blocked!
+        let hook_write = Action {
+            action_type: ActionType::FileWrite,
+            resource: ".git/hooks/pre-commit".to_string(),
+            metadata: None,
+        };
+        assert!(guard.enforce_with(&mut plane, &subject, &hook_write).is_err());
+
+        // 4. Allowlisted binary passes; unallowlisted binary fails closed.
+        let cargo_exec = Action {
+            action_type: ActionType::ProcessSpawn,
+            resource: "/usr/bin/cargo".to_string(),
+            metadata: None,
+        };
+        assert!(guard.enforce_with(&mut plane, &subject, &cargo_exec).is_ok());
+
+        let bash_exec = Action {
+            action_type: ActionType::ProcessSpawn,
+            resource: "/bin/bash".to_string(),
+            metadata: None,
+        };
+        assert!(guard.enforce_with(&mut plane, &subject, &bash_exec).is_err());
+        assert_eq!(plane.audit_log().len(), 5);
     }
 
     #[test]
