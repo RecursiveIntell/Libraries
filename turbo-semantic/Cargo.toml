@@ -5,8 +5,11 @@ edition = "2021"
 rust-version = "1.75"
 description = "Hybrid semantic search with SQLite, FTS5, and HNSW — built for AI agents"
 license = "MIT"
-repository = "https://www.github.com/recursiveintell/semantic-memory"
-homepage = "https://www.github.com/recursiveintell/semantic-memory"
+# Historical experiment that still uses the semantic-memory package name.
+# The crates.io crate is ../semantic-memory. Do not publish this tree.
+publish = false
+repository = "https://github.com/RecursiveIntell/Libraries"
+homepage = "https://github.com/RecursiveIntell/Libraries"
 keywords = ["search", "semantic", "sqlite", "hnsw", "embeddings"]
 categories = ["database", "text-processing"]
 readme = "README.md"

@@ -66,11 +66,11 @@ kernel-execution = { version = "0.1.0", path = "../kernel-execution" }
 kernel-conformance = { version = "0.1.0", path = "../kernel-conformance" }
 kernel-oracles = { version = "0.1.0", path = "../kernel-oracles" }
 knowledge-runtime = { version = "0.1.0", path = "../knowledge-runtime" }
-llm-tool-runtime = { version = "0.1.0", path = "../llm-tool-runtime" }
+llm-tool-runtime = { version = "0.2.0", path = "../llm-tool-runtime" }
 mechanism-runtime = { version = "0.1.0", path = "../mechanism-runtime" }
 recursive-kernel-core = { version = "0.1.0", path = "../recursive-kernel-core" }
 remote-oracle-admission = { version = "0.1.0", path = "../remote-oracle-admission" }
-semantic-memory = { version = "0.5.0", path = "../semantic-memory", default-features = false, features = ["brute-force"] }
+semantic-memory = { version = "0.7.0", path = "../semantic-memory", default-features = false, features = ["brute-force"] }
 semantic-memory-forge = { version = "0.1.0", path = "../semantic-memory-forge" }
 stack-ids = { version = "0.1.0", path = "../stack-ids" }
 verification-adjudication = { version = "0.1.0", path = "../verification-adjudication" }
