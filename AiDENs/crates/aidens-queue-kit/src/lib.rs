@@ -332,9 +332,15 @@ impl DurableQueueLogV1 {
             .map(|lease| (lease.lease_id.clone(), lease.clone()))
             .collect::<BTreeMap<_, _>>();
 
+        let safe_mode_enabled = snapshot.safe_mode_enabled;
         let mut jobs = snapshot.jobs;
         jobs.sort_by_key(|job| (job.created_at, job.job_id.as_str().to_string()));
         for job in jobs {
+            // Admission must honor the durable mode even when a prior
+            // reconciliation did not finish. Quarantine remains separate.
+            if safe_mode_enabled && job.risk != CanonicalToolSideEffectClass::ReadOnly {
+                continue;
+            }
             let stale_lease = job
                 .lease_id
                 .as_ref()
@@ -851,6 +857,35 @@ mod tests {
                 .logical_job_count_for(&occurrence.idempotency_key),
             1
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_safe_mode_excludes_non_read_only_jobs_from_leasing() {
+        let root = temp_root("effective-safe-mode");
+        let ns = namespace(&root);
+        let writer = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        for (id, risk) in [
+            ("write", CanonicalToolSideEffectClass::Write),
+            ("read", CanonicalToolSideEffectClass::ReadOnly),
+        ] {
+            writer
+                .enqueue_job(JobV1::new(
+                    ns.namespace_id.clone(),
+                    id,
+                    "manual",
+                    serde_json::json!({}),
+                    risk,
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
+        // A conservative safe-mode view also applies to already present jobs.
+        let queue = DurableQueueLogV1::open(&root, ns.with_safe_mode(true), "daemon-a").unwrap();
+        let leased = queue.acquire_next_lease("daemon-a", 30).unwrap().unwrap();
+        assert_eq!(leased.job.risk, CanonicalToolSideEffectClass::ReadOnly);
+        assert!(queue.acquire_next_lease("daemon-a", 30).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
