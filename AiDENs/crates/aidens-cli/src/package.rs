@@ -818,6 +818,10 @@ fn scan_public_docs_for_scaffold_claims(root: &Path) -> Result<Vec<PublicDocFind
             .with_context(|| format!("failed to read public doc {}", path.display()))?;
         for (index, line) in contents.lines().enumerate() {
             let lower = line.to_ascii_lowercase();
+            let starter_surface = matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("README.md" | "STATUS.md")
+            ) && path.parent() == Some(root);
             for (crate_name, _) in SCAFFOLD_ONLY_CRATES {
                 if public_doc_line_promotes_scaffold(&lower, crate_name) {
                     findings.push(PublicDocFindingV1::scaffold_claim(
@@ -826,6 +830,22 @@ fn scan_public_docs_for_scaffold_claims(root: &Path) -> Result<Vec<PublicDocFind
                         format!("crate:{crate_name}"),
                         line.trim().chars().take(240).collect::<String>(),
                     ));
+                }
+            }
+            if starter_surface {
+                for (crate_name, _) in STARTER_PROFILE_LIMITS {
+                    if lower.contains(crate_name)
+                        && ["complete for operators", "production-ready", "fully supported"]
+                            .iter()
+                            .any(|claim| lower.contains(claim))
+                    {
+                        findings.push(PublicDocFindingV1::scaffold_claim(
+                            relative_path(root, &path)?,
+                            (index + 1) as u32,
+                            format!("crate:{crate_name}"),
+                            line.trim().chars().take(240).collect::<String>(),
+                        ));
+                    }
                 }
             }
         }

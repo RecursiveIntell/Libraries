@@ -14,24 +14,20 @@ pub(crate) fn memory_truth_for_config(cfg: &AiDENsConfigV1) -> RuntimeCapability
             "memory_mode=disabled; durable memory store not configured".to_string(),
         ),
         (MemoryModeV1::Optional, Some(root)) => (
-            vec![
-                CapabilityStateV1::Configured,
-                CapabilityStateV1::Available,
-                CapabilityStateV1::Healthy,
-            ],
-            format!("memory_mode=optional; durable memory store configured; root={root}"),
+            vec![CapabilityStateV1::Configured, CapabilityStateV1::Degraded],
+            format!(
+                "memory_mode=optional; durable memory store configured but generic runs do not use it; root={root}"
+            ),
         ),
         (MemoryModeV1::Optional, None) => (
             vec![CapabilityStateV1::Configured, CapabilityStateV1::Degraded],
             "memory_mode=optional; durable memory store not configured".to_string(),
         ),
         (MemoryModeV1::Required, Some(root)) => (
-            vec![
-                CapabilityStateV1::Configured,
-                CapabilityStateV1::Available,
-                CapabilityStateV1::Healthy,
-            ],
-            format!("memory_mode=required; durable memory store configured; root={root}"),
+            vec![CapabilityStateV1::Configured, CapabilityStateV1::Degraded],
+            format!(
+                "memory_mode=required; durable memory store configured but generic runs do not use it; root={root}"
+            ),
         ),
         (MemoryModeV1::Required, None) => (
             vec![

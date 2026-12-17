@@ -33,9 +33,7 @@ impl Default for ProfileDaemonStatus {
     fn default() -> Self {
         Self {
             enabled: true,
-            note: format!(
-                "{PROFILE_ID}: {SUPPORT_TIER}; read-only tool defaults; {NON_GOAL}"
-            ),
+            note: format!("{PROFILE_ID}: {SUPPORT_TIER}; read-only tool defaults; {NON_GOAL}"),
         }
     }
 }

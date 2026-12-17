@@ -378,7 +378,7 @@ model = "gpt-test"
 }
 
 #[test]
-fn package_readiness_has_no_scaffold_claims_left_to_block() {
+fn package_readiness_flags_starter_overclaims() {
     let root = temp_root();
     std::fs::create_dir_all(root.join("examples")).unwrap();
     std::fs::write(
@@ -409,10 +409,8 @@ enabled_bundles = ["safe-coding"]
     )
     .unwrap();
 
-    // The starter profiles are filled in, so naming one in public docs is not
-    // a scaffold claim; their limits are reported as partial surfaces instead.
     let report = release_readiness_report(&root, "examples/aidens.mock.toml", false).unwrap();
-    assert!(report.public_doc_findings.is_empty());
+    assert_eq!(report.public_doc_findings.len(), 1);
     assert!(report.surfaces.iter().any(|surface| {
         surface.surface_id == "crate:aidens-profile-research"
             && surface.state == ReleaseSurfaceStateV1::Partial
