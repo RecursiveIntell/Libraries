@@ -1356,7 +1356,10 @@ impl AgencyPolicyEngineV1 {
     }
 }
 
-fn build_alternative_set(ids: &ReceiptIdMinter, alternatives: &[String]) -> Option<AlternativeSetV1> {
+fn build_alternative_set(
+    ids: &ReceiptIdMinter,
+    alternatives: &[String],
+) -> Option<AlternativeSetV1> {
     if alternatives.is_empty() {
         return None;
     }
@@ -1798,7 +1801,11 @@ mod tests {
         let mut ids = first.receipt_ids();
         ids.push(first.report_id.clone());
         let unique = ids.iter().collect::<BTreeSet<_>>();
-        assert_eq!(unique.len(), ids.len(), "receipt ids within one report must be unique");
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "receipt ids within one report must be unique"
+        );
 
         let minter = ReceiptIdMinter::for_evaluation(&input, &first.evaluated_at);
         assert_eq!(minter.mint("agency-policy-report"), first.report_id);

@@ -257,6 +257,7 @@ dependencies = [
  "serde_json",
  "stack-ids",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
