@@ -189,6 +189,7 @@ pub(crate) fn doctor_report_for_config(
         )],
     );
     sections.insert("scaffold_surfaces".into(), scaffold_surface_truths());
+    sections.insert("starter_profiles".into(), starter_profile_truths());
 
     AiDENsDoctorReportV1::new(cfg.app_id.clone(), sections)
 }
@@ -201,6 +202,19 @@ pub(crate) fn scaffold_surface_truths() -> Vec<RuntimeCapabilityTruthV1> {
                 format!("crate:{crate_name}"),
                 vec![CapabilityStateV1::Disabled, CapabilityStateV1::Deferred],
                 Some(format!("scaffold-only; {note}")),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn starter_profile_truths() -> Vec<RuntimeCapabilityTruthV1> {
+    STARTER_PROFILE_LIMITS
+        .iter()
+        .map(|(crate_name, limit)| {
+            truth(
+                format!("crate:{crate_name}"),
+                vec![CapabilityStateV1::Available, CapabilityStateV1::Degraded],
+                Some(format!("starter profile; {limit}")),
             )
         })
         .collect()

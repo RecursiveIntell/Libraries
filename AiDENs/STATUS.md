@@ -36,9 +36,9 @@ All 17 verification gates pass. P32 completed schema compatibility work: Conform
 
 ## Crate inventory and legacy capability IDs
 
-The four scaffold-only profile IDs below are retained for doctor reports.
-Their status types now live under `aidens::profiles` and have no separate
-workspace packages. The gate results above describe the recorded P32 run.
+The four starter profiles (daemon, desktop, memory, research) are workspace
+packages again, each with a plan, a status and tests; none is scaffold-only.
+The gate results above describe the recorded P32 run.
 
 | Crate | Status |
 |---|---|
@@ -61,10 +61,10 @@ workspace packages. The gate results above describe the recorded P32 run.
 | `aidens-permit-kit` | implemented |
 | `aidens-plan-kit` | implemented |
 | `aidens-profile-coding` | implemented |
-| `aidens-profile-daemon` | scaffold-only |
-| `aidens-profile-desktop` | scaffold-only |
-| `aidens-profile-memory` | scaffold-only |
-| `aidens-profile-research` | scaffold-only |
+| `aidens-profile-daemon` | implemented |
+| `aidens-profile-desktop` | implemented |
+| `aidens-profile-memory` | implemented |
+| `aidens-profile-research` | implemented |
 | `aidens-provider-kit` | implemented |
 | `aidens-queue-kit` | implemented |
 | `aidens-receipts` | implemented |

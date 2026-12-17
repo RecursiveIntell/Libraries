@@ -4,26 +4,26 @@ An orchestration, inspection, packaging, and supported-local runtime layer for t
 
 AiDENs wires providers, tools, receipts, profiles, and execution flows together. Canonical memory, governance, kernel, identity, and tool-contract semantics remain with their owner crates.
 
-## Profile imports
+## Profiles
 
-In this checkout, use the existing `aidens` crate for disabled profile status.
-The struct names, support tiers, default notes and legacy doctor IDs are unchanged.
+Each profile expands to a visible plan: which tools are on, which stay off,
+the memory mode, the receipt level and the risks that need a permit. No
+profile grants a risky capability by default.
 
-| Previous package | Import from this workspace |
-|---|---|
-| `aidens-profile-daemon` | `aidens::profiles::daemon::ProfileDaemonStatus` |
-| `aidens-profile-desktop` | `aidens::profiles::desktop::ProfileDesktopStatus` |
-| `aidens-profile-memory` | `aidens::profiles::memory::ProfileMemoryStatus` |
-| `aidens-profile-research` | `aidens::profiles::research::ProfileResearchStatus` |
+| Profile | Package | Tier | What it is for |
+|---|---|---|---|
+| `chat-only` | `aidens-app-kit` | supported | chat with no tools |
+| `coding-agent` | `aidens-profile-coding` | supported | read, propose and apply patches, run checks; side effects need permits |
+| `memory-agent` | `aidens-profile-memory` | supported-local | remembers across runs through canonical `semantic-memory`; memory writes need a permit |
+| `autonomous-daemon` | `aidens-profile-daemon` | supported-local/safe-mode | unattended runs from schedules, recurring schedules and wake signals; read-only tools only |
+| `research-workbench` | `aidens-profile-research` | starter-local | read-only local sources with full receipts for citations; no built-in web search yet |
+| `desktop-assistant` | `aidens-profile-desktop` | starter-local | interactive local assistant that reads and proposes changes; no desktop UI ships |
 
-For a Git or path dependency, point it at `crates/aidens` and update the import.
-The umbrella brings the runner and other runtime dependencies. Consumers that
-need the small standalone packages can keep using their published 0.1.0 versions.
-The new imports require this source revision. The coding plan remains in
-`aidens-profile-coding` and is still available from `aidens::prelude`.
-
-Run `cargo test --locked -p aidens profiles::` from this directory to check the
-four disabled defaults.
+Use `aidens-cli profile list` and `aidens-cli profile explain <id>` to see the
+same table from the code. From Rust, the plans are in `aidens::prelude` (for
+example `memory_agent_plan`) and the packages are under `aidens::profiles`.
+The standalone profile packages are version 0.2.0; the published 0.1.0
+versions were disabled scaffolds.
 
 ## Recorded support status
 

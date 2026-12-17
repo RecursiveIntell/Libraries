@@ -91,13 +91,17 @@ fn profile_commands_report_truthful_surface_statuses() {
 
     assert!(list.contains("chat-only\tsupported"));
     assert!(list.contains("coding-agent\tsupported"));
-    assert!(list.contains("memory-agent\tpartial/proof-only"));
-    assert!(list.contains("autonomous-daemon\tpartial/safe-mode"));
-    assert!(list.contains("research-workbench\tdeferred/example-only"));
+    assert!(list.contains("memory-agent\tsupported-local"));
+    assert!(list.contains("autonomous-daemon\tsupported-local/safe-mode"));
+    assert!(list.contains("research-workbench\tstarter-local"));
+    assert!(list.contains("desktop-assistant\tstarter-local"));
 
     let research = profile_explain("research-workbench").unwrap();
-    assert!(research.contains("Status: deferred/example-only"));
-    assert!(research.contains("not a complete product surface"));
+    assert!(research.contains("Status: starter-local"));
+    assert!(research.contains("no built-in web search"));
+
+    let daemon = profile_explain("daemon").unwrap();
+    assert!(daemon.contains("broad autonomous operation is not claimed"));
 }
 
 #[test]
@@ -171,7 +175,8 @@ fn doctor_reports_provider_capability_matrix_without_cloud_or_native_overclaims(
         .unwrap()
         .contains(&serde_json::json!("support-tier-buckets-emitted")));
     let support_tiers = &raw_report["operator_support_tiers"];
-    assert!(support_tiers["scaffold"]
+    assert!(support_tiers["scaffold"].as_array().unwrap().is_empty());
+    assert!(support_tiers["partial"]
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("crate:aidens-profile-research")));
@@ -362,7 +367,7 @@ model = "gpt-test"
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("provider-matrix:openai")));
-    assert!(raw_report["operator_support_tiers"]["scaffold"]
+    assert!(raw_report["operator_support_tiers"]["partial"]
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("crate:aidens-profile-daemon")));
@@ -370,7 +375,7 @@ model = "gpt-test"
 }
 
 #[test]
-fn package_readiness_blocks_scaffold_completion_claims() {
+fn package_readiness_has_no_scaffold_claims_left_to_block() {
     let root = temp_root();
     std::fs::create_dir_all(root.join("examples")).unwrap();
     std::fs::write(
@@ -401,23 +406,15 @@ enabled_bundles = ["safe-coding"]
     )
     .unwrap();
 
+    // The starter profiles are filled in, so naming one in public docs is not
+    // a scaffold claim; their limits are reported as partial surfaces instead.
     let report = release_readiness_report(&root, "examples/aidens.mock.toml", false).unwrap();
-    assert!(report.blocks_release());
-    assert_eq!(report.public_doc_findings.len(), 1);
-    assert_eq!(
-        report.public_doc_findings[0].surface_id,
-        "crate:aidens-profile-research"
-    );
-
-    let error = package_command(PackageCommand::Readiness {
-        root: root.display().to_string(),
-        config: "examples/aidens.mock.toml".into(),
-        include_verify: false,
-    })
-    .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("public-doc-claims-scaffold-complete"));
+    assert!(report.public_doc_findings.is_empty());
+    assert!(report.surfaces.iter().any(|surface| {
+        surface.surface_id == "crate:aidens-profile-research"
+            && surface.state == ReleaseSurfaceStateV1::Partial
+            && surface.reason.contains("no built-in web search")
+    }));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -432,14 +429,10 @@ fn package_examples_manifest_covers_public_profiles_honestly() {
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("examples/aidens.memory.toml")));
-    assert!(raw_manifest["operator_support_tiers"]["scaffold"]
+    assert!(raw_manifest["operator_support_tiers"]["partial"]
         .as_array()
         .unwrap()
-        .iter()
-        .any(|value| value
-            .as_str()
-            .unwrap_or_default()
-            .contains("aidens-profile-research")));
+        .contains(&serde_json::json!("examples/aidens.desktop.toml")));
 
     let manifest: ExampleAppManifestV1 = serde_json::from_value(raw_manifest).unwrap();
 
@@ -449,13 +442,11 @@ fn package_examples_manifest_covers_public_profiles_honestly() {
         "memory-agent",
         "autonomous-daemon",
         "research-workbench",
+        "desktop-assistant",
     ] {
         assert!(manifest.covers_profile(profile), "missing {profile}");
     }
-    assert!(manifest
-        .unsupported_advanced_features
-        .iter()
-        .any(|feature| feature.contains("aidens-profile-research")));
+    assert!(manifest.unsupported_advanced_features.is_empty());
     assert!(manifest.examples.iter().any(|example| {
         example.path == "examples/aidens.memory.toml"
             && example.status == ReleaseSurfaceStateV1::Partial
@@ -501,7 +492,7 @@ fn package_completion_audit_reports_deferred_horizon_without_healthy_claims() {
         aidens_contracts::CompletionAuditStateV1::Complete
     );
     assert!(report
-        .deferred_surfaces
+        .partial_surfaces
         .iter()
         .any(|surface| surface == "crate:aidens-profile-daemon"));
     assert!(report.known_limitations.current);
