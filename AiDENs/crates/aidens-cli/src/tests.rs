@@ -101,7 +101,10 @@ fn profile_commands_report_truthful_surface_statuses() {
     assert!(research.contains("no built-in web search"));
 
     let daemon = profile_explain("daemon").unwrap();
-    assert!(daemon.contains("broad autonomous operation is not claimed"));
+    assert!(daemon.contains("no unattended worker"));
+
+    let memory = profile_explain("memory").unwrap();
+    assert!(memory.contains("generic runs do not inject persistent memory"));
 }
 
 #[test]
