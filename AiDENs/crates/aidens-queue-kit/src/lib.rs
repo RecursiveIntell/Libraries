@@ -138,12 +138,15 @@ impl DurableQueueLogV1 {
         writer_owner: Option<String>,
     ) -> Result<Self, QueueError> {
         let root_path = root_path.as_ref().to_path_buf();
-        std::fs::create_dir_all(&root_path).map_err(|source| QueueError::Io {
-            path: root_path.clone(),
-            source,
-        })?;
         let log_path = root_path.join("queue.ndjson");
-        ensure_file(&log_path)?;
+        if writer_owner.is_some() {
+            ensure_file(&log_path)?;
+        } else {
+            File::open(&log_path).map_err(|source| QueueError::Io {
+                path: log_path.clone(),
+                source,
+            })?;
+        }
         Ok(Self {
             namespace,
             root_path,
@@ -814,6 +817,33 @@ mod tests {
 
     fn namespace(root: &Path) -> DaemonNamespaceV1 {
         DaemonNamespaceV1::new("test-namespace", root.display().to_string(), "daemon-a")
+    }
+
+    #[test]
+    fn read_only_open_does_not_create_missing_queue() {
+        let root = temp_root("inspect-missing");
+        let result = DurableQueueLogV1::open_read_only(&root, namespace(&root));
+        assert!(matches!(
+            result,
+            Err(QueueError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn read_only_open_keeps_existing_queue_unchanged() {
+        let root = temp_root("inspect-existing");
+        let ns = namespace(&root);
+        let writer = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        let log = root.join("queue.ndjson");
+        let before = std::fs::read(&log).unwrap();
+        let reader = DurableQueueLogV1::open_read_only(&root, ns).unwrap();
+        assert_eq!(reader.snapshot().unwrap().records_seen, 0);
+        assert!(matches!(reader.ensure_writer(), Err(QueueError::ReadOnly)));
+        assert_eq!(std::fs::read(log).unwrap(), before);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

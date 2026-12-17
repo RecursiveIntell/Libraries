@@ -20,6 +20,10 @@ dependencies = [
  "aidens-contracts",
  "aidens-kernel-kit",
  "aidens-profile-coding",
+ "aidens-profile-daemon",
+ "aidens-profile-desktop",
+ "aidens-profile-memory",
+ "aidens-profile-research",
  "aidens-runner",
  "serde",
  "thiserror",
@@ -42,6 +46,11 @@ dependencies = [
  "aidens-config",
  "aidens-contracts",
  "aidens-plan-kit",
+ "aidens-profile-coding",
+ "aidens-profile-daemon",
+ "aidens-profile-desktop",
+ "aidens-profile-memory",
+ "aidens-profile-research",
  "aidens-provider-kit",
  "aidens-receipts",
  "aidens-runner",
@@ -286,6 +295,34 @@ dependencies = [
  "aidens-contracts",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "aidens-profile-daemon"
+version = "0.2.0"
+dependencies = [
+ "aidens-contracts",
+]
+
+[[package]]
+name = "aidens-profile-desktop"
+version = "0.2.0"
+dependencies = [
+ "aidens-contracts",
+]
+
+[[package]]
+name = "aidens-profile-memory"
+version = "0.2.0"
+dependencies = [
+ "aidens-contracts",
+]
+
+[[package]]
+name = "aidens-profile-research"
+version = "0.2.0"
+dependencies = [
+ "aidens-contracts",
 ]
 
 [[package]]

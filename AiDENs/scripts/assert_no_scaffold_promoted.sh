@@ -4,12 +4,10 @@ ROOT=${1:-.}
 STATUS_FILE="$ROOT/STATUS.md"
 FAIL=0
 
-SCAFFOLD_ONLY_CRATES=(
-  aidens-profile-daemon
-  aidens-profile-desktop
-  aidens-profile-memory
-  aidens-profile-research
-)
+# Crates that exist only as scaffolds. The four starter profiles (daemon,
+# desktop, memory, research) were filled in with real plans and tests, so the
+# list is empty. Add a crate here if a new scaffold lands.
+SCAFFOLD_ONLY_CRATES=()
 
 is_scaffold_only_crate() {
   local needle="$1"
