@@ -169,7 +169,7 @@ dependencies = [
 name = "aidens-delegation-kit"
 version = "0.1.0"
 dependencies = [
- "aidens-contracts",
+ "authority-delegation",
  "serde",
  "serde_json",
  "thiserror",
