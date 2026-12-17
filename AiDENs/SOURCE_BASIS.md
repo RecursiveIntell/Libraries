@@ -14,10 +14,10 @@ This file records the active P32 source basis.
 | Certification status | candidate |
 | Support label | p32-schema-compat-candidate |
 | Workspace root | `AiDENs/` |
-| Expected parent workspace | `/home/sikmindz/Coding/Libraries` |
+| Expected parent workspace | Libraries checkout containing sibling crates |
 | Rust edition | 2021 |
-| Minimum Rust version | 1.76 |
-| Final strict gate | passed — P32 all 17 verify_current gates PASS |
+| Rust toolchain | Minimum supported version is not established by this record. |
+| Final strict gate | No current proof; cited historical final verifier failed. |
 
 ## Inputs
 
@@ -39,7 +39,7 @@ Key sibling dependencies: `kernel-conformance`, `aidens-contracts`, `aidens-tool
 |---|---|---|
 | Local parent workspace present | `sibling_workspace_present` | Cargo checks may run against sibling path dependencies. |
 | Local parent workspace absent or incomplete | `sibling_workspace_missing` | Cargo/package replay is environment-blocked and must not be called clean. |
-| Strict P31B final verifier | `exact_check` | Only available after the final P31B command bar passes. |
+| Strict source and replay evidence | Withheld | The historical verifier log is insufficient for promotion. |
 | Skipped cargo or degraded replay | `degraded_exact_check` | Static/package checks may run, but cargo-backed replay proof is absent. |
 
 ## Active Truth Docs

@@ -30,7 +30,9 @@ versions were disabled scaffolds.
 
 The checked-in [run record](docs/codex-runs/CURRENT_RUN.json) identifies `P32`, with certification status `candidate`, support label `p32-schema-compat-candidate`, and last certified run `P30`. It records schema compatibility as enabled and boundary-compiler work as no longer deferred.
 
-That record also has `extracted_replay_certified=false`. Recorded build and packaging results are historical evidence, not a fresh certification of every later Libraries revision. The README does not promote the candidate to a certified release or claim production/cloud readiness.
+The current certification flags are false. The historical record contains a
+failed final verifier log and blocked extracted replay. A current workspace
+CI result is useful but does not qualify an extracted package or deployment.
 
 ## Getting started
 
@@ -48,7 +50,7 @@ For the broader verification workflow, first read [AGENTS.md](AGENTS.md), the [s
 bash scripts/verify_current.sh .
 ```
 
-The verifier writes logs under `target/verify-current` by default and checks documentation/run consistency before Rust gates. Some paths referenced by historical run records, including `docs/codex-runs/BUILD_SCOPE.md`, are absent from this checkout; treat those as evidence gaps rather than assuming the old result has been reproduced.
+The verifier writes logs under `target/verify-current` by default and checks documentation/run consistency before Rust gates. The current source basis and limitations are linked from the ledger.
 
 ## Workspace guide
 
