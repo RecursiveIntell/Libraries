@@ -618,6 +618,10 @@ fn source_smoke_steps(
     config: &str,
     include_verify: bool,
 ) -> Result<Vec<InstallSmokeStepV1>> {
+    let config_path = root.join(config);
+    load_config_file(&config_path).with_context(|| {
+        format!("source smoke requires a valid config: {}", config_path.display())
+    })?;
     let smoke_root = root
         .join("target")
         .join("source-smoke")
@@ -641,7 +645,6 @@ fn source_smoke_steps(
         )),
     }
 
-    let config_path = root.join(config);
     let config_arg = config_path.display().to_string();
     steps.push(smoke_step(
         "provider-check",

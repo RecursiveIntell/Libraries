@@ -401,6 +401,14 @@ enabled_bundles = ["safe-coding"]
     )
     .unwrap();
 
+    let missing = package_command(PackageCommand::SourceSmoke {
+        root: root.display().to_string(),
+        config: "missing.toml".into(),
+        include_verify: false,
+    })
+    .unwrap_err();
+    assert!(missing.to_string().contains("source smoke requires a valid config"));
+
     let source_output = package_command(PackageCommand::SourceSmoke {
         root: root.display().to_string(),
         config: "examples/aidens.mock.toml".into(),
