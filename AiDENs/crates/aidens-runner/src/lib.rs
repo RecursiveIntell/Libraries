@@ -36,7 +36,7 @@ use aidens_tool_kit::{
 use anyhow::anyhow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod execution;
@@ -846,6 +846,9 @@ impl TurnExecutorV1 {
         input: AiDENsRunInput,
         mut tool_policy: ToolExposurePolicyV1,
     ) -> anyhow::Result<AiDENsRunOutput> {
+        let started_at = Instant::now();
+        let turn_limit = Duration::from_millis(self.budget.max_turn_millis);
+        let remaining_time = || turn_limit.saturating_sub(started_at.elapsed());
         let ctx = AidensRunContextV1::new(&self.app_id);
         let provider_route = route_receipt(
             self.provider.provider_kind(),
@@ -931,16 +934,14 @@ impl TurnExecutorV1 {
         let mut tool_calls_so_far = 0u32;
         let mut retries = 0u32;
         let mut seen_tool_calls = BTreeSet::<String>::new();
-        let started_at = Instant::now();
         let exposed_tool_ids = tool_exposure
             .exposed_tool_ids
             .iter()
             .cloned()
             .collect::<BTreeSet<_>>();
 
-        loop {
-            let elapsed = elapsed_millis(started_at);
-            if self.budget.deadline_exceeded(elapsed) {
+        macro_rules! stop_for_deadline {
+            () => {
                 return self.finish_budget_exhausted(BudgetStopInput {
                     ctx,
                     run_receipt,
@@ -948,10 +949,16 @@ impl TurnExecutorV1 {
                     tool_exposure,
                     attempted_tool_calls: tool_calls_so_far,
                     retries,
-                    elapsed_millis: elapsed,
+                    elapsed_millis: elapsed_millis(started_at),
                     reason: "turn-deadline-exceeded".into(),
                     agency_policy_reports,
-                });
+                })
+            };
+        }
+
+        loop {
+            if remaining_time().is_zero() {
+                stop_for_deadline!();
             }
 
             let request = match completion_request(
@@ -995,7 +1002,16 @@ impl TurnExecutorV1 {
                     return Err(error);
                 }
             };
-            let completion = match self.provider.complete(request).await {
+            let remaining = remaining_time();
+            if remaining.is_zero() {
+                stop_for_deadline!();
+            }
+            let response = tokio::time::timeout(remaining, self.provider.complete(request)).await;
+            let completion_result = match response {
+                Ok(result) if !remaining_time().is_zero() => result,
+                _ => stop_for_deadline!(),
+            };
+            let completion = match completion_result {
                 Ok(completion) => completion,
                 Err(error) if self.budget.allows_retry(retries) => {
                     retries += 1;
@@ -1105,6 +1121,9 @@ impl TurnExecutorV1 {
                         .iter()
                         .map(|reason| format!("agency-policy:{reason}")),
                 );
+                if remaining_time().is_zero() {
+                    stop_for_deadline!();
+                }
                 let final_text = final_text_after_agency_gate(&completion.text, &agency_report);
                 let agency_outcome = agency_report.outcome;
                 agency_policy_reports.push(agency_report);
@@ -1295,6 +1314,9 @@ impl TurnExecutorV1 {
                     });
                 }
 
+                if remaining_time().is_zero() {
+                    stop_for_deadline!();
+                }
                 let dispatcher = ToolDispatcher::new(self.tools.clone())
                     .with_permit_policy(self.permit_policy.clone());
                 let invocation = match dispatcher
@@ -1340,6 +1362,9 @@ impl TurnExecutorV1 {
                     .push(invocation.clone());
                 tool_results.push(result.clone());
                 tool_calls_so_far += 1;
+                if remaining_time().is_zero() {
+                    stop_for_deadline!();
+                }
 
                 if result.succeeded {
                     let tool_output = result.output_text();
