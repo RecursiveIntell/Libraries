@@ -53,7 +53,7 @@ workspace packages. The gate results above describe the recorded P32 run.
 | `aidens-config` | implemented |
 | `aidens-contracts` | implemented |
 | `aidens-daemon-kit` | implemented |
-| `aidens-delegation-kit` | partial |
+| `aidens-delegation-kit` | implemented |
 | `aidens-governance-kit` | implemented |
 | `aidens-integration-tests` | implemented |
 | `aidens-kernel-kit` | implemented |

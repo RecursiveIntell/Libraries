@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 mod agent_bundle;
 mod app_status;
@@ -117,6 +117,44 @@ pub fn generated_artifact_id_from_material(prefix: &str, material: &str) -> Arti
 pub fn display_only_unstable_id(prefix: &str) -> ArtifactId {
     let sequence = DISPLAY_ONLY_UNSTABLE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     ArtifactId::new(format!("{prefix}:local-process-seq-{sequence}"))
+}
+
+static LAST_RUN_CONTEXT_START_NANOS: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// Wall-clock instant that never repeats or goes backwards within a process.
+fn strictly_increasing_run_start() -> DateTime<Utc> {
+    let now = Utc::now();
+    let Some(now_nanos) = now.timestamp_nanos_opt() else {
+        // Outside the nanosecond-representable range; keep the real instant.
+        return now;
+    };
+    let mut previous = LAST_RUN_CONTEXT_START_NANOS.load(Ordering::Relaxed);
+    loop {
+        let next = if now_nanos > previous {
+            now_nanos
+        } else {
+            previous.saturating_add(1)
+        };
+        match LAST_RUN_CONTEXT_START_NANOS.compare_exchange_weak(
+            previous,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return DateTime::<Utc>::from_timestamp_nanos(next),
+            Err(actual) => previous = actual,
+        }
+    }
+}
+
+fn run_context_id(role: &str, app_id: &str, started_at: &DateTime<Utc>) -> ArtifactId {
+    generated_artifact_id_from_material(
+        role,
+        &format!(
+            "aidens-run-context-v2:{role}:{app_id}:{}",
+            started_at.to_rfc3339_opts(SecondsFormat::Nanos, true)
+        ),
+    )
 }
 
 /// AiDENs-local wrapper pointer to a canonical owner artifact or owner type.
@@ -245,16 +283,32 @@ pub struct AidensRunContextV1 {
 }
 
 impl AidensRunContextV1 {
+    /// Start a run context whose identifiers are derived from recorded material.
+    ///
+    /// The run, trace, attempt-family and attempt identifiers are digests of the
+    /// app id, the identifier role and the recorded `started_at` instant, so a
+    /// reader holding the context can recompute them. `started_at` is strictly
+    /// increasing within a process, which keeps two contexts for the same app
+    /// distinct even when the clock does not advance between them. Unlike the
+    /// earlier process-local sequence IDs, these do not repeat when a new
+    /// process appends to an existing canonical receipt log.
     pub fn new(app_id: impl Into<String>) -> Self {
+        let app_id = app_id.into();
+        let started_at = strictly_increasing_run_start();
         Self {
-            run_id: display_only_unstable_id("run"),
-            trace_id: display_only_unstable_id("trace"),
-            attempt_family_id: display_only_unstable_id("attempt-family"),
-            attempt_id: display_only_unstable_id("attempt"),
-            started_at: Utc::now(),
-            app_id: app_id.into(),
+            run_id: run_context_id("run", &app_id, &started_at),
+            trace_id: run_context_id("trace", &app_id, &started_at),
+            attempt_family_id: run_context_id("attempt-family", &app_id, &started_at),
+            attempt_id: run_context_id("attempt", &app_id, &started_at),
+            started_at,
+            app_id,
             config_generation: None,
         }
+    }
+
+    /// Recompute the material-derived run identifier from recorded fields.
+    pub fn expected_run_id(&self) -> ArtifactId {
+        run_context_id("run", &self.app_id, &self.started_at)
     }
 
     pub fn stack_trace_ctx(&self) -> StackTraceCtx {

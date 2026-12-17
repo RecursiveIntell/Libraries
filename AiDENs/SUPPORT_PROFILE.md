@@ -28,3 +28,5 @@ This profile cites `docs/codex-runs/CURRENT_RUN.json` as the single source of tr
 ## Support Level
 
 P32 schema-compat-candidate. Not release-certified until full release gate passes.
+
+Operator support tier: supported-local-candidate (local runs with local receipts). AiDENs is not production-cloud-ready; see `docs/codex-runs/CURRENT_RUN.json` for the recorded run state.
