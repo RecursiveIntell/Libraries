@@ -1019,7 +1019,10 @@ pub struct RunReportV1 {
 impl RunReportV1 {
     pub fn started(context: AidensRunContextV1) -> Self {
         Self {
-            receipt_id: display_only_unstable_id("receipt"),
+            receipt_id: generated_artifact_id_from_material(
+                "receipt",
+                &format!("aidens-run-report-v2:{}", context.run_id),
+            ),
             kind: ArtifactKindV1::Run,
             context,
             provider_route: None,

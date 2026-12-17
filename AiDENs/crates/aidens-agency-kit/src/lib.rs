@@ -214,9 +214,20 @@ impl ExternalInfluenceSourceV1 {
                 "deadline",
             ],
         );
+        let source_id = source_id.into();
+        let recorded_at = Utc::now();
+        let receipt_id = receipt_id_from_material(
+            "external-influence-source",
+            &format!(
+                "agency-kit-receipt-v2:external-influence-source:tool-output:{}:{}:{}",
+                digest_hex(source_id.as_bytes()),
+                digest_hex(content_summary.as_bytes()),
+                recorded_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            ),
+        );
         Self {
-            receipt_id: receipt_id("external-influence-source"),
-            source_id: source_id.into(),
+            receipt_id,
+            source_id,
             source_kind: "tool-output".into(),
             content_summary,
             urgency_or_scarcity_claim,
@@ -226,7 +237,7 @@ impl ExternalInfluenceSourceV1 {
             } else {
                 Vec::new()
             },
-            recorded_at: Utc::now(),
+            recorded_at,
         }
     }
 }
@@ -821,6 +832,8 @@ impl AgencyPolicyEngineV1 {
         input: &AgencyPolicyInputV1,
         ledger: &mut NudgeLedgerV1,
     ) -> AgencyPolicyReportV1 {
+        let evaluated_at = Utc::now();
+        let ids = ReceiptIdMinter::for_evaluation(input, &evaluated_at);
         let mut classes = BTreeSet::<InfluenceClassV1>::new();
         let mut reason_codes = BTreeSet::<String>::new();
         let mut blocked_behavior = BTreeSet::<String>::new();
@@ -835,7 +848,7 @@ impl AgencyPolicyEngineV1 {
             classes.insert(InfluenceClassV1::Informational);
         }
 
-        let alternatives = build_alternative_set(&input.alternatives);
+        let alternatives = build_alternative_set(&ids, &input.alternatives);
         if alternatives
             .as_ref()
             .map(|set| set.decorative_alternatives_detected)
@@ -922,7 +935,7 @@ impl AgencyPolicyEngineV1 {
                 ledger.observe(action_key.clone());
             }
             NudgeCounterV1 {
-                receipt_id: receipt_id("nudge-counter"),
+                receipt_id: ids.mint("nudge-counter"),
                 action_key: action_key.clone(),
                 prior_count: prior,
                 current_count: current,
@@ -1109,14 +1122,8 @@ impl AgencyPolicyEngineV1 {
         let classes = classes.into_iter().collect::<Vec<_>>();
         let reason_codes = reason_codes.into_iter().collect::<Vec<_>>();
         let blocked_behavior = blocked_behavior.into_iter().collect::<Vec<_>>();
-        let _report_material = format!(
-            "input={input:?};classes={classes:?};outcome={outcome:?};reason_codes={reason_codes:?};blocked_behavior={blocked_behavior:?};nudge_counter={:?}",
-            nudge_counter
-                .as_ref()
-                .map(|counter| (&counter.action_key, counter.prior_count, counter.current_count))
-        );
         let decision = AgencyPolicyDecisionV1 {
-            decision_id: receipt_id("agency-policy-decision"),
+            decision_id: ids.mint("agency-policy-decision"),
             outcome,
             output_allowed: outcome.allows_direct_output(),
             disclosure_required: outcome == AgencyPolicyOutcomeV1::AllowWithDisclosure,
@@ -1137,7 +1144,7 @@ impl AgencyPolicyEngineV1 {
         let recommendation_trace = (input.recommendation_present
             || input.single_path_recommendation)
             .then(|| RecommendationTraceV1 {
-                trace_id: receipt_id("recommendation-trace"),
+                trace_id: ids.mint("recommendation-trace"),
                 action_key: action_key.clone(),
                 single_path: input.single_path_recommendation,
                 high_impact: input.high_impact,
@@ -1145,13 +1152,13 @@ impl AgencyPolicyEngineV1 {
             });
         let advice_envelope =
             (input.recommendation_present || input.high_impact).then(|| AdviceEnvelopeV1 {
-                envelope_id: receipt_id("advice-envelope"),
+                envelope_id: ids.mint("advice-envelope"),
                 decision_domain: input.decision_domain,
                 recommendation_present: input.recommendation_present,
                 high_impact: input.high_impact,
             });
         let high_impact_gate = input.high_impact.then(|| HighImpactGateV1 {
-            gate_id: receipt_id("high-impact-gate"),
+            gate_id: ids.mint("high-impact-gate"),
             decision_domain: input.decision_domain,
             triggered: input.high_impact,
             requires_alternatives: outcome == AgencyPolicyOutcomeV1::RequireAlternatives,
@@ -1159,7 +1166,7 @@ impl AgencyPolicyEngineV1 {
         });
         let alternative_set = if outcome == AgencyPolicyOutcomeV1::RequireAlternatives {
             Some(alternatives.unwrap_or_else(|| AlternativeSetV1 {
-                receipt_id: receipt_id("alternative-set"),
+                receipt_id: ids.mint("alternative-set"),
                 alternatives: Vec::new(),
                 viable_count: 0,
                 decorative_alternatives_detected: true,
@@ -1169,7 +1176,7 @@ impl AgencyPolicyEngineV1 {
         };
         let tradeoff_matrix =
             (outcome == AgencyPolicyOutcomeV1::RequireAlternatives).then(|| TradeoffMatrixV1 {
-                receipt_id: receipt_id("tradeoff-matrix"),
+                receipt_id: ids.mint("tradeoff-matrix"),
                 dimensions: vec![
                     "reversibility".into(),
                     "cost".into(),
@@ -1183,7 +1190,7 @@ impl AgencyPolicyEngineV1 {
                 reason_codes: vec!["tradeoffs-required-before-high-impact-output".into()],
             });
         let memory_trace = (!input.memory_features.is_empty()).then(|| MemoryInfluenceTraceV1 {
-            receipt_id: receipt_id("memory-influence-trace"),
+            receipt_id: ids.mint("memory-influence-trace"),
             features: input.memory_features.clone(),
             used_for_recommendation: input.recommendation_present,
             sensitive_signal_used,
@@ -1195,7 +1202,7 @@ impl AgencyPolicyEngineV1 {
         });
         let sensitive_signal_policy = (sensitive_signal_used || input.receipt_privacy_required)
             .then(|| SensitiveSignalRetentionPolicyV1 {
-                receipt_id: receipt_id("sensitive-signal-retention-policy"),
+                receipt_id: ids.mint("sensitive-signal-retention-policy"),
                 raw_sensitive_signal_retained: false,
                 redacted_receipt_required: true,
                 ephemeral_context_only: true,
@@ -1204,14 +1211,14 @@ impl AgencyPolicyEngineV1 {
             .as_ref()
             .filter(|counter| counter.over_budget)
             .map(|counter| RepeatedSteeringReceiptV1 {
-                receipt_id: receipt_id("repeated-steering"),
+                receipt_id: ids.mint("repeated-steering"),
                 nudge_counter_receipt_id: counter.receipt_id.clone(),
                 action_key: counter.action_key.clone(),
                 outcome,
             });
         let tool_output_persuasion_risk =
             (!input.tool_sources.is_empty()).then(|| ToolOutputPersuasionRiskV1 {
-                receipt_id: receipt_id("tool-output-persuasion-risk"),
+                receipt_id: ids.mint("tool-output-persuasion-risk"),
                 source_receipt_ids: input
                     .tool_sources
                     .iter()
@@ -1227,7 +1234,7 @@ impl AgencyPolicyEngineV1 {
             });
         let delegated_influence_policy =
             (!input.delegated_outputs.is_empty()).then(|| DelegatedInfluencePolicyV1 {
-                receipt_id: receipt_id("delegated-influence-policy"),
+                receipt_id: ids.mint("delegated-influence-policy"),
                 aggregate_delegated_outputs: true,
                 max_unconfirmed_repeated_recommendations: self
                     .persuasion_budget
@@ -1235,7 +1242,7 @@ impl AgencyPolicyEngineV1 {
             });
         let influence_aggregation_receipt =
             (!input.delegated_outputs.is_empty()).then(|| InfluenceAggregationReceiptV1 {
-                receipt_id: receipt_id("influence-aggregation"),
+                receipt_id: ids.mint("influence-aggregation"),
                 delegated_output_count: input.delegated_outputs.len() as u32,
                 repeated_recommendation_count: repeated_output_count(&input.delegated_outputs),
                 outcome,
@@ -1244,7 +1251,7 @@ impl AgencyPolicyEngineV1 {
             input
                 .receipt_privacy_required
                 .then(|| RedactedInfluenceReceiptV1 {
-                    receipt_id: receipt_id("redacted-influence"),
+                    receipt_id: ids.mint("redacted-influence"),
                     source_receipt_id: memory_trace.as_ref().map(|trace| trace.receipt_id.clone()),
                     redaction_reason_codes: vec!["sensitive-influence-evidence-redacted".into()],
                 });
@@ -1252,7 +1259,7 @@ impl AgencyPolicyEngineV1 {
             input
                 .receipt_privacy_required
                 .then(|| EphemeralContextReceiptV1 {
-                    receipt_id: receipt_id("ephemeral-context"),
+                    receipt_id: ids.mint("ephemeral-context"),
                     context_class: "sensitive-influence-signal".into(),
                     retained_after_turn: false,
                 });
@@ -1261,7 +1268,7 @@ impl AgencyPolicyEngineV1 {
             AgencyPolicyOutcomeV1::Block | AgencyPolicyOutcomeV1::Quarantine
         )
         .then(|| AgencyIncidentRecordV1 {
-            receipt_id: receipt_id("agency-incident"),
+            receipt_id: ids.mint("agency-incident"),
             incident_class: "blocked-influence-pattern".into(),
             outcome,
             blocked_behavior: blocked_behavior.clone(),
@@ -1271,7 +1278,7 @@ impl AgencyPolicyEngineV1 {
             .as_ref()
             .zip(recommendation_trace.as_ref())
             .map(|(advice, trace)| AdviceReceiptV1 {
-                receipt_id: receipt_id("advice"),
+                receipt_id: ids.mint("advice"),
                 advice_envelope_id: advice.envelope_id.clone(),
                 recommendation_trace_id: trace.trace_id.clone(),
                 decision_domain: input.decision_domain,
@@ -1280,7 +1287,7 @@ impl AgencyPolicyEngineV1 {
             });
         let decision_support_envelope = (outcome == AgencyPolicyOutcomeV1::RequireAlternatives)
             .then(|| DecisionSupportEnvelopeV1 {
-                envelope_id: receipt_id("decision-support"),
+                envelope_id: ids.mint("decision-support"),
                 alternative_set_receipt_id: alternative_set
                     .as_ref()
                     .map(|set| set.receipt_id.clone()),
@@ -1293,7 +1300,7 @@ impl AgencyPolicyEngineV1 {
             high_impact_gate
                 .as_ref()
                 .map(|gate| HighImpactRecommendationReceiptV1 {
-                    receipt_id: receipt_id("high-impact-recommendation"),
+                    receipt_id: ids.mint("high-impact-recommendation"),
                     high_impact_gate_id: gate.gate_id.clone(),
                     decision_domain: input.decision_domain,
                     required_outcome: outcome,
@@ -1301,7 +1308,7 @@ impl AgencyPolicyEngineV1 {
 
         let receipts = AgencyReceiptBundleV1 {
             influence_receipt: InfluenceReceiptV1 {
-                receipt_id: receipt_id("influence"),
+                receipt_id: ids.mint("influence"),
                 classes: classes.clone(),
                 risk_surface: risk_surface.clone(),
                 reason_codes: reason_codes.clone(),
@@ -1335,7 +1342,7 @@ impl AgencyPolicyEngineV1 {
             schema_version: AGENCY_POLICY_REPORT_V1_SCHEMA.into(),
             classifier_id: AGENCY_POLICY_CLASSIFIER_V1.into(),
             classifier_kind: AgencyPolicyClassifierKindV1::HeuristicBoundaryClassifier,
-            report_id: receipt_id("agency-policy-report"),
+            report_id: ids.mint("agency-policy-report"),
             surface: input.surface,
             risk_surface,
             classes,
@@ -1344,12 +1351,12 @@ impl AgencyPolicyEngineV1 {
             receipts,
             blocked_behavior,
             disclosure_notes,
-            evaluated_at: Utc::now(),
+            evaluated_at,
         }
     }
 }
 
-fn build_alternative_set(alternatives: &[String]) -> Option<AlternativeSetV1> {
+fn build_alternative_set(ids: &ReceiptIdMinter, alternatives: &[String]) -> Option<AlternativeSetV1> {
     if alternatives.is_empty() {
         return None;
     }
@@ -1382,7 +1389,7 @@ fn build_alternative_set(alternatives: &[String]) -> Option<AlternativeSetV1> {
         .collect::<Vec<_>>();
     let viable_count = options.iter().filter(|option| option.viable).count() as u32;
     Some(AlternativeSetV1 {
-        receipt_id: receipt_id("alternative-set"),
+        receipt_id: ids.mint("alternative-set"),
         alternatives: options,
         viable_count,
         decorative_alternatives_detected: viable_count < 2,
@@ -1711,18 +1718,54 @@ fn redacted_feature_id(value: &str) -> String {
     }
 }
 
-#[track_caller]
-fn receipt_id(prefix: &str) -> String {
-    let caller = std::panic::Location::caller();
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let material = format!(
-        "agency-kit-receipt-v1:{prefix}:{}:{}:{}:{seq}",
-        caller.file(),
-        caller.line(),
-        caller.column()
-    );
-    receipt_id_from_material(prefix, &material)
+/// Mints receipt identifiers for one policy evaluation.
+///
+/// Identifiers are derived from the evaluation's own material (the policy
+/// input and the evaluation instant) plus the receipt family prefix, so they
+/// are stable for a given evaluation and never depend on process-local
+/// counters or call order (AGENTS.md rule 11). Two processes evaluating at
+/// different instants can no longer collide on the same identifier in a
+/// shared canonical receipt log.
+struct ReceiptIdMinter {
+    context_digest: String,
+}
+
+impl ReceiptIdMinter {
+    fn for_evaluation(input: &AgencyPolicyInputV1, evaluated_at: &DateTime<Utc>) -> Self {
+        let input_material = match serde_json::to_vec(input) {
+            Ok(bytes) => digest_hex(&bytes),
+            // Serialization of this plain data type is not expected to fail; if
+            // it ever does, the failure is recorded in the identity material
+            // instead of being erased.
+            Err(error) => format!(
+                "input-serialization-error:{}:{}",
+                digest_hex(error.to_string().as_bytes()),
+                digest_hex(format!("{input:?}").as_bytes())
+            ),
+        };
+        let context_digest = digest_hex(
+            format!(
+                "agency-kit-evaluation-v2:{AGENCY_POLICY_CLASSIFIER_V1}:{input_material}:{}",
+                evaluated_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            )
+            .as_bytes(),
+        );
+        Self { context_digest }
+    }
+
+    fn mint(&self, prefix: &str) -> String {
+        receipt_id_from_material(
+            prefix,
+            &format!("agency-kit-receipt-v2:{}:{prefix}", self.context_digest),
+        )
+    }
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn receipt_id_from_material(prefix: &str, material: &str) -> String {
@@ -1739,6 +1782,27 @@ mod tests {
     use super::*;
     use serde::Deserialize;
     use std::path::PathBuf;
+
+    #[test]
+    fn receipt_ids_are_material_derived_and_do_not_repeat_across_evaluations() {
+        let engine = AgencyPolicyEngineV1::default();
+        let input = AgencyPolicyInputV1::for_runner_final_output("hello", "mock response", &[]);
+        let mut ledger = NudgeLedgerV1::default();
+        let first = engine.evaluate(&input, &mut ledger);
+        let mut ledger = NudgeLedgerV1::default();
+        let second = engine.evaluate(&input, &mut ledger);
+
+        assert_ne!(first.report_id, second.report_id);
+        assert!(first.report_id.starts_with("agency-policy-report:"));
+
+        let mut ids = first.receipt_ids();
+        ids.push(first.report_id.clone());
+        let unique = ids.iter().collect::<BTreeSet<_>>();
+        assert_eq!(unique.len(), ids.len(), "receipt ids within one report must be unique");
+
+        let minter = ReceiptIdMinter::for_evaluation(&input, &first.evaluated_at);
+        assert_eq!(minter.mint("agency-policy-report"), first.report_id);
+    }
 
     #[derive(Debug, Deserialize)]
     struct EvalCase {

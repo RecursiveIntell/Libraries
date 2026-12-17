@@ -3379,3 +3379,24 @@ fn p19_golden_fixtures_deserialize() {
     );
     assert!(!report.deferred_surfaces.is_empty());
 }
+
+#[test]
+fn run_context_ids_are_material_derived_and_distinct_within_a_process() {
+    let first = AidensRunContextV1::new("context-test");
+    let second = AidensRunContextV1::new("context-test");
+    assert!(second.started_at > first.started_at);
+    assert_ne!(first.run_id, second.run_id);
+    assert_ne!(first.attempt_id, second.attempt_id);
+    assert!(!first.run_id.as_str().contains("local-process-seq"));
+    assert_eq!(first.expected_run_id(), first.run_id);
+
+    let report = RunReportV1::started(first.clone());
+    assert_eq!(
+        report.receipt_id,
+        generated_artifact_id_from_material(
+            "receipt",
+            &format!("aidens-run-report-v2:{}", first.run_id)
+        )
+    );
+    assert_ne!(report.receipt_id, RunReportV1::started(second).receipt_id);
+}
