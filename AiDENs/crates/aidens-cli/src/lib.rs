@@ -42,7 +42,7 @@ use aidens_tool_kit::{
     safe_coding_tool_declarations, ToolDispatcher, ToolExposurePolicyV1, ToolInvocationError,
     ToolInvocationOutcome, ToolRegistryV1,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -2265,7 +2265,7 @@ fn scaffold_project_inner(
         ),
         (
             "Cargo.toml",
-            render_cargo_toml(&package_name, &workspace_aidens_crate_path()),
+            render_cargo_toml(&package_name, &workspace_aidens_crate_path()?),
         ),
         ("aidens.toml", cfg.to_toml_string()?),
         ("README.md", render_generated_readme(&package_name)),
@@ -4755,13 +4755,15 @@ fn sanitize_package_name(name: &str) -> Result<String> {
     Ok(package)
 }
 
-fn workspace_aidens_crate_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("workspace root")
-        .join("crates")
-        .join("aidens")
+fn workspace_aidens_crate_path() -> Result<PathBuf> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.ancestors().nth(2).ok_or_else(|| {
+        anyhow!(
+            "cannot locate the AiDENs workspace root above {}",
+            manifest_dir.display()
+        )
+    })?;
+    Ok(workspace_root.join("crates").join("aidens"))
 }
 
 fn render_cargo_toml(package_name: &str, aidens_path: &Path) -> String {
