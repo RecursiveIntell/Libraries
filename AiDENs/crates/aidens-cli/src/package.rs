@@ -620,7 +620,10 @@ fn source_smoke_steps(
 ) -> Result<Vec<InstallSmokeStepV1>> {
     let config_path = root.join(config);
     load_config_file(&config_path).with_context(|| {
-        format!("source smoke requires a valid config: {}", config_path.display())
+        format!(
+            "source smoke requires a valid config: {}",
+            config_path.display()
+        )
     })?;
     let smoke_root = root
         .join("target")

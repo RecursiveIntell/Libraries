@@ -407,7 +407,9 @@ enabled_bundles = ["safe-coding"]
         include_verify: false,
     })
     .unwrap_err();
-    assert!(missing.to_string().contains("source smoke requires a valid config"));
+    assert!(missing
+        .to_string()
+        .contains("source smoke requires a valid config"));
 
     let source_output = package_command(PackageCommand::SourceSmoke {
         root: root.display().to_string(),
