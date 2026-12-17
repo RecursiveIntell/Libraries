@@ -269,8 +269,9 @@ pub(crate) fn validate_aidens_crate_root(path: &Path) -> Result<()> {
         bail!("AiDENs source path must be absolute: {}", path.display());
     }
     let manifest = path.join("Cargo.toml");
-    let manifest_text = std::fs::read_to_string(&manifest)
-        .with_context(|| format!("could not read AiDENs source manifest {}", manifest.display()))?;
+    let manifest_text = std::fs::read_to_string(&manifest).with_context(|| {
+        format!("could not read AiDENs source manifest {}", manifest.display())
+    })?;
     let metadata: toml::Value = toml::from_str(&manifest_text)
         .with_context(|| format!("invalid AiDENs source manifest {}", manifest.display()))?;
     if metadata

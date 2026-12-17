@@ -669,9 +669,11 @@ fn source_smoke_steps(
         },
     ));
     if include_verify {
-        steps.push(smoke_step("source-verifier", "bash scripts/verify.sh", || {
-            run_shell_command(root, "bash", &["scripts/verify.sh"])
-        }));
+        steps.push(smoke_step(
+            "source-verifier",
+            "bash scripts/verify.sh",
+            || run_shell_command(root, "bash", &["scripts/verify.sh"]),
+        ));
     }
 
     Ok(steps)
