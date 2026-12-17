@@ -1336,7 +1336,8 @@ impl AiDENsProvider for TestDeadlineProvider {
         &self,
         _request: AiDENsCompletionRequestV1,
     ) -> anyhow::Result<AiDENsCompletionResponseV1> {
-        self.polled.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.polled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if !self.late_ready {
             return std::future::pending().await;
         }
