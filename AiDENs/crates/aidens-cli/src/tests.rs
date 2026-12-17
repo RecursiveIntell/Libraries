@@ -408,7 +408,8 @@ enabled_bundles = ["safe-coding"]
     })
     .unwrap();
     let source: serde_json::Value = serde_json::from_str(&source_output).unwrap();
-    assert_eq!(source["scope"], "source-scaffold-and-example-config");
+    assert_eq!(source["scope"], "source-scaffold-and-config-inspection");
+    assert_eq!(source["steps"].as_array().unwrap().len(), 3);
     assert_eq!(source["passed"], true);
     assert_eq!(source["source_verifier_requested"], false);
     assert_eq!(source["clean_install"], "not-run");
