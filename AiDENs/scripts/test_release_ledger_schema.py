@@ -50,6 +50,13 @@ class ReleaseLedgerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("certified status requires independent release attestation", result.stderr)
 
+    def test_nested_status_cannot_overstate_certification(self):
+        doc = copy.deepcopy(self.current)
+        doc["status"]["certification"] = "certified"
+        result = self.run_gate(doc)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("status.certification must mirror certification_status", result.stderr)
+
     def test_missing_scope_document_fails(self):
         doc = copy.deepcopy(self.current)
         doc["build_scope_file"] = "unavailable.md"

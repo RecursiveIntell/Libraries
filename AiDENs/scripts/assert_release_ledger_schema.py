@@ -84,6 +84,14 @@ def main() -> int:
     if data.get("certification_status") == "certified":
         errors.append("certified status requires independent release attestation (not implemented)")
 
+    # The compatibility view must never carry a stronger claim than the
+    # canonical top-level certification status.
+    status_view = data.get("status")
+    if not isinstance(status_view, dict) or status_view.get("certification") != data.get(
+        "certification_status"
+    ):
+        errors.append("status.certification must mirror certification_status")
+
     for key in ("build_scope_file", "known_limitations_file"):
         value = data.get(key)
         if isinstance(value, str) and value.strip():
