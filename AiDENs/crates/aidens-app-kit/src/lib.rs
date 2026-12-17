@@ -73,10 +73,10 @@ impl AiDENsProfile {
             Self::ChatOnly => "supported chat profile with no tools by default",
             Self::CodingAgent => "supported coding profile; side-effect tools remain permit-gated",
             Self::MemoryAgent => {
-                "local memory profile; canonical semantic-memory owns memory truth and memory writes are permit-gated"
+                "memory starter plan; generic runs do not inject persistent memory"
             }
             Self::AutonomousDaemon => {
-                "unattended safe-mode profile; read-only tools only and broad autonomous operation is not claimed"
+                "daemon starter plan; read-only tool defaults, no unattended worker"
             }
             Self::ResearchWorkbench => {
                 "starter research profile; read-only local sources, network sources need a permit, no built-in web search"
@@ -603,8 +603,8 @@ mod tests {
 
         assert!(catalog.contains(&("chat-only", "supported")));
         assert!(catalog.contains(&("coding-agent", "supported")));
-        assert!(catalog.contains(&("memory-agent", "supported-local")));
-        assert!(catalog.contains(&("autonomous-daemon", "supported-local/safe-mode")));
+        assert!(catalog.contains(&("memory-agent", "starter-local")));
+        assert!(catalog.contains(&("autonomous-daemon", "starter-local")));
         assert!(catalog.contains(&("research-workbench", "starter-local")));
         assert!(catalog.contains(&("desktop-assistant", "starter-local")));
     }

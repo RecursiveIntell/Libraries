@@ -8,14 +8,15 @@ AiDENs wires providers, tools, receipts, profiles, and execution flows together.
 
 Each profile expands to a visible plan: which tools are on, which stay off,
 the memory mode, the receipt level and the risks that need a permit. No
-profile grants a risky capability by default.
+profile grants a risky capability by default. These are plan defaults;
+application config can select different bundles.
 
 | Profile | Package | Tier | What it is for |
 |---|---|---|---|
 | `chat-only` | `aidens-app-kit` | supported | chat with no tools |
 | `coding-agent` | `aidens-profile-coding` | supported | read, propose and apply patches, run checks; side effects need permits |
-| `memory-agent` | `aidens-profile-memory` | supported-local | remembers across runs through canonical `semantic-memory`; memory writes need a permit |
-| `autonomous-daemon` | `aidens-profile-daemon` | supported-local/safe-mode | unattended runs from schedules, recurring schedules and wake signals; read-only tools only |
+| `memory-agent` | `aidens-profile-memory` | starter-local | memory plan and store configuration; generic runs do not inject remembered evidence |
+| `autonomous-daemon` | `aidens-profile-daemon` | starter-local | read-only defaults and separate queue controls; no unattended worker |
 | `research-workbench` | `aidens-profile-research` | starter-local | read-only local sources with full receipts for citations; no built-in web search yet |
 | `desktop-assistant` | `aidens-profile-desktop` | starter-local | interactive local assistant that reads and proposes changes; no desktop UI ships |
 

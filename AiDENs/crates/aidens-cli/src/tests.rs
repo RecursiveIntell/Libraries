@@ -91,8 +91,8 @@ fn profile_commands_report_truthful_surface_statuses() {
 
     assert!(list.contains("chat-only\tsupported"));
     assert!(list.contains("coding-agent\tsupported"));
-    assert!(list.contains("memory-agent\tsupported-local"));
-    assert!(list.contains("autonomous-daemon\tsupported-local/safe-mode"));
+    assert!(list.contains("memory-agent\tstarter-local"));
+    assert!(list.contains("autonomous-daemon\tstarter-local"));
     assert!(list.contains("research-workbench\tstarter-local"));
     assert!(list.contains("desktop-assistant\tstarter-local"));
 

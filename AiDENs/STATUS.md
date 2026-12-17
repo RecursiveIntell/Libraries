@@ -38,6 +38,8 @@ All 17 verification gates pass. P32 completed schema compatibility work: Conform
 
 The four starter profiles (daemon, desktop, memory, research) are workspace
 packages again, each with a plan, a status and tests; none is scaffold-only.
+The memory plan does not inject persistent memory into generic runs. The daemon
+plan does not supervise or execute queued work. Both remain starter-local.
 The gate results above describe the recorded P32 run.
 
 | Crate | Status |

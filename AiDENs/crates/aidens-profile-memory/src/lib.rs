@@ -1,13 +1,12 @@
-//! Memory-agent profile: an agent that remembers across runs through the canonical
-//! `semantic-memory` stack. AiDENs never owns memory truth; it reads through
-//! `aidens-memory-kit`, and every memory write needs an explicit permit.
+//! Memory-agent starter plan. The generic app runner does not inject
+//! persistent memory. Canonical memory remains owned by semantic-memory.
 
 use aidens_contracts::{
     AiDENsAppPlanV1, CanonicalToolSideEffectClass, MemoryModeV1, ReportLevelV1, RiskDisclosureV1,
 };
 
 pub const PROFILE_ID: &str = "memory-agent";
-pub const SUPPORT_TIER: &str = "supported-local";
+pub const SUPPORT_TIER: &str = "starter-local";
 pub const NON_GOAL: &str = "not a canonical memory truth owner";
 
 /// Tool bundles this profile turns on. Every one is read-only.
@@ -35,7 +34,7 @@ impl Default for ProfileMemoryStatus {
         Self {
             enabled: true,
             note: format!(
-                "{PROFILE_ID}: {SUPPORT_TIER}; memory writes go to semantic-memory under an explicit permit; {NON_GOAL}"
+                "{PROFILE_ID}: {SUPPORT_TIER}; generic runs do not recall persistent memory; {NON_GOAL}"
             ),
         }
     }
@@ -52,7 +51,7 @@ pub fn memory_agent_plan(app_id: impl Into<String>) -> AiDENsAppPlanV1 {
         risk_disclosures: [
             (
                 CanonicalToolSideEffectClass::Write,
-                "memory writes go to semantic-memory and require an explicit permit",
+                "future memory writes require an explicit permit and the canonical store",
             ),
             (
                 CanonicalToolSideEffectClass::Analysis,

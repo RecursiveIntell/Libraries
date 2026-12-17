@@ -82,7 +82,7 @@ const SCAFFOLD_ONLY_CRATES: &[(&str, &str)] = &[];
 const STARTER_PROFILE_LIMITS: &[(&str, &str)] = &[
     (
         "aidens-profile-daemon",
-        "broad autonomous operation is not claimed; unattended runs use read-only tools",
+        "queue controls are available; no supervised unattended worker",
     ),
     (
         "aidens-profile-desktop",
@@ -90,7 +90,7 @@ const STARTER_PROFILE_LIMITS: &[(&str, &str)] = &[
     ),
     (
         "aidens-profile-memory",
-        "canonical semantic-memory owns memory truth; memory writes need an explicit permit",
+        "generic runs do not inject persistent memory; canonical semantic-memory owns truth",
     ),
     (
         "aidens-profile-research",

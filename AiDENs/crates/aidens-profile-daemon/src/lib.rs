@@ -1,15 +1,13 @@
-//! Autonomous-daemon profile: unattended runs started by schedules, recurring
-//! schedules and wake signals through `aidens-daemon-kit`. Nobody is present to
-//! approve, so the profile exposes read-only tools only, keeps every side-effect
-//! class behind a permit, and relies on queue safe mode to quarantine risky jobs.
+//! Daemon starter plan. Queue controls can enqueue and lease work, but this
+//! profile does not start an unattended worker. Default tools are read-only.
 
 use aidens_contracts::{
     AiDENsAppPlanV1, CanonicalToolSideEffectClass, MemoryModeV1, ReportLevelV1, RiskDisclosureV1,
 };
 
 pub const PROFILE_ID: &str = "autonomous-daemon";
-pub const SUPPORT_TIER: &str = "supported-local/safe-mode";
-pub const NON_GOAL: &str = "not broad autonomous operation; side effects never run unattended";
+pub const SUPPORT_TIER: &str = "starter-local";
+pub const NON_GOAL: &str = "no supervised unattended worker";
 
 /// Tool bundles this profile turns on. Every one is read-only.
 pub const ENABLED_TOOL_BUNDLES: &[&str] = &["repo-read", "repo-list", "file-stat", "repo-search"];
@@ -36,7 +34,7 @@ impl Default for ProfileDaemonStatus {
         Self {
             enabled: true,
             note: format!(
-                "{PROFILE_ID}: {SUPPORT_TIER}; read-only tools only while unattended; risky jobs quarantine in safe mode; {NON_GOAL}"
+                "{PROFILE_ID}: {SUPPORT_TIER}; read-only tool defaults; {NON_GOAL}"
             ),
         }
     }
