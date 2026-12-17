@@ -6,7 +6,11 @@
 //! idempotency keys, so the durable queue drops repeats.
 
 use aidens_contracts::{ArtifactId, CanonicalToolSideEffectClass, ScheduleOccurrenceV1};
-use chrono::{DateTime, Datelike, Duration, NaiveTime, TimeZone, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc,
+    Weekday,
+};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -28,13 +32,24 @@ pub enum ScheduleError {
     UnknownWeekday(String),
     #[error("catch-up limit must be at least one occurrence")]
     ZeroCatchUp,
+    #[error("unknown time zone '{0}'; use an IANA name such as America/Chicago")]
+    UnknownTimeZone(String),
+    #[error("set either time_zone or a non-zero utc_offset_minutes, not both")]
+    ConflictingZone,
 }
 
 /// How a recurring schedule repeats.
 ///
-/// Daily and weekly rules use a fixed UTC offset in minutes. A fixed offset
-/// does not follow daylight-saving changes; callers that need wall-clock
-/// local time across DST must update the offset when it changes.
+/// Daily and weekly rules run at a wall-clock time. With `time_zone` set to an
+/// IANA name (for example `America/Chicago`), that time follows the zone's
+/// daylight-saving changes. Without it, `utc_offset_minutes` is a fixed offset
+/// that never changes.
+///
+/// Across a daylight-saving change in a named zone:
+/// - a time skipped when clocks go forward runs at the first valid local time
+///   after the skipped stretch (02:30 on a 02:00 to 03:00 jump runs at 03:00);
+/// - a time that happens twice when clocks go back runs once, at the earlier
+///   of the two instants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum RecurrenceRuleV1 {
@@ -49,6 +64,9 @@ pub enum RecurrenceRuleV1 {
         minute: u32,
         #[serde(default)]
         utc_offset_minutes: i32,
+        /// IANA time zone name. When set, the time follows daylight saving.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_zone: Option<String>,
     },
     /// On the listed weekdays (`mon`..`sun`) at `hour:minute` in the offset.
     Weekly {
@@ -57,6 +75,9 @@ pub enum RecurrenceRuleV1 {
         minute: u32,
         #[serde(default)]
         utc_offset_minutes: i32,
+        /// IANA time zone name. When set, the time follows daylight saving.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_zone: Option<String>,
     },
 }
 
@@ -104,18 +125,20 @@ impl RecurrenceRuleV1 {
                 hour,
                 minute,
                 utc_offset_minutes,
+                time_zone,
             } => {
                 time_of_day(*hour, *minute)?;
-                offset_seconds(*utc_offset_minutes)?;
+                WallClockZone::resolve(*utc_offset_minutes, time_zone.as_deref())?;
             }
             Self::Weekly {
                 weekdays,
                 hour,
                 minute,
                 utc_offset_minutes,
+                time_zone,
             } => {
                 time_of_day(*hour, *minute)?;
-                offset_seconds(*utc_offset_minutes)?;
+                WallClockZone::resolve(*utc_offset_minutes, time_zone.as_deref())?;
                 parse_weekdays(weekdays)?;
             }
         }
@@ -142,17 +165,21 @@ impl RecurrenceRuleV1 {
                 hour,
                 minute,
                 utc_offset_minutes,
-            } => next_matching_day(after, *hour, *minute, *utc_offset_minutes, |_| true),
+                time_zone,
+            } => {
+                let zone = WallClockZone::resolve(*utc_offset_minutes, time_zone.as_deref())?;
+                next_matching_day(after, *hour, *minute, zone, |_| true)
+            }
             Self::Weekly {
                 weekdays,
                 hour,
                 minute,
                 utc_offset_minutes,
+                time_zone,
             } => {
+                let zone = WallClockZone::resolve(*utc_offset_minutes, time_zone.as_deref())?;
                 let days = parse_weekdays(weekdays)?;
-                next_matching_day(after, *hour, *minute, *utc_offset_minutes, |day| {
-                    days.contains(&day)
-                })
+                next_matching_day(after, *hour, *minute, zone, |day| days.contains(&day))
             }
         }
     }
@@ -188,27 +215,95 @@ fn parse_weekdays(names: &[String]) -> Result<Vec<Weekday>, ScheduleError> {
         .collect()
 }
 
+/// The zone a daily or weekly rule reads its wall-clock time in.
+#[derive(Debug, Clone, Copy)]
+enum WallClockZone {
+    Fixed(chrono::FixedOffset),
+    Named(Tz),
+}
+
+/// Longest stretch of local time a daylight-saving or zone change can skip.
+/// Real-world jumps are at most a day (Samoa, 2011); scanning past that
+/// minute by minute finds the first valid local time after any gap.
+const MAX_GAP_MINUTES: i64 = 24 * 60 + 1;
+
+impl WallClockZone {
+    fn resolve(utc_offset_minutes: i32, time_zone: Option<&str>) -> Result<Self, ScheduleError> {
+        match time_zone {
+            Some(name) => {
+                if utc_offset_minutes != 0 {
+                    return Err(ScheduleError::ConflictingZone);
+                }
+                let tz = name
+                    .trim()
+                    .parse::<Tz>()
+                    .map_err(|_| ScheduleError::UnknownTimeZone(name.to_string()))?;
+                Ok(Self::Named(tz))
+            }
+            None => {
+                let offset = chrono::FixedOffset::east_opt(offset_seconds(utc_offset_minutes)?)
+                    .ok_or(ScheduleError::InvalidUtcOffset(utc_offset_minutes))?;
+                Ok(Self::Fixed(offset))
+            }
+        }
+    }
+
+    fn local_date(self, instant: DateTime<Utc>) -> NaiveDate {
+        match self {
+            Self::Fixed(offset) => instant.with_timezone(&offset).date_naive(),
+            Self::Named(tz) => instant.with_timezone(&tz).date_naive(),
+        }
+    }
+
+    /// The instant a wall-clock time maps to: the earlier one when the time
+    /// happens twice, the first valid time after a skipped stretch.
+    fn instant_of(self, local: NaiveDateTime) -> Option<DateTime<Utc>> {
+        for shift in 0..=MAX_GAP_MINUTES {
+            let probe = local + Duration::minutes(shift);
+            let mapped = match self {
+                Self::Fixed(offset) => earliest(offset.from_local_datetime(&probe)),
+                Self::Named(tz) => earliest(tz.from_local_datetime(&probe)),
+            };
+            if mapped.is_some() {
+                // Inside a gap the first local minute that maps is the
+                // moment the clocks jumped, so the run happens right then.
+                return mapped;
+            }
+        }
+        None
+    }
+}
+
+fn earliest<T: TimeZone>(result: LocalResult<DateTime<T>>) -> Option<DateTime<Utc>> {
+    match result {
+        LocalResult::Single(instant) => Some(instant.with_timezone(&Utc)),
+        LocalResult::Ambiguous(first, second) => {
+            let (first, second) = (first.with_timezone(&Utc), second.with_timezone(&Utc));
+            Some(first.min(second))
+        }
+        LocalResult::None => None,
+    }
+}
+
 fn next_matching_day(
     after: DateTime<Utc>,
     hour: u32,
     minute: u32,
-    utc_offset_minutes: i32,
+    zone: WallClockZone,
     day_matches: impl Fn(Weekday) -> bool,
 ) -> Result<DateTime<Utc>, ScheduleError> {
     let time = time_of_day(hour, minute)?;
-    let offset = chrono::FixedOffset::east_opt(offset_seconds(utc_offset_minutes)?)
-        .ok_or(ScheduleError::InvalidUtcOffset(utc_offset_minutes))?;
-    let local_date = after.with_timezone(&offset).date_naive();
-    // Eight days covers every weekday at least once after `after`.
-    for days_ahead in 0..=8 {
+    let local_date = zone.local_date(after);
+    // Start a day early so a time pushed past midnight by a gap is not
+    // missed, and look eight days ahead so every weekday comes up.
+    for days_ahead in -1..=8 {
         let date = local_date + Duration::days(days_ahead);
         if !day_matches(date.weekday()) {
             continue;
         }
-        let Some(local) = offset.from_local_datetime(&date.and_time(time)).single() else {
+        let Some(candidate) = zone.instant_of(date.and_time(time)) else {
             continue;
         };
-        let candidate = local.with_timezone(&Utc);
         if candidate > after {
             return Ok(candidate);
         }
@@ -347,6 +442,131 @@ mod tests {
     use super::*;
     use aidens_contracts::DaemonNamespaceV1;
 
+    fn chicago_daily(hour: u32, minute: u32) -> RecurrenceRuleV1 {
+        RecurrenceRuleV1::Daily {
+            hour,
+            minute,
+            utc_offset_minutes: 0,
+            time_zone: Some("America/Chicago".into()),
+        }
+    }
+
+    fn utc(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .map(|time| time.with_timezone(&Utc))
+            .unwrap_or_else(|error| panic!("bad test time {text}: {error}"))
+    }
+
+    #[test]
+    fn named_zone_keeps_wall_clock_time_across_daylight_saving() {
+        let rule = chicago_daily(8, 30);
+        // Before the March 8, 2026 change Chicago is UTC-6.
+        assert_eq!(
+            rule.next_after(utc("2026-03-06T12:00:00Z")).ok(),
+            Some(utc("2026-03-06T14:30:00Z"))
+        );
+        // After it, the same 8:30 local time is UTC-5.
+        assert_eq!(
+            rule.next_after(utc("2026-03-08T12:00:00Z")).ok(),
+            Some(utc("2026-03-08T13:30:00Z"))
+        );
+        // And back to UTC-6 after November 1, 2026.
+        assert_eq!(
+            rule.next_after(utc("2026-11-01T12:00:00Z")).ok(),
+            Some(utc("2026-11-01T14:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn skipped_local_time_runs_when_the_clocks_jump() {
+        // 2:30 AM does not exist in Chicago on March 8, 2026 (2:00 jumps to 3:00).
+        let rule = chicago_daily(2, 30);
+        assert_eq!(
+            rule.next_after(utc("2026-03-08T07:00:00Z")).ok(),
+            Some(utc("2026-03-08T08:00:00Z")),
+            "runs at 3:00 AM CDT, the first valid time after the gap"
+        );
+        // The next day it is back to 2:30 local.
+        assert_eq!(
+            rule.next_after(utc("2026-03-08T08:00:00Z")).ok(),
+            Some(utc("2026-03-09T07:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn repeated_local_time_runs_once_at_the_earlier_instant() {
+        // 1:30 AM happens twice in Chicago on November 1, 2026.
+        let rule = chicago_daily(1, 30);
+        let first = rule.next_after(utc("2026-11-01T05:00:00Z")).ok();
+        assert_eq!(first, Some(utc("2026-11-01T06:30:00Z")), "1:30 AM CDT");
+        // The second 1:30 (CST, 07:30Z) is not a second run.
+        assert_eq!(
+            rule.next_after(utc("2026-11-01T06:30:00Z")).ok(),
+            Some(utc("2026-11-02T07:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn weekly_rule_follows_named_zone() {
+        let rule = RecurrenceRuleV1::Weekly {
+            weekdays: vec!["mon".into()],
+            hour: 9,
+            minute: 0,
+            utc_offset_minutes: 0,
+            time_zone: Some("America/Chicago".into()),
+        };
+        assert_eq!(
+            rule.next_after(utc("2026-03-03T00:00:00Z")).ok(),
+            Some(utc("2026-03-09T14:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn zone_errors_are_reported() {
+        let unknown = RecurrenceRuleV1::Daily {
+            hour: 9,
+            minute: 0,
+            utc_offset_minutes: 0,
+            time_zone: Some("Mars/Olympus".into()),
+        };
+        assert!(matches!(
+            unknown.validate(),
+            Err(ScheduleError::UnknownTimeZone(_))
+        ));
+        let both = RecurrenceRuleV1::Daily {
+            hour: 9,
+            minute: 0,
+            utc_offset_minutes: -360,
+            time_zone: Some("America/Chicago".into()),
+        };
+        assert!(matches!(
+            both.validate(),
+            Err(ScheduleError::ConflictingZone)
+        ));
+    }
+
+    #[test]
+    fn rules_without_a_zone_serialize_as_before() {
+        let rule = RecurrenceRuleV1::Daily {
+            hour: 8,
+            minute: 0,
+            utc_offset_minutes: -360,
+            time_zone: None,
+        };
+        let json = serde_json::to_value(&rule).unwrap_or_default();
+        assert!(json.get("time_zone").is_none());
+        let parsed: Result<RecurrenceRuleV1, _> = serde_json::from_value(serde_json::json!(
+            {"kind":"daily","hour":8,"minute":0,"time_zone":"America/Chicago"}
+        ));
+        assert!(matches!(
+            parsed,
+            Ok(RecurrenceRuleV1::Daily {
+                time_zone: Some(_),
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn occurrence_identity_includes_schedule_key_and_payload_digest() {
         let ns = DaemonNamespaceV1::new("schedule-test", "target/p11", "daemon");
@@ -401,6 +621,7 @@ mod tests {
             hour: 9,
             minute: 0,
             utc_offset_minutes: -360,
+            time_zone: None,
         };
         assert_eq!(
             rule.next_after(at("2026-12-17T14:59:59Z")).unwrap(),
@@ -420,6 +641,7 @@ mod tests {
             hour: 8,
             minute: 30,
             utc_offset_minutes: 0,
+            time_zone: None,
         };
         assert_eq!(
             rule.next_after(at("2026-12-17T10:00:00Z")).unwrap(),
@@ -442,23 +664,27 @@ mod tests {
                 hour: 24,
                 minute: 0,
                 utc_offset_minutes: 0,
+                time_zone: None,
             },
             RecurrenceRuleV1::Daily {
                 hour: 1,
                 minute: 0,
                 utc_offset_minutes: 19 * 60,
+                time_zone: None,
             },
             RecurrenceRuleV1::Weekly {
                 weekdays: vec![],
                 hour: 1,
                 minute: 0,
                 utc_offset_minutes: 0,
+                time_zone: None,
             },
             RecurrenceRuleV1::Weekly {
                 weekdays: vec!["someday".into()],
                 hour: 1,
                 minute: 0,
                 utc_offset_minutes: 0,
+                time_zone: None,
             },
         ];
         for rule in cases {
@@ -531,6 +757,7 @@ mod tests {
                 hour: 9,
                 minute: 0,
                 utc_offset_minutes: -360,
+                time_zone: None,
             },
             max_catch_up: 1,
         };
@@ -564,6 +791,7 @@ mod tests {
                 hour: 9,
                 minute: 0,
                 utc_offset_minutes: 0,
+                time_zone: None,
             },
             max_catch_up: 1,
         };
