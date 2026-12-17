@@ -393,6 +393,7 @@ dependencies = [
  "aidens-receipts",
  "aidens-tool-kit",
  "anyhow",
+ "async-trait",
  "boundary-compiler-core",
  "serde",
  "serde_json",
