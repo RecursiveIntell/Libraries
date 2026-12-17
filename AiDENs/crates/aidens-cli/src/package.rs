@@ -835,9 +835,13 @@ fn scan_public_docs_for_scaffold_claims(root: &Path) -> Result<Vec<PublicDocFind
             if starter_surface {
                 for (crate_name, _) in STARTER_PROFILE_LIMITS {
                     if lower.contains(crate_name)
-                        && ["complete for operators", "production-ready", "fully supported"]
-                            .iter()
-                            .any(|claim| lower.contains(claim))
+                        && [
+                            "complete for operators",
+                            "production-ready",
+                            "fully supported",
+                        ]
+                        .iter()
+                        .any(|claim| lower.contains(claim))
                     {
                         findings.push(PublicDocFindingV1::scaffold_claim(
                             relative_path(root, &path)?,
