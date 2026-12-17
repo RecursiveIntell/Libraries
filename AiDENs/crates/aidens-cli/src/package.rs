@@ -6,13 +6,36 @@ pub fn package_command(command: PackageCommand) -> Result<String> {
             let manifest = example_app_manifest(Path::new(&root))?;
             report_json_with_support_tiers(&manifest, support_tiers_from_examples(&manifest))
         }
+        PackageCommand::SourceSmoke {
+            root,
+            config,
+            include_verify,
+        } => {
+            let steps = source_smoke_steps(Path::new(&root), &config, include_verify)?;
+            let passed = !steps.is_empty() && steps.iter().all(|step| step.passed);
+            let report = serde_json::to_string_pretty(&serde_json::json!({
+                "scope": "source-scaffold-and-config-inspection",
+                "passed": passed,
+                "steps": steps,
+                "source_verifier_requested": include_verify,
+                "clean_install": "not-run",
+            }))?;
+            if !passed {
+                bail!("{report}");
+            }
+            Ok(report)
+        }
         PackageCommand::InstallSmoke {
             root,
             config,
             include_verify,
         } => {
             let receipt = install_smoke_receipt(Path::new(&root), &config, include_verify)?;
-            Ok(serde_json::to_string_pretty(&receipt)?)
+            let encoded = serde_json::to_string_pretty(&receipt)?;
+            if !receipt.passed {
+                bail!("{encoded}");
+            }
+            Ok(encoded)
         }
         PackageCommand::Readiness {
             root,
@@ -579,9 +602,39 @@ fn install_smoke_receipt(
     config: &str,
     include_verify: bool,
 ) -> Result<InstallSmokeReportV1> {
+    let mut steps = source_smoke_steps(root, config, include_verify)?;
+    if !include_verify {
+        steps.push(InstallSmokeStepV1::failed(
+            "source-verifier",
+            "bash scripts/verify.sh",
+            "not requested; the verifier was not run",
+            "source-verifier-not-requested",
+        ));
+    }
+    steps.push(InstallSmokeStepV1::failed(
+        "clean-install",
+        "install and run a distribution artifact in a clean consumer",
+        "no installed executable or clean generated-project build was verified",
+        "clean-install-not-run",
+    ));
+    Ok(InstallSmokeReportV1::new(steps))
+}
+
+fn source_smoke_steps(
+    root: &Path,
+    config: &str,
+    include_verify: bool,
+) -> Result<Vec<InstallSmokeStepV1>> {
+    let config_path = root.join(config);
+    load_config_file(&config_path).with_context(|| {
+        format!(
+            "source smoke requires a valid config: {}",
+            config_path.display()
+        )
+    })?;
     let smoke_root = root
         .join("target")
-        .join("p14-install-smoke")
+        .join("source-smoke")
         .join(unique_smoke_segment());
     std::fs::create_dir_all(&smoke_root)
         .with_context(|| format!("failed to create {}", smoke_root.display()))?;
@@ -590,19 +643,18 @@ fn install_smoke_receipt(
     let app_dir = smoke_root.join("new-user-app");
     match scaffold_project_at(AiDENsProfile::CodingAgent, &app_dir) {
         Ok(summary) => steps.push(InstallSmokeStepV1::passed(
-            "new-app",
+            "source-scaffold",
             format!("aidens new coding-agent {}", app_dir.display()),
-            &format!("created {}", summary.app_dir.display()),
+            &format!("created {} without building it", summary.app_dir.display()),
         )),
         Err(error) => steps.push(InstallSmokeStepV1::failed(
-            "new-app",
+            "source-scaffold",
             format!("aidens new coding-agent {}", app_dir.display()),
             &error.to_string(),
-            "new-app-failed",
+            "source-scaffold-failed",
         )),
     }
 
-    let config_path = root.join(config);
     let config_arg = config_path.display().to_string();
     steps.push(smoke_step(
         "provider-check",
@@ -614,34 +666,15 @@ fn install_smoke_receipt(
         format!("aidens inspect-tools --config {config}"),
         || inspect_tools(Some(config_arg.clone())),
     ));
-    steps.push(smoke_step(
-        "mock-turn",
-        format!("aidens run --config {config} hello"),
-        || run_once_command(Some(config_arg.clone()), vec!["hello".into()]),
-    ));
-    steps.push(smoke_step(
-        "receipts-list",
-        format!("aidens receipts list --config {config}"),
-        || {
-            receipts_command(EventLogCommand::List {
-                store: None,
-                config: Some(config_arg.clone()),
-            })
-        },
-    ));
     if include_verify {
-        steps.push(smoke_step("verify", "bash scripts/verify.sh", || {
-            run_shell_command(root, "bash", &["scripts/verify.sh"])
-        }));
-    } else {
-        steps.push(InstallSmokeStepV1::passed(
-            "verify-script-present",
-            "test -f scripts/verify.sh",
-            &root.join("scripts").join("verify.sh").exists().to_string(),
+        steps.push(smoke_step(
+            "source-verifier",
+            "bash scripts/verify.sh",
+            || run_shell_command(root, "bash", &["scripts/verify.sh"]),
         ));
     }
 
-    Ok(InstallSmokeReportV1::new(steps))
+    Ok(steps)
 }
 
 fn smoke_step(
@@ -780,7 +813,7 @@ fn release_surfaces() -> Vec<ReleaseSurfaceV1> {
         ReleaseSurfaceV1::new(
             "cli:package",
             ReleaseSurfaceStateV1::Supported,
-            "package readiness blocks on false scaffold claims and failed smoke steps",
+            "package readiness blocks without clean-install evidence; source smoke is separate",
         )
         .with_command("aidens package readiness"),
     ];
