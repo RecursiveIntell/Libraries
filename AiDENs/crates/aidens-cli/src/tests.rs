@@ -91,13 +91,20 @@ fn profile_commands_report_truthful_surface_statuses() {
 
     assert!(list.contains("chat-only\tsupported"));
     assert!(list.contains("coding-agent\tsupported"));
-    assert!(list.contains("memory-agent\tpartial/proof-only"));
-    assert!(list.contains("autonomous-daemon\tpartial/safe-mode"));
-    assert!(list.contains("research-workbench\tdeferred/example-only"));
+    assert!(list.contains("memory-agent\tstarter-local"));
+    assert!(list.contains("autonomous-daemon\tstarter-local"));
+    assert!(list.contains("research-workbench\tstarter-local"));
+    assert!(list.contains("desktop-assistant\tstarter-local"));
 
     let research = profile_explain("research-workbench").unwrap();
-    assert!(research.contains("Status: deferred/example-only"));
-    assert!(research.contains("not a complete product surface"));
+    assert!(research.contains("Status: starter-local"));
+    assert!(research.contains("no built-in web search"));
+
+    let daemon = profile_explain("daemon").unwrap();
+    assert!(daemon.contains("no unattended worker"));
+
+    let memory = profile_explain("memory").unwrap();
+    assert!(memory.contains("generic runs do not inject persistent memory"));
 }
 
 #[test]
@@ -171,7 +178,8 @@ fn doctor_reports_provider_capability_matrix_without_cloud_or_native_overclaims(
         .unwrap()
         .contains(&serde_json::json!("support-tier-buckets-emitted")));
     let support_tiers = &raw_report["operator_support_tiers"];
-    assert!(support_tiers["scaffold"]
+    assert!(support_tiers["scaffold"].as_array().unwrap().is_empty());
+    assert!(support_tiers["partial"]
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("crate:aidens-profile-research")));
@@ -362,7 +370,7 @@ model = "gpt-test"
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("provider-matrix:openai")));
-    assert!(raw_report["operator_support_tiers"]["scaffold"]
+    assert!(raw_report["operator_support_tiers"]["partial"]
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("crate:aidens-profile-daemon")));
@@ -370,7 +378,7 @@ model = "gpt-test"
 }
 
 #[test]
-fn package_readiness_blocks_scaffold_completion_claims() {
+fn package_readiness_flags_starter_overclaims() {
     let root = temp_root();
     std::fs::create_dir_all(root.join("examples")).unwrap();
     std::fs::write(
@@ -401,23 +409,65 @@ enabled_bundles = ["safe-coding"]
     )
     .unwrap();
 
+    let missing = package_command(PackageCommand::SourceSmoke {
+        root: root.display().to_string(),
+        config: "missing.toml".into(),
+        include_verify: false,
+    })
+    .unwrap_err();
+    assert!(missing
+        .to_string()
+        .contains("source smoke requires a valid config"));
+
+    let source_output = package_command(PackageCommand::SourceSmoke {
+        root: root.display().to_string(),
+        config: "examples/aidens.mock.toml".into(),
+        include_verify: false,
+    })
+    .unwrap();
+    let source: serde_json::Value = serde_json::from_str(&source_output).unwrap();
+    assert_eq!(source["scope"], "source-scaffold-and-config-inspection");
+    assert_eq!(source["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(source["passed"], true);
+    assert_eq!(source["source_verifier_requested"], false);
+    assert_eq!(source["clean_install"], "not-run");
+
     let report = release_readiness_report(&root, "examples/aidens.mock.toml", false).unwrap();
     assert!(report.blocks_release());
-    assert_eq!(report.public_doc_findings.len(), 1);
-    assert_eq!(
-        report.public_doc_findings[0].surface_id,
-        "crate:aidens-profile-research"
-    );
-
-    let error = package_command(PackageCommand::Readiness {
+    assert!(!report.install_smoke.passed);
+    for expected in ["source-verifier-not-requested", "clean-install-not-run"] {
+        assert!(report.install_smoke.steps.iter().any(|step| {
+            !step.passed && step.reason_codes.iter().any(|reason| reason == expected)
+        }));
+    }
+    let install_error = package_command(PackageCommand::InstallSmoke {
         root: root.display().to_string(),
         config: "examples/aidens.mock.toml".into(),
         include_verify: false,
     })
     .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("public-doc-claims-scaffold-complete"));
+    assert!(install_error.to_string().contains("clean-install-not-run"));
+
+    let missing_verifier = package_command(PackageCommand::SourceSmoke {
+        root: root.display().to_string(),
+        config: "examples/aidens.mock.toml".into(),
+        include_verify: true,
+    })
+    .unwrap_err();
+    let failed_source: serde_json::Value =
+        serde_json::from_str(&missing_verifier.to_string()).unwrap();
+    assert_eq!(failed_source["passed"], false);
+    assert!(failed_source["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|step| step["step"] == "source-verifier" && step["passed"] == false));
+    assert_eq!(report.public_doc_findings.len(), 1);
+    assert!(report.surfaces.iter().any(|surface| {
+        surface.surface_id == "crate:aidens-profile-research"
+            && surface.state == ReleaseSurfaceStateV1::Partial
+            && surface.reason.contains("no built-in web search")
+    }));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -432,14 +482,10 @@ fn package_examples_manifest_covers_public_profiles_honestly() {
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("examples/aidens.memory.toml")));
-    assert!(raw_manifest["operator_support_tiers"]["scaffold"]
+    assert!(raw_manifest["operator_support_tiers"]["partial"]
         .as_array()
         .unwrap()
-        .iter()
-        .any(|value| value
-            .as_str()
-            .unwrap_or_default()
-            .contains("aidens-profile-research")));
+        .contains(&serde_json::json!("examples/aidens.desktop.toml")));
 
     let manifest: ExampleAppManifestV1 = serde_json::from_value(raw_manifest).unwrap();
 
@@ -449,13 +495,11 @@ fn package_examples_manifest_covers_public_profiles_honestly() {
         "memory-agent",
         "autonomous-daemon",
         "research-workbench",
+        "desktop-assistant",
     ] {
         assert!(manifest.covers_profile(profile), "missing {profile}");
     }
-    assert!(manifest
-        .unsupported_advanced_features
-        .iter()
-        .any(|feature| feature.contains("aidens-profile-research")));
+    assert!(manifest.unsupported_advanced_features.is_empty());
     assert!(manifest.examples.iter().any(|example| {
         example.path == "examples/aidens.memory.toml"
             && example.status == ReleaseSurfaceStateV1::Partial
@@ -501,7 +545,7 @@ fn package_completion_audit_reports_deferred_horizon_without_healthy_claims() {
         aidens_contracts::CompletionAuditStateV1::Complete
     );
     assert!(report
-        .deferred_surfaces
+        .partial_surfaces
         .iter()
         .any(|surface| surface == "crate:aidens-profile-daemon"));
     assert!(report.known_limitations.current);
@@ -1045,6 +1089,30 @@ fn new_app_scaffold_contains_safe_config_and_tests() {
         .join("my-agent")
         .join("canonical-receipts.ndjson")
         .exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scaffold_path_requires_a_source_crate_and_produces_valid_toml() {
+    let root = temp_root();
+    let source = root.join("aidens source");
+    assert!(validate_aidens_crate_root(&source).is_err());
+    assert!(validate_aidens_crate_root(Path::new("relative/aidens")).is_err());
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::write(source.join("src/lib.rs"), "// fixture\n").unwrap();
+    let manifest = source.join("Cargo.toml");
+    std::fs::write(&manifest, "[package]\nname = \"other\"\n").unwrap();
+    assert!(validate_aidens_crate_root(&source).is_err());
+    std::fs::write(&manifest, "[package]\nname = \"aidens\"\n").unwrap();
+    assert!(validate_aidens_crate_root(&source).is_ok());
+
+    let path_with_escapes = Path::new(r#"C:\source with spaces\a"b\aidens"#);
+    let cargo_toml = render_cargo_toml("my-agent", path_with_escapes).unwrap();
+    let parsed: toml::Value = toml::from_str(&cargo_toml).unwrap();
+    assert_eq!(
+        parsed["dependencies"]["aidens"]["path"].as_str(),
+        path_with_escapes.to_str()
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

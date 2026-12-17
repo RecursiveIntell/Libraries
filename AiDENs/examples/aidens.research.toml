@@ -8,6 +8,10 @@ kind = "mock"
 model = "mock-research"
 mock_response = "mock research response from AiDENs"
 
+[tools]
+sandbox_root = "."
+enabled_bundles = ["repo-read", "repo-list", "file-stat", "repo-search"]
+
 [receipts]
 store_root = "target/aidens-receipts/aidens-example-research"
 

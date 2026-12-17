@@ -36,8 +36,7 @@ use aidens_tool_kit::{
 use anyhow::anyhow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod execution;
 mod finalization;
@@ -713,6 +712,10 @@ impl AiDENsRunner {
         AiDENsRunnerBuilder::default()
     }
 
+    /// Runs a turn within the active Tokio runtime's time driver.
+    ///
+    /// The provider wait is cooperative; an already-running external action
+    /// is not guaranteed to stop when the deadline expires.
     pub async fn run(&self, input: AiDENsRunInput) -> anyhow::Result<AiDENsRunOutput> {
         self.run_with_tool_policy(input, ToolExposurePolicyV1::coding_agent_default())
             .await
@@ -841,11 +844,18 @@ impl TurnExecutorV1 {
             .await
     }
 
+    /// Executes using a Tokio runtime built with time enabled.
+    ///
+    /// The deadline bounds cooperative provider waits and admission of new
+    /// tools. It does not preempt an in-flight external operation.
     pub async fn execute_with_tool_policy(
         &self,
         input: AiDENsRunInput,
         mut tool_policy: ToolExposurePolicyV1,
     ) -> anyhow::Result<AiDENsRunOutput> {
+        let started_at = Instant::now();
+        let turn_limit = Duration::from_millis(self.budget.max_turn_millis);
+        let remaining_time = || turn_limit.saturating_sub(started_at.elapsed());
         let ctx = AidensRunContextV1::new(&self.app_id);
         let provider_route = route_receipt(
             self.provider.provider_kind(),
@@ -931,16 +941,14 @@ impl TurnExecutorV1 {
         let mut tool_calls_so_far = 0u32;
         let mut retries = 0u32;
         let mut seen_tool_calls = BTreeSet::<String>::new();
-        let started_at = Instant::now();
         let exposed_tool_ids = tool_exposure
             .exposed_tool_ids
             .iter()
             .cloned()
             .collect::<BTreeSet<_>>();
 
-        loop {
-            let elapsed = elapsed_millis(started_at);
-            if self.budget.deadline_exceeded(elapsed) {
+        macro_rules! stop_for_deadline {
+            () => {
                 return self.finish_budget_exhausted(BudgetStopInput {
                     ctx,
                     run_receipt,
@@ -948,10 +956,16 @@ impl TurnExecutorV1 {
                     tool_exposure,
                     attempted_tool_calls: tool_calls_so_far,
                     retries,
-                    elapsed_millis: elapsed,
+                    elapsed_millis: elapsed_millis(started_at),
                     reason: "turn-deadline-exceeded".into(),
                     agency_policy_reports,
-                });
+                })
+            };
+        }
+
+        loop {
+            if remaining_time().is_zero() {
+                stop_for_deadline!();
             }
 
             let request = match completion_request(
@@ -995,7 +1009,16 @@ impl TurnExecutorV1 {
                     return Err(error);
                 }
             };
-            let completion = match self.provider.complete(request).await {
+            let remaining = remaining_time();
+            if remaining.is_zero() {
+                stop_for_deadline!();
+            }
+            let response = tokio::time::timeout(remaining, self.provider.complete(request)).await;
+            let completion_result = match response {
+                Ok(result) if !remaining_time().is_zero() => result,
+                _ => stop_for_deadline!(),
+            };
+            let completion = match completion_result {
                 Ok(completion) => completion,
                 Err(error) if self.budget.allows_retry(retries) => {
                     retries += 1;
@@ -1108,6 +1131,9 @@ impl TurnExecutorV1 {
                 let final_text = final_text_after_agency_gate(&completion.text, &agency_report);
                 let agency_outcome = agency_report.outcome;
                 agency_policy_reports.push(agency_report);
+                if remaining_time().is_zero() {
+                    stop_for_deadline!();
+                }
 
                 if !agency_outcome.allows_direct_output() {
                     let reason_codes = vec![format!(
@@ -1295,6 +1321,9 @@ impl TurnExecutorV1 {
                     });
                 }
 
+                if remaining_time().is_zero() {
+                    stop_for_deadline!();
+                }
                 let dispatcher = ToolDispatcher::new(self.tools.clone())
                     .with_permit_policy(self.permit_policy.clone());
                 let invocation = match dispatcher
@@ -1340,6 +1369,9 @@ impl TurnExecutorV1 {
                     .push(invocation.clone());
                 tool_results.push(result.clone());
                 tool_calls_so_far += 1;
+                if remaining_time().is_zero() {
+                    stop_for_deadline!();
+                }
 
                 if result.succeeded {
                     let tool_output = result.output_text();
@@ -1692,7 +1724,7 @@ impl TurnExecutorV1 {
         turn_receipt.record_budget_exhaustion(&budget_receipt);
         turn_receipt.record_stop_rule(&stop_rule);
         let completed_turn = turn_receipt.complete(TurnFinalStateV1::BudgetExhausted);
-        let control_records = self.failure_control_records(
+        let mut control_records = self.failure_control_records(
             &ctx,
             "budget-exhaustion",
             std::slice::from_ref(&reason),
@@ -1700,6 +1732,7 @@ impl TurnExecutorV1 {
                 "budget_exhaustion": budget_receipt.clone(),
             }),
         )?;
+        control_records.extend(self.agency_policy_records(&agency_policy_reports)?);
         run_receipt.budget_exhaustion_receipts.push(budget_receipt);
         run_receipt.stop_rule_receipts.push(stop_rule);
         run_receipt.turn_receipts.push(completed_turn.clone());
