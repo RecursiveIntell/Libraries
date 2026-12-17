@@ -2,15 +2,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-// Internal microkernel convenience aliases.
-// These are NOT canonical artifact identity types. At the adapter boundary
-// (aidens-boundary-kit canonical_boundary module), DigestHex values are
-// wrapped in DisplayDigestV1::from_hex() for receipt emission.
-pub type DigestHex = String;
-// Internal path representation — JSON Pointer-like strings used only inside
-// the microkernel. At the adapter boundary these are converted to plain
-// String for aidens-contracts receipt fields (which use String for paths).
-pub type JsonPointerLikePath = String;
+// Digests use the stack's canonical `ContentDigest` (BLAKE3, hex). Paths are
+// JSON Pointer strings (RFC 6901), kept as plain `String` to match the
+// aidens-contracts receipt fields; no canonical pointer type exists yet.
+pub use stack_ids::ContentDigest;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum BoundaryLanguage {
@@ -97,7 +92,7 @@ pub struct BoundaryCompilerProfileV1 {
     pub repair_policy: RepairPolicy,
     pub resource_ceilings: ResourceCeilingsV1,
     pub trust_boundary: TrustBoundary,
-    pub treatment_critical_paths: Vec<JsonPointerLikePath>,
+    pub treatment_critical_paths: Vec<String>,
     pub allowed_degradation: Vec<String>,
     /// P31 minimal schema subset: top-level field allowlist.
     pub allowed_top_level_fields: Option<BTreeSet<String>>,
@@ -150,16 +145,16 @@ pub enum BoundaryErrorKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BoundaryErrorRecordV1 {
     pub kind: BoundaryErrorKind,
-    pub path: Option<JsonPointerLikePath>,
+    pub path: Option<String>,
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ParseReceiptV1 {
     pub receipt_id: String,
-    pub raw_digest: DigestHex,
-    pub parsed_digest: Option<DigestHex>,
-    pub canonical_digest: Option<DigestHex>,
+    pub raw_digest: ContentDigest,
+    pub parsed_digest: Option<ContentDigest>,
+    pub canonical_digest: Option<ContentDigest>,
     pub parser: String,
     pub dialect: String,
     pub status: ParseStatus,
@@ -187,9 +182,9 @@ pub enum TreatmentIntegrityDecision {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TreatmentDifferenceV1 {
-    pub path: JsonPointerLikePath,
-    pub before_digest: Option<DigestHex>,
-    pub after_digest: Option<DigestHex>,
+    pub path: String,
+    pub before_digest: Option<ContentDigest>,
+    pub after_digest: Option<ContentDigest>,
     pub description: String,
 }
 
@@ -197,9 +192,9 @@ pub struct TreatmentDifferenceV1 {
 pub struct RepairReceiptV1 {
     pub receipt_id: String,
     pub repair_operator: String,
-    pub before_digest: DigestHex,
-    pub after_digest: DigestHex,
-    pub changed_paths: Vec<JsonPointerLikePath>,
+    pub before_digest: ContentDigest,
+    pub after_digest: ContentDigest,
+    pub changed_paths: Vec<String>,
     pub rationale: String,
     pub semantic_impact: SemanticImpact,
     pub allowed_changes: Vec<String>,
@@ -210,9 +205,9 @@ pub struct RepairReceiptV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TreatmentIntegrityReceiptV1 {
     pub receipt_id: String,
-    pub treatment_critical_paths: Vec<JsonPointerLikePath>,
-    pub before_hashes: BTreeMap<String, Option<DigestHex>>,
-    pub after_hashes: BTreeMap<String, Option<DigestHex>>,
+    pub treatment_critical_paths: Vec<String>,
+    pub before_hashes: BTreeMap<String, Option<ContentDigest>>,
+    pub after_hashes: BTreeMap<String, Option<ContentDigest>>,
     pub differences: Vec<TreatmentDifferenceV1>,
     pub decision: TreatmentIntegrityDecision,
     pub waiver: Option<String>,
@@ -231,8 +226,8 @@ pub struct BoundaryCompileResultV1 {
     pub decision: BoundaryDecisionV1,
     pub value: Option<serde_json::Value>,
     pub canonical_bytes: Option<Vec<u8>>,
-    pub raw_digest: DigestHex,
-    pub canonical_digest: Option<DigestHex>,
+    pub raw_digest: ContentDigest,
+    pub canonical_digest: Option<ContentDigest>,
     pub parse_receipt: ParseReceiptV1,
     pub repair_receipt: Option<RepairReceiptV1>,
     pub treatment_integrity_receipt: Option<TreatmentIntegrityReceiptV1>,

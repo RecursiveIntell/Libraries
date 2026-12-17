@@ -1,5 +1,5 @@
 use crate::canonical::canonicalize_stable_sorted_json;
-use crate::digest::sha256_digest_hex;
+use crate::digest::content_digest;
 use crate::strict_json::StrictJsonValue;
 use crate::treatment::{treatment_receipt_for_paths, treatment_receipt_for_unparsed_boundary};
 use crate::types::*;
@@ -9,9 +9,9 @@ pub fn compile_json_boundary(
     profile: &BoundaryCompilerProfileV1,
     raw: &[u8],
     schema: Option<&serde_json::Value>,
-    treatment_critical_paths: &[JsonPointerLikePath],
+    treatment_critical_paths: &[String],
 ) -> BoundaryCompileResultV1 {
-    let raw_digest = sha256_digest_hex(raw);
+    let raw_digest = content_digest(raw);
     let mut errors = Vec::new();
     let mut ambiguity_detected = false;
     let mut resource_ceiling_triggered = None;
@@ -221,12 +221,12 @@ pub fn compile_json_boundary(
             );
         }
     };
-    let canonical_digest = sha256_digest_hex(&canonical_bytes);
+    let canonical_digest = content_digest(&canonical_bytes);
     let value = strict_value.to_json_value();
     let parsed_digest = canonical_digest.clone();
 
     let parse_receipt = ParseReceiptV1 {
-        receipt_id: format!("parse:{}", raw_digest.trim_start_matches("sha256:")),
+        receipt_id: format!("parse:{}", raw_digest.hex()),
         raw_digest: raw_digest.clone(),
         parsed_digest: Some(parsed_digest),
         canonical_digest: Some(canonical_digest.clone()),
@@ -333,8 +333,8 @@ fn matches_expected_type(value: &StrictJsonValue, expected: &ExpectedJsonType) -
 
 fn selected_treatment_paths(
     profile: &BoundaryCompilerProfileV1,
-    treatment_critical_paths: &[JsonPointerLikePath],
-) -> Vec<JsonPointerLikePath> {
+    treatment_critical_paths: &[String],
+) -> Vec<String> {
     if treatment_critical_paths.is_empty() {
         profile.treatment_critical_paths.clone()
     } else {
@@ -344,12 +344,12 @@ fn selected_treatment_paths(
 
 fn rejected_result_with_treatment(
     profile: &BoundaryCompilerProfileV1,
-    raw_digest: DigestHex,
+    raw_digest: ContentDigest,
     errors: Vec<BoundaryErrorRecordV1>,
     metadata: TerminalMetadata,
 ) -> BoundaryCompileResultV1 {
     let parse_receipt = ParseReceiptV1 {
-        receipt_id: format!("parse:{}", raw_digest.trim_start_matches("sha256:")),
+        receipt_id: format!("parse:{}", raw_digest.hex()),
         raw_digest: raw_digest.clone(),
         parsed_digest: metadata.parsed_digest,
         canonical_digest: metadata.canonical_digest,
@@ -375,12 +375,12 @@ fn rejected_result_with_treatment(
 
 fn quarantine_result(
     profile: &BoundaryCompilerProfileV1,
-    raw_digest: DigestHex,
+    raw_digest: ContentDigest,
     errors: Vec<BoundaryErrorRecordV1>,
     metadata: TerminalMetadata,
 ) -> BoundaryCompileResultV1 {
     let parse_receipt = ParseReceiptV1 {
-        receipt_id: format!("parse:{}", raw_digest.trim_start_matches("sha256:")),
+        receipt_id: format!("parse:{}", raw_digest.hex()),
         raw_digest: raw_digest.clone(),
         parsed_digest: metadata.parsed_digest,
         canonical_digest: metadata.canonical_digest,
@@ -406,7 +406,7 @@ fn quarantine_result(
 
 fn terminal_post_parse_result(
     profile: &BoundaryCompilerProfileV1,
-    raw_digest: &DigestHex,
+    raw_digest: &ContentDigest,
     strict_value: &StrictJsonValue,
     mut errors: Vec<BoundaryErrorRecordV1>,
     ambiguity_detected: bool,
@@ -417,7 +417,7 @@ fn terminal_post_parse_result(
 
     let (parsed_digest, canonical_digest) = match canonicalize_stable_sorted_json(strict_value) {
         Ok(bytes) => {
-            let digest = sha256_digest_hex(&bytes);
+            let digest = content_digest(&bytes);
             (Some(digest.clone()), Some(digest))
         }
         Err(err) => {
@@ -520,8 +520,8 @@ struct TerminalMetadata {
     ambiguity_detected: bool,
     resource_ceiling_triggered: Option<String>,
     treatment_integrity_receipt: Option<TreatmentIntegrityReceiptV1>,
-    parsed_digest: Option<DigestHex>,
-    canonical_digest: Option<DigestHex>,
+    parsed_digest: Option<ContentDigest>,
+    canonical_digest: Option<ContentDigest>,
 }
 
 fn should_quarantine_unknown_fields(
