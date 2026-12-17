@@ -36,8 +36,7 @@ use aidens_tool_kit::{
 use anyhow::anyhow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod execution;
 mod finalization;
@@ -713,6 +712,10 @@ impl AiDENsRunner {
         AiDENsRunnerBuilder::default()
     }
 
+    /// Runs a turn within the active Tokio runtime's time driver.
+    ///
+    /// The provider wait is cooperative; an already-running external action
+    /// is not guaranteed to stop when the deadline expires.
     pub async fn run(&self, input: AiDENsRunInput) -> anyhow::Result<AiDENsRunOutput> {
         self.run_with_tool_policy(input, ToolExposurePolicyV1::coding_agent_default())
             .await
@@ -841,6 +844,10 @@ impl TurnExecutorV1 {
             .await
     }
 
+    /// Executes using a Tokio runtime built with time enabled.
+    ///
+    /// The deadline bounds cooperative provider waits and admission of new
+    /// tools. It does not preempt an in-flight external operation.
     pub async fn execute_with_tool_policy(
         &self,
         input: AiDENsRunInput,
@@ -1121,12 +1128,12 @@ impl TurnExecutorV1 {
                         .iter()
                         .map(|reason| format!("agency-policy:{reason}")),
                 );
-                if remaining_time().is_zero() {
-                    stop_for_deadline!();
-                }
                 let final_text = final_text_after_agency_gate(&completion.text, &agency_report);
                 let agency_outcome = agency_report.outcome;
                 agency_policy_reports.push(agency_report);
+                if remaining_time().is_zero() {
+                    stop_for_deadline!();
+                }
 
                 if !agency_outcome.allows_direct_output() {
                     let reason_codes = vec![format!(
@@ -1717,7 +1724,7 @@ impl TurnExecutorV1 {
         turn_receipt.record_budget_exhaustion(&budget_receipt);
         turn_receipt.record_stop_rule(&stop_rule);
         let completed_turn = turn_receipt.complete(TurnFinalStateV1::BudgetExhausted);
-        let control_records = self.failure_control_records(
+        let mut control_records = self.failure_control_records(
             &ctx,
             "budget-exhaustion",
             std::slice::from_ref(&reason),
@@ -1725,6 +1732,7 @@ impl TurnExecutorV1 {
                 "budget_exhaustion": budget_receipt.clone(),
             }),
         )?;
+        control_records.extend(self.agency_policy_records(&agency_policy_reports)?);
         run_receipt.budget_exhaustion_receipts.push(budget_receipt);
         run_receipt.stop_rule_receipts.push(stop_rule);
         run_receipt.turn_receipts.push(completed_turn.clone());

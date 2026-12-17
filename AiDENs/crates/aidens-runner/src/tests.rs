@@ -1315,6 +1315,7 @@ async fn p26_plan_act_verify_loop_coding_toolchain_applies_with_scoped_permit() 
 
 struct TestDeadlineProvider {
     late_ready: bool,
+    polled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -1335,11 +1336,12 @@ impl AiDENsProvider for TestDeadlineProvider {
         &self,
         _request: AiDENsCompletionRequestV1,
     ) -> anyhow::Result<AiDENsCompletionResponseV1> {
+        self.polled.store(true, std::sync::atomic::Ordering::Relaxed);
         if !self.late_ready {
             return std::future::pending().await;
         }
         // A single non-yielding poll can return Ready after the timer expires.
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(700));
         Ok(AiDENsCompletionResponseV1 {
             text: "This late result must not escape".into(),
             provider_kind: "mock".into(),
@@ -1350,13 +1352,17 @@ impl AiDENsProvider for TestDeadlineProvider {
 
 async fn assert_provider_deadline_is_receipted(late_ready: bool) {
     let ledger = RunReportLedger::default();
+    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let runner = AiDENsRunner::builder()
-        .provider(Arc::new(TestDeadlineProvider { late_ready }))
+        .provider(Arc::new(TestDeadlineProvider {
+            late_ready,
+            polled: polled.clone(),
+        }))
         .run_reports(ledger.clone())
         .budget(BudgetV1 {
             max_tool_calls: 2,
             max_retries: 2,
-            max_turn_millis: 100,
+            max_turn_millis: 500,
         })
         .build()
         .unwrap();
@@ -1368,6 +1374,7 @@ async fn assert_provider_deadline_is_receipted(late_ready: bool) {
     .expect("runner failed to terminate")
     .unwrap();
 
+    assert!(polled.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(
         output.turn_receipt.final_state,
         TurnFinalStateV1::BudgetExhausted
