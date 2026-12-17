@@ -69,15 +69,14 @@ pub(crate) fn scaffold_project_inner(
         "src/main.rs".to_string(),
         "tests/smoke.rs".to_string(),
     ];
+    let aidens_source = workspace_aidens_crate_path()?;
+    let cargo_toml = render_cargo_toml(&package_name, &aidens_source)?;
     let payloads = vec![
         (
             "aidens-scaffold-manifest.json",
             render_scaffold_manifest(profile, &package_name, &files)?,
         ),
-        (
-            "Cargo.toml",
-            render_cargo_toml(&package_name, &workspace_aidens_crate_path()?),
-        ),
+        ("Cargo.toml", cargo_toml),
         ("aidens.toml", cfg.to_toml_string()?),
         ("README.md", render_generated_readme(&package_name)),
         ("AGENT.md", render_generated_agent_doc(&package_name)),
@@ -247,18 +246,51 @@ pub(crate) fn sanitize_package_name(name: &str) -> Result<String> {
 }
 
 pub(crate) fn workspace_aidens_crate_path() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("AIDENS_SOURCE_DIR") {
+        let path = PathBuf::from(path);
+        validate_aidens_crate_root(&path).context("invalid AIDENS_SOURCE_DIR")?;
+        return Ok(path);
+    }
+
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.ancestors().nth(2).ok_or_else(|| {
-        anyhow!(
-            "cannot locate the AiDENs workspace root above {}",
-            manifest_dir.display()
-        )
+    let path = manifest_dir
+        .parent()
+        .ok_or_else(|| anyhow!("cannot locate the AiDENs crate next to aidens-cli"))?
+        .join("aidens");
+    validate_aidens_crate_root(&path).with_context(|| {
+        "scaffolding requires an AiDENs source checkout; set AIDENS_SOURCE_DIR to the absolute \
+         path of its AiDENs/crates/aidens directory"
     })?;
-    Ok(workspace_root.join("crates").join("aidens"))
+    Ok(path)
 }
 
-pub(crate) fn render_cargo_toml(package_name: &str, aidens_path: &Path) -> String {
-    format!(
+pub(crate) fn validate_aidens_crate_root(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("AiDENs source path must be absolute: {}", path.display());
+    }
+    let manifest = path.join("Cargo.toml");
+    let manifest_text = std::fs::read_to_string(&manifest)
+        .with_context(|| format!("could not read AiDENs source manifest {}", manifest.display()))?;
+    let metadata: toml::Value = toml::from_str(&manifest_text)
+        .with_context(|| format!("invalid AiDENs source manifest {}", manifest.display()))?;
+    if metadata
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        != Some("aidens")
+        || !path.join("src/lib.rs").is_file()
+    {
+        bail!("not an AiDENs source crate: {}", path.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn render_cargo_toml(package_name: &str, aidens_path: &Path) -> Result<String> {
+    let path = aidens_path
+        .to_str()
+        .ok_or_else(|| anyhow!("AiDENs source path is not UTF-8"))?;
+    let path_value = toml::Value::String(path.to_owned());
+    Ok(format!(
         r#"[package]
 name = "{package_name}"
 version = "0.1.0"
@@ -267,12 +299,11 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-aidens = {{ path = "{}" }}
+aidens = {{ path = {path_value} }}
 anyhow = "1"
 tokio = {{ version = "1", features = ["rt-multi-thread", "macros"] }}
-"#,
-        aidens_path.display()
-    )
+"#
+    ))
 }
 
 pub(crate) fn render_main_rs() -> String {
@@ -350,6 +381,10 @@ pub(crate) fn render_generated_readme(package_name: &str) -> String {
         r#"# {package_name}
 
 This generated AiDENs coding-agent scaffold runs with an explicit mock fixture by default.
+
+The generated Cargo dependency points to an AiDENs source checkout. Keep that checkout
+available, or regenerate with AIDENS_SOURCE_DIR set to the absolute path of its
+AiDENs/crates/aidens directory. A standalone install is not required for this source-mode flow.
 
 It can read this README through the configured repository-read tool and writes receipts under `target/aidens-receipts/{package_name}`.
 

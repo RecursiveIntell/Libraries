@@ -206,6 +206,7 @@ pub enum Command {
     InspectRun {
         dir: String,
     },
+    /// Create a source-based scaffold. Set AIDENS_SOURCE_DIR when your checkout moved.
     New {
         profile: String,
         destination: String,
@@ -618,6 +619,16 @@ pub enum PackageCommand {
         #[arg(long, default_value = ".")]
         root: String,
     },
+    /// Exercise checkout scaffolding and an example config without claiming installation.
+    SourceSmoke {
+        #[arg(long, default_value = ".")]
+        root: String,
+        #[arg(long, default_value = "examples/aidens.mock.toml")]
+        config: String,
+        #[arg(long)]
+        include_verify: bool,
+    },
+    /// Report install evidence, failing closed when a clean install has not run.
     InstallSmoke {
         #[arg(long, default_value = ".")]
         root: String,

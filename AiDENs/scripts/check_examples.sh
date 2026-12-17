@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cargo run -q -p aidens-cli -- package examples --root . >/dev/null
-cargo run -q -p aidens-cli -- package readiness --root . --config examples/aidens.mock.toml >/dev/null
+cargo run -q -p aidens-cli -- package source-smoke --root . --config examples/aidens.mock.toml >/dev/null
 profiles="$(cargo run -q -p aidens-cli -- profile list)"
 for profile in chat-only coding-agent memory-agent autonomous-daemon research-workbench
 do
