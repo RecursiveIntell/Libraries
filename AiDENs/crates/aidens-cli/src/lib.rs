@@ -73,22 +73,28 @@ const TEST_AGENT_MOCK_RESPONSE_DELIMITER: &str = "\n---aidens-next-response---\n
 const TEST_AGENT_SEEDED_README: &str =
     "AiDENs canonical test agent fixture\nstatus: executable vertical slice\n";
 
-const SCAFFOLD_ONLY_CRATES: &[(&str, &str)] = &[
+/// Crates that exist only as scaffolds. All four starter profiles
+/// (daemon, desktop, memory, research) were filled in, so none remain.
+const SCAFFOLD_ONLY_CRATES: &[(&str, &str)] = &[];
+
+/// What each filled-in starter profile still does not claim. These are
+/// reported as partial surfaces, not as deferred scaffolds.
+const STARTER_PROFILE_LIMITS: &[(&str, &str)] = &[
     (
         "aidens-profile-daemon",
-        "deferred until daemon profile wiring",
+        "queue controls are available; no supervised unattended worker",
     ),
     (
         "aidens-profile-desktop",
-        "deferred until product surface work",
+        "no desktop UI ships; the profile is the plan a desktop shell runs under",
     ),
     (
         "aidens-profile-memory",
-        "deferred until memory profile wiring",
+        "generic runs do not inject persistent memory; canonical semantic-memory owns truth",
     ),
     (
         "aidens-profile-research",
-        "deferred until research profile wiring",
+        "no built-in web search; network sources need an explicit permit",
     ),
 ];
 
@@ -206,6 +212,7 @@ pub enum Command {
     InspectRun {
         dir: String,
     },
+    /// Create a source-based scaffold. Set AIDENS_SOURCE_DIR when your checkout moved.
     New {
         profile: String,
         destination: String,
@@ -520,6 +527,28 @@ pub enum DaemonCommand {
         #[arg(long, default_value = "read-only")]
         risk: String,
     },
+    /// Enqueue the runs of a recurring schedule that are due since `--since`.
+    Recurring {
+        #[arg(long)]
+        root: String,
+        #[arg(long, default_value = "default")]
+        name: String,
+        #[arg(long, default_value = "daemon")]
+        owner: String,
+        /// RecurringScheduleV1 as JSON or a path to a JSON file.
+        #[arg(long)]
+        schedule: String,
+        /// Exclusive start of the window, usually the last time this ran.
+        #[arg(long)]
+        since: DateTime<Utc>,
+        /// Inclusive end of the window; defaults to the current time.
+        #[arg(long)]
+        now: Option<DateTime<Utc>>,
+        #[arg(long)]
+        payload: String,
+        #[arg(long, default_value = "read-only")]
+        risk: String,
+    },
     Wake {
         #[arg(long)]
         root: String,
@@ -596,6 +625,16 @@ pub enum PackageCommand {
         #[arg(long, default_value = ".")]
         root: String,
     },
+    /// Exercise checkout scaffolding and an example config without claiming installation.
+    SourceSmoke {
+        #[arg(long, default_value = ".")]
+        root: String,
+        #[arg(long, default_value = "examples/aidens.mock.toml")]
+        config: String,
+        #[arg(long)]
+        include_verify: bool,
+    },
+    /// Report install evidence, failing closed when a clean install has not run.
     InstallSmoke {
         #[arg(long, default_value = ".")]
         root: String,
@@ -1419,6 +1458,29 @@ pub fn daemon_command(command: DaemonCommand) -> Result<String> {
                 parse_risk_class(&risk)?,
             )?;
             Ok(serde_json::to_string_pretty(&outcome)?)
+        }
+        DaemonCommand::Recurring {
+            root,
+            name,
+            owner,
+            schedule,
+            since,
+            now,
+            payload,
+            risk,
+        } => {
+            let schedule: aidens_daemon_kit::RecurringScheduleV1 =
+                serde_json::from_value(json_arg(&schedule)?)
+                    .context("--schedule is not a valid RecurringScheduleV1")?;
+            let daemon = daemon_controller(&root, &name, &owner)?;
+            let report = daemon.enqueue_due_recurring(
+                &schedule,
+                since,
+                now.unwrap_or_else(Utc::now),
+                json_arg(&payload)?,
+                parse_risk_class(&risk)?,
+            )?;
+            Ok(serde_json::to_string_pretty(&report)?)
         }
         DaemonCommand::Wake {
             root,

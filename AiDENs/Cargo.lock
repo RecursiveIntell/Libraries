@@ -20,6 +20,10 @@ dependencies = [
  "aidens-contracts",
  "aidens-kernel-kit",
  "aidens-profile-coding",
+ "aidens-profile-daemon",
+ "aidens-profile-desktop",
+ "aidens-profile-memory",
+ "aidens-profile-research",
  "aidens-runner",
  "serde",
  "thiserror",
@@ -42,6 +46,11 @@ dependencies = [
  "aidens-config",
  "aidens-contracts",
  "aidens-plan-kit",
+ "aidens-profile-coding",
+ "aidens-profile-daemon",
+ "aidens-profile-desktop",
+ "aidens-profile-memory",
+ "aidens-profile-research",
  "aidens-provider-kit",
  "aidens-receipts",
  "aidens-runner",
@@ -289,6 +298,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "aidens-profile-daemon"
+version = "0.2.0"
+dependencies = [
+ "aidens-contracts",
+]
+
+[[package]]
+name = "aidens-profile-desktop"
+version = "0.2.0"
+dependencies = [
+ "aidens-contracts",
+]
+
+[[package]]
+name = "aidens-profile-memory"
+version = "0.2.0"
+dependencies = [
+ "aidens-contracts",
+]
+
+[[package]]
+name = "aidens-profile-research"
+version = "0.2.0"
+dependencies = [
+ "aidens-contracts",
+]
+
+[[package]]
 name = "aidens-provider-kit"
 version = "0.1.0"
 dependencies = [
@@ -356,6 +393,7 @@ dependencies = [
  "aidens-receipts",
  "aidens-tool-kit",
  "anyhow",
+ "async-trait",
  "boundary-compiler-core",
  "serde",
  "serde_json",

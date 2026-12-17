@@ -39,9 +39,18 @@ cargo run -p aidens-cli -- provider-check --config examples/aidens.mock.toml
 cargo run -p aidens-cli -- tools inspect --config examples/aidens.mock.toml
 cargo run -p aidens-cli -- run --config examples/aidens.mock.toml hello
 cargo run -p aidens-cli -- receipts list --config examples/aidens.mock.toml
-cargo run -p aidens-cli -- package readiness --root . --config examples/aidens.mock.toml
+cargo run -p aidens-cli -- package source-smoke --root . --config examples/aidens.mock.toml
 bash scripts/check_examples.sh
 ```
+
+`package source-smoke` checks scaffold generation and a checkout example. It does
+not establish a clean install. `package install-smoke` and `package readiness`
+remain non-passing until a distribution artifact and its generated app have
+been verified in a clean consumer environment.
+
+The scaffold command uses an available AiDENs source checkout. If you moved the
+CLI or the checkout, set `AIDENS_SOURCE_DIR` to the absolute path of the checkout's
+`AiDENs/crates/aidens` directory before generating the app.
 
 ## Example Truth
 

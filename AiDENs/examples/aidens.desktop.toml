@@ -1,0 +1,24 @@
+app_id = "aidens-example-desktop"
+profile_id = "desktop-assistant"
+memory_mode = "optional"
+receipt_level = "standard"
+
+[provider]
+kind = "mock"
+model = "mock-desktop"
+mock_response = "mock desktop response from AiDENs"
+
+[tools]
+sandbox_root = "."
+enabled_bundles = ["repo-read", "repo-list", "file-stat", "repo-search", "patch-propose"]
+
+[receipts]
+store_root = "target/aidens-receipts/aidens-example-desktop"
+
+[memory]
+store_root = "target/aidens-memory/aidens-example-desktop"
+
+[security]
+approval_mode = "require-side-effects"
+network_policy = "disabled"
+write_policy = "approval-required"
