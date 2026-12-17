@@ -73,22 +73,28 @@ const TEST_AGENT_MOCK_RESPONSE_DELIMITER: &str = "\n---aidens-next-response---\n
 const TEST_AGENT_SEEDED_README: &str =
     "AiDENs canonical test agent fixture\nstatus: executable vertical slice\n";
 
-const SCAFFOLD_ONLY_CRATES: &[(&str, &str)] = &[
+/// Crates that exist only as scaffolds. All four starter profiles
+/// (daemon, desktop, memory, research) were filled in, so none remain.
+const SCAFFOLD_ONLY_CRATES: &[(&str, &str)] = &[];
+
+/// What each filled-in starter profile still does not claim. These are
+/// reported as partial surfaces, not as deferred scaffolds.
+const STARTER_PROFILE_LIMITS: &[(&str, &str)] = &[
     (
         "aidens-profile-daemon",
-        "deferred until daemon profile wiring",
+        "queue controls are available; no supervised unattended worker",
     ),
     (
         "aidens-profile-desktop",
-        "deferred until product surface work",
+        "no desktop UI ships; the profile is the plan a desktop shell runs under",
     ),
     (
         "aidens-profile-memory",
-        "deferred until memory profile wiring",
+        "generic runs do not inject persistent memory; canonical semantic-memory owns truth",
     ),
     (
         "aidens-profile-research",
-        "deferred until research profile wiring",
+        "no built-in web search; network sources need an explicit permit",
     ),
 ];
 

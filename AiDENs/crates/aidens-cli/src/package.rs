@@ -503,6 +503,13 @@ fn known_limitations_register() -> KnownLimitationsRegisterV1 {
             .with_review_after_pass("post-P19-roadmap")
         })
         .collect::<Vec<_>>();
+    limitations.extend(STARTER_PROFILE_LIMITS.iter().map(|(crate_name, limit)| {
+        KnownLimitationV1::partial(
+            format!("crate:{crate_name}"),
+            format!("{crate_name} is a starter profile with a stated limit"),
+            (*limit).to_string(),
+        )
+    }));
     limitations.push(
         KnownLimitationV1::partial(
             "provider:http-api-boundaries",
@@ -724,7 +731,7 @@ fn example_status(cfg: &AiDENsConfigV1, profile_id: &str) -> ReleaseSurfaceState
     if provider_readiness_for_spec(&provider_spec_from_config(&cfg.provider)).executable {
         if matches!(
             profile_id,
-            "memory-agent" | "autonomous-daemon" | "research-workbench"
+            "memory-agent" | "autonomous-daemon" | "research-workbench" | "desktop-assistant"
         ) || cfg.provider.kind == "ollama"
         {
             ReleaseSurfaceStateV1::Partial
@@ -742,7 +749,7 @@ fn example_reason_codes(cfg: &AiDENsConfigV1, profile_id: &str) -> Vec<String> {
     let mut reasons = Vec::new();
     if matches!(
         profile_id,
-        "memory-agent" | "autonomous-daemon" | "research-workbench"
+        "memory-agent" | "autonomous-daemon" | "research-workbench" | "desktop-assistant"
     ) {
         reasons.push(format!("profile-surface-partial:{profile_id}"));
     }
@@ -794,13 +801,13 @@ fn release_surfaces() -> Vec<ReleaseSurfaceV1> {
         ReleaseSurfaceV1::new(
             "cli:memory",
             ReleaseSurfaceStateV1::Partial,
-            "memory status and runtime views exist; profile wiring remains explicit",
+            "memory status, runtime views and the memory-agent profile exist; canonical memory owns truth",
         )
         .with_command("aidens memory status --config examples/aidens.memory.toml"),
         ReleaseSurfaceV1::new(
             "cli:queue",
             ReleaseSurfaceStateV1::Partial,
-            "queue/daemon substrate exists; daemon profile packaging is deferred",
+            "queue/daemon substrate and the autonomous-daemon profile exist; broad autonomy is not claimed",
         )
         .with_command("aidens queue list --root target/aidens-daemon --name default"),
         ReleaseSurfaceV1::new(
@@ -810,6 +817,13 @@ fn release_surfaces() -> Vec<ReleaseSurfaceV1> {
         )
         .with_command("aidens package readiness"),
     ];
+    surfaces.extend(STARTER_PROFILE_LIMITS.iter().map(|(crate_name, limit)| {
+        ReleaseSurfaceV1::new(
+            format!("crate:{crate_name}"),
+            ReleaseSurfaceStateV1::Partial,
+            format!("starter profile; {limit}"),
+        )
+    }));
     surfaces.extend(SCAFFOLD_ONLY_CRATES.iter().map(|(crate_name, note)| {
         ReleaseSurfaceV1::new(
             format!("crate:{crate_name}"),
@@ -837,6 +851,10 @@ fn scan_public_docs_for_scaffold_claims(root: &Path) -> Result<Vec<PublicDocFind
             .with_context(|| format!("failed to read public doc {}", path.display()))?;
         for (index, line) in contents.lines().enumerate() {
             let lower = line.to_ascii_lowercase();
+            let starter_surface = matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("README.md" | "STATUS.md")
+            ) && path.parent() == Some(root);
             for (crate_name, _) in SCAFFOLD_ONLY_CRATES {
                 if public_doc_line_promotes_scaffold(&lower, crate_name) {
                     findings.push(PublicDocFindingV1::scaffold_claim(
@@ -845,6 +863,26 @@ fn scan_public_docs_for_scaffold_claims(root: &Path) -> Result<Vec<PublicDocFind
                         format!("crate:{crate_name}"),
                         line.trim().chars().take(240).collect::<String>(),
                     ));
+                }
+            }
+            if starter_surface {
+                for (crate_name, _) in STARTER_PROFILE_LIMITS {
+                    if lower.contains(crate_name)
+                        && [
+                            "complete for operators",
+                            "production-ready",
+                            "fully supported",
+                        ]
+                        .iter()
+                        .any(|claim| lower.contains(claim))
+                    {
+                        findings.push(PublicDocFindingV1::scaffold_claim(
+                            relative_path(root, &path)?,
+                            (index + 1) as u32,
+                            format!("crate:{crate_name}"),
+                            line.trim().chars().take(240).collect::<String>(),
+                        ));
+                    }
                 }
             }
         }

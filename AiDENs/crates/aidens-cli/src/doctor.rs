@@ -14,24 +14,20 @@ pub(crate) fn memory_truth_for_config(cfg: &AiDENsConfigV1) -> RuntimeCapability
             "memory_mode=disabled; durable memory store not configured".to_string(),
         ),
         (MemoryModeV1::Optional, Some(root)) => (
-            vec![
-                CapabilityStateV1::Configured,
-                CapabilityStateV1::Available,
-                CapabilityStateV1::Healthy,
-            ],
-            format!("memory_mode=optional; durable memory store configured; root={root}"),
+            vec![CapabilityStateV1::Configured, CapabilityStateV1::Degraded],
+            format!(
+                "memory_mode=optional; durable memory store configured but generic runs do not use it; root={root}"
+            ),
         ),
         (MemoryModeV1::Optional, None) => (
             vec![CapabilityStateV1::Configured, CapabilityStateV1::Degraded],
             "memory_mode=optional; durable memory store not configured".to_string(),
         ),
         (MemoryModeV1::Required, Some(root)) => (
-            vec![
-                CapabilityStateV1::Configured,
-                CapabilityStateV1::Available,
-                CapabilityStateV1::Healthy,
-            ],
-            format!("memory_mode=required; durable memory store configured; root={root}"),
+            vec![CapabilityStateV1::Configured, CapabilityStateV1::Degraded],
+            format!(
+                "memory_mode=required; durable memory store configured but generic runs do not use it; root={root}"
+            ),
         ),
         (MemoryModeV1::Required, None) => (
             vec![
@@ -189,6 +185,7 @@ pub(crate) fn doctor_report_for_config(
         )],
     );
     sections.insert("scaffold_surfaces".into(), scaffold_surface_truths());
+    sections.insert("starter_profiles".into(), starter_profile_truths());
 
     AiDENsDoctorReportV1::new(cfg.app_id.clone(), sections)
 }
@@ -201,6 +198,19 @@ pub(crate) fn scaffold_surface_truths() -> Vec<RuntimeCapabilityTruthV1> {
                 format!("crate:{crate_name}"),
                 vec![CapabilityStateV1::Disabled, CapabilityStateV1::Deferred],
                 Some(format!("scaffold-only; {note}")),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn starter_profile_truths() -> Vec<RuntimeCapabilityTruthV1> {
+    STARTER_PROFILE_LIMITS
+        .iter()
+        .map(|(crate_name, limit)| {
+            truth(
+                format!("crate:{crate_name}"),
+                vec![CapabilityStateV1::Available, CapabilityStateV1::Degraded],
+                Some(format!("starter profile; {limit}")),
             )
         })
         .collect()
