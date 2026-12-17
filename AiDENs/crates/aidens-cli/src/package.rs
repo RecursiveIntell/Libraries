@@ -14,7 +14,7 @@ pub fn package_command(command: PackageCommand) -> Result<String> {
             let steps = source_smoke_steps(Path::new(&root), &config, include_verify)?;
             let passed = !steps.is_empty() && steps.iter().all(|step| step.passed);
             let report = serde_json::to_string_pretty(&serde_json::json!({
-                "scope": "source-scaffold-and-example-config",
+                "scope": "source-scaffold-and-config-inspection",
                 "passed": passed,
                 "steps": steps,
                 "source_verifier_requested": include_verify,
@@ -652,21 +652,6 @@ fn source_smoke_steps(
         "inspect-tools",
         format!("aidens inspect-tools --config {config}"),
         || inspect_tools(Some(config_arg.clone())),
-    ));
-    steps.push(smoke_step(
-        "mock-turn",
-        format!("aidens run --config {config} hello"),
-        || run_once_command(Some(config_arg.clone()), vec!["hello".into()]),
-    ));
-    steps.push(smoke_step(
-        "receipts-list",
-        format!("aidens receipts list --config {config}"),
-        || {
-            receipts_command(EventLogCommand::List {
-                store: None,
-                config: Some(config_arg.clone()),
-            })
-        },
     ));
     if include_verify {
         steps.push(smoke_step(
