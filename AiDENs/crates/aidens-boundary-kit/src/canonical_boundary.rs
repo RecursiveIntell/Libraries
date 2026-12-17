@@ -12,10 +12,20 @@ use aidens_contracts::{
 };
 use boundary_compiler_core as bcc;
 
-/// Convert a bcc `DigestHex` (plain SHA-256 hex string) into the canonical
-/// `DisplayDigestV1` used by `aidens-contracts` receipts.
-fn digest_to_display(opt: Option<String>) -> Option<DisplayDigestV1> {
-    opt.map(DisplayDigestV1::from_hex)
+/// Canonicalization label for digests the boundary compiler produces.
+const BOUNDARY_COMPILER_CANONICALIZATION: &str = "boundary-compiler-stable-sorted-json";
+
+/// Convert a bcc `ContentDigest` (the stack's BLAKE3 content digest) into the
+/// display-only `DisplayDigestV1` used by `aidens-contracts` receipts.
+fn digest_to_display(opt: Option<bcc::ContentDigest>) -> Option<DisplayDigestV1> {
+    opt.map(to_display_digest)
+}
+
+fn to_display_digest(digest: bcc::ContentDigest) -> DisplayDigestV1 {
+    DisplayDigestV1::from_stack_content_digest_for_display(
+        digest,
+        BOUNDARY_COMPILER_CANONICALIZATION,
+    )
 }
 
 /// Build a bcc profile from a canonical request.
@@ -73,10 +83,10 @@ fn result_to_outcome(
             changed: true,
             repair_kind: rr.repair_operator,
             degraded: true,
-            before_raw_digest: Some(rr.before_digest.clone()),
-            after_raw_digest: Some(rr.after_digest.clone()),
-            before_display_digest: Some(DisplayDigestV1::from_hex(rr.before_digest)),
-            after_display_digest: Some(DisplayDigestV1::from_hex(rr.after_digest)),
+            before_raw_digest: Some(rr.before_digest.hex().to_string()),
+            after_raw_digest: Some(rr.after_digest.hex().to_string()),
+            before_display_digest: Some(to_display_digest(rr.before_digest)),
+            after_display_digest: Some(to_display_digest(rr.after_digest)),
             treatment_critical_fields: rr.changed_paths.clone(),
             treatment_integrity_warnings: Vec::new(),
             hard_failed: false,
