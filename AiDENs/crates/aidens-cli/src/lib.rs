@@ -520,6 +520,28 @@ pub enum DaemonCommand {
         #[arg(long, default_value = "read-only")]
         risk: String,
     },
+    /// Enqueue the runs of a recurring schedule that are due since `--since`.
+    Recurring {
+        #[arg(long)]
+        root: String,
+        #[arg(long, default_value = "default")]
+        name: String,
+        #[arg(long, default_value = "daemon")]
+        owner: String,
+        /// RecurringScheduleV1 as JSON or a path to a JSON file.
+        #[arg(long)]
+        schedule: String,
+        /// Exclusive start of the window, usually the last time this ran.
+        #[arg(long)]
+        since: DateTime<Utc>,
+        /// Inclusive end of the window; defaults to the current time.
+        #[arg(long)]
+        now: Option<DateTime<Utc>>,
+        #[arg(long)]
+        payload: String,
+        #[arg(long, default_value = "read-only")]
+        risk: String,
+    },
     Wake {
         #[arg(long)]
         root: String,
@@ -1419,6 +1441,29 @@ pub fn daemon_command(command: DaemonCommand) -> Result<String> {
                 parse_risk_class(&risk)?,
             )?;
             Ok(serde_json::to_string_pretty(&outcome)?)
+        }
+        DaemonCommand::Recurring {
+            root,
+            name,
+            owner,
+            schedule,
+            since,
+            now,
+            payload,
+            risk,
+        } => {
+            let schedule: aidens_daemon_kit::RecurringScheduleV1 =
+                serde_json::from_value(json_arg(&schedule)?)
+                    .context("--schedule is not a valid RecurringScheduleV1")?;
+            let daemon = daemon_controller(&root, &name, &owner)?;
+            let report = daemon.enqueue_due_recurring(
+                &schedule,
+                since,
+                now.unwrap_or_else(Utc::now),
+                json_arg(&payload)?,
+                parse_risk_class(&risk)?,
+            )?;
+            Ok(serde_json::to_string_pretty(&report)?)
         }
         DaemonCommand::Wake {
             root,
