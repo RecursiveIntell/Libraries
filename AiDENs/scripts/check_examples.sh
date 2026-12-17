@@ -25,7 +25,8 @@ for config in \
   examples/aidens.openai-unavailable.toml \
   examples/aidens.memory.toml \
   examples/aidens.daemon.toml \
-  examples/aidens.research.toml
+  examples/aidens.research.toml \
+  examples/aidens.desktop.toml
 do
   cargo run -q -p aidens-cli -- provider-check --config "$config" >/dev/null
 done
@@ -49,7 +50,14 @@ grep -q '"native_tool_loop": false' <<<"$ollama_provider"
 grep -q '"structured_output": false' <<<"$ollama_provider"
 
 cargo run -q -p aidens-cli -- plan validate --config examples/aidens.mock.toml >/dev/null
-cargo run -q -p aidens-cli -- plan validate --config examples/aidens.memory.toml >/dev/null
+for config in \
+  examples/aidens.memory.toml \
+  examples/aidens.daemon.toml \
+  examples/aidens.research.toml \
+  examples/aidens.desktop.toml
+do
+  cargo run -q -p aidens-cli -- plan validate --config "$config" >/dev/null
+done
 cargo run -q -p aidens-cli -- run --config examples/aidens.mock.toml hello >/dev/null
 cargo run -q -p aidens-cli -- receipts list --config examples/aidens.mock.toml >/dev/null
 

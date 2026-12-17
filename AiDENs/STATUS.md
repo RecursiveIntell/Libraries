@@ -9,9 +9,10 @@ The historical final verifier log records a failed gate; extracted replay is blo
 
 ## Crate inventory and legacy capability IDs
 
-The four scaffold-only profile IDs below are retained for doctor reports.
-Their status types now live under `aidens::profiles` and have no separate
-workspace packages.
+The four starter profiles (daemon, desktop, memory, research) are workspace
+packages again, each with a plan, a status and tests; none is scaffold-only.
+The memory plan does not inject persistent memory into generic runs. The daemon
+plan does not supervise or execute queued work. Both remain starter-local.
 
 | Crate | Status |
 |---|---|
@@ -34,10 +35,10 @@ workspace packages.
 | `aidens-permit-kit` | implemented |
 | `aidens-plan-kit` | implemented |
 | `aidens-profile-coding` | implemented |
-| `aidens-profile-daemon` | scaffold-only |
-| `aidens-profile-desktop` | scaffold-only |
-| `aidens-profile-memory` | scaffold-only |
-| `aidens-profile-research` | scaffold-only |
+| `aidens-profile-daemon` | implemented |
+| `aidens-profile-desktop` | implemented |
+| `aidens-profile-memory` | implemented |
+| `aidens-profile-research` | implemented |
 | `aidens-provider-kit` | implemented |
 | `aidens-queue-kit` | implemented |
 | `aidens-receipts` | implemented |

@@ -1,11 +1,13 @@
 //! Public umbrella crate for AiDENs.
 
-/// Profile status only. These modules do not enable runtime capabilities.
+/// Starter profiles. Each one is a plan and a status; none grants a risky
+/// capability by default.
 pub mod profiles {
-    pub mod daemon;
-    pub mod desktop;
-    pub mod memory;
-    pub mod research;
+    pub use aidens_profile_coding as coding;
+    pub use aidens_profile_daemon as daemon;
+    pub use aidens_profile_desktop as desktop;
+    pub use aidens_profile_memory as memory;
+    pub use aidens_profile_research as research;
 }
 
 pub mod prelude {
@@ -28,5 +30,9 @@ pub mod prelude {
         CanonicalKernelAdapter, CompileOutput, CompilerPolicy, ExecutionReport, OracleAssessment,
     };
     pub use aidens_profile_coding::coding_agent_plan;
+    pub use aidens_profile_daemon::autonomous_daemon_plan;
+    pub use aidens_profile_desktop::desktop_assistant_plan;
+    pub use aidens_profile_memory::memory_agent_plan;
+    pub use aidens_profile_research::research_workbench_plan;
     pub use aidens_runner::{AiDENsRunInput, AiDENsRunOutput, AiDENsRunner};
 }
