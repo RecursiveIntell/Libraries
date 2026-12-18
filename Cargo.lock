@@ -3876,8 +3876,10 @@ dependencies = [
 name = "knowledge-runtime"
 version = "0.1.0"
 dependencies = [
+ "agent-evidence-workbench",
  "bitemporal-runtime",
  "chrono",
+ "claim-ledger",
  "constraint-compiler",
  "forge-memory-bridge",
  "kernel-execution",

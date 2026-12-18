@@ -6,7 +6,7 @@
 use bitemporal_runtime::BitemporalRecord;
 use chrono::TimeZone;
 use knowledge_runtime::adapters::semantic_memory::SemanticMemoryAdapter;
-use knowledge_runtime::{KnowledgeRuntime, RuntimeConfig, Scope};
+use knowledge_runtime::{KnowledgeRuntime, RuntimeConfig, RuntimeError, Scope};
 use semantic_memory::{MemoryConfig, MemoryStore, MockEmbedder};
 
 fn rec(id: &str, valid: i64, recorded: i64, v: &str) -> BitemporalRecord<String> {
@@ -89,5 +89,25 @@ async fn reference_snapshot_does_not_fabricate_search_hits_across_scopes() {
             "unscoped reference records are not search hits"
         );
         assert_eq!(trace.temporal_mode.as_deref(), Some("downgraded"));
+    }
+}
+
+#[tokio::test]
+async fn explicit_temporal_rejects_invalid_coordinates_before_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), vec![]);
+    const VALID: &str = "2026-07-01T12:00:00Z";
+
+    for (valid_at, recorded_at, expected) in [
+        ("yesterday", VALID, "valid_at"),
+        (VALID, "2026-07-01", "recorded_at_or_before"),
+    ] {
+        let result = rt
+            .query_temporal("deployment status", None, valid_at, recorded_at)
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeError::InvalidConfig { field, .. }) if field == expected),
+            "an invalid {expected} must not be served as either exact or degraded search: {result:?}"
+        );
     }
 }
