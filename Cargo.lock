@@ -4070,6 +4070,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-patch-loop"
+version = "0.1.0"
+dependencies = [
+ "check-runner",
+ "effect-signature",
+ "llm-output-parser 0.2.0",
+ "sandbox-workspace",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "typed-patch",
+]
+
+[[package]]
 name = "llm-pipeline"
 version = "0.3.0"
 dependencies = [
