@@ -368,16 +368,29 @@ pub fn rule_summary(rule: &RecurrenceRuleV1) -> String {
             hour,
             minute,
             utc_offset_minutes,
-        } => format!("daily at {hour:02}:{minute:02} (UTC offset {utc_offset_minutes} min)"),
+            time_zone,
+        } => format!(
+            "daily at {hour:02}:{minute:02} ({})",
+            zone_label(*utc_offset_minutes, time_zone.as_deref())
+        ),
         RecurrenceRuleV1::Weekly {
             weekdays,
             hour,
             minute,
             utc_offset_minutes,
+            time_zone,
         } => format!(
-            "weekly on {} at {hour:02}:{minute:02} (UTC offset {utc_offset_minutes} min)",
-            weekdays.join(",")
+            "weekly on {} at {hour:02}:{minute:02} ({})",
+            weekdays.join(","),
+            zone_label(*utc_offset_minutes, time_zone.as_deref())
         ),
+    }
+}
+
+fn zone_label(utc_offset_minutes: i32, time_zone: Option<&str>) -> String {
+    match time_zone {
+        Some(zone) => format!("{zone}, follows daylight saving"),
+        None => format!("UTC offset {utc_offset_minutes} min"),
     }
 }
 
