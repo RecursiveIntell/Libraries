@@ -9,7 +9,10 @@ use aidens_plan_kit::{assemble_execution_plan, ExecutionPlanAssemblyInputV1};
 use aidens_provider_kit::{provider_readiness_for_spec, ProviderSpecV1};
 use aidens_receipts::CanonicalEventLogConfig;
 use aidens_runner::{AiDENsRunInput, AiDENsRunner};
-use aidens_tool_kit::{registry_from_enabled_bundles, ToolExposurePolicyV1, ToolRegistryV1};
+use aidens_tool_kit::{
+    registry_from_enabled_bundles, registry_from_enabled_bundles_with_web_provider_id,
+    ToolExposurePolicyV1, ToolRegistryV1,
+};
 use anyhow::bail;
 use std::path::{Path, PathBuf};
 
@@ -309,9 +312,10 @@ impl AiDENsAppBuilder {
                     vec!["custom-tool-registry".into()],
                 ));
             } else {
-                tools = Some(registry_from_enabled_bundles(
+                tools = Some(registry_from_enabled_bundles_with_web_provider_id(
                     &loaded.config.tools.enabled_bundles,
                     loaded.config.tools.sandbox_root.as_deref(),
+                    loaded.config.tools.web_provider.as_deref(),
                 ));
             }
         }

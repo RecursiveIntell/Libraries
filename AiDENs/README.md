@@ -40,6 +40,25 @@ verified citations. The CLI `run` command does not load permits yet, so web
 calls there stop at the approval request; apps that pass a `PermitPolicyV1`
 with a scoped grant can run them.
 
+Keenable is the default provider, not a fixed part of the tools. Both tools
+call a `WebSearchProvider` trait (`aidens-tool-kit/src/web_provider.rs`):
+provider-neutral query and result types, plus `provider_id`, `permit_scope`,
+`access_label`, `endpoint`, `search` and an optional `fetch`. Tool output
+records the provider's id, endpoint and access label, and options only one
+engine understands go in the tool's `provider_options` object (for Keenable:
+`mode`, `objective`, `acquired_after` and the like), which the provider decodes
+into its own typed options and rejects if unknown. To select a provider, set
+`web_provider = "<id>"` under `[tools]` in `aidens.toml`, or the
+`AIDENS_WEB_PROVIDER` environment variable; config wins over the environment,
+the default is `keenable`, and an unknown id is rejected by config validation
+and leaves the web tools declared but not executable (never a silent fallback).
+To add an engine, implement `WebSearchProvider`, add its arm to
+`web_provider_from_id` and its id to `WEB_PROVIDER_IDS` (and to
+`aidens_config::WEB_PROVIDER_IDS`; a test keeps the two equal), or pass it
+directly with `registry_from_enabled_bundles_with_web_provider`. The permit
+scope is always the selected provider's origin, so a permit granted for
+Keenable does not cover another provider: switching needs a new permit.
+
 Use `aidens-cli profile list` and `aidens-cli profile explain <id>` to see the
 same table from the code. From Rust, the plans are in `aidens::prelude` (for
 example `memory_agent_plan`) and the packages are under `aidens::profiles`.

@@ -20,6 +20,14 @@ pub const PERMIT_GATED_NETWORK_POLICY: &str = "permit-gated";
 /// The only profile allowed to enable network tools.
 pub const NETWORK_TOOL_PROFILE_ID: &str = "research-workbench";
 
+/// Web search provider used when `tools.web_provider` is not set (and the
+/// `AIDENS_WEB_PROVIDER` environment variable does not name another).
+pub const DEFAULT_WEB_PROVIDER_ID: &str = "keenable";
+
+/// Web search providers `tools.web_provider` may name. Kept equal to
+/// `aidens_tool_kit::WEB_PROVIDER_IDS` by a CLI test.
+pub const WEB_PROVIDER_IDS: &[&str] = &[DEFAULT_WEB_PROVIDER_ID];
+
 /// True when the config enables a network tool bundle.
 pub fn enables_network_tool_bundles(tools: &ToolsConfigV1) -> bool {
     tools
@@ -71,6 +79,20 @@ pub struct ToolsConfigV1 {
     pub sandbox_root: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_bundles: Vec<String>,
+    /// Provider behind `web-search` and `web-fetch` (default `keenable`).
+    /// Switching provider changes the permit scope, so a new permit is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_provider: Option<String>,
+}
+
+impl ToolsConfigV1 {
+    /// The configured web provider id, or the default (`keenable`). The
+    /// runtime may still take `AIDENS_WEB_PROVIDER` when this is unset.
+    pub fn web_provider_id(&self) -> &str {
+        self.web_provider
+            .as_deref()
+            .unwrap_or(DEFAULT_WEB_PROVIDER_ID)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -389,6 +411,17 @@ fn validate_security_defaults(config: &AiDENsConfigV1) -> Result<(), ConfigError
                 .into(),
         });
     }
+    if let Some(provider) = config.tools.web_provider.as_deref() {
+        if !WEB_PROVIDER_IDS.contains(&provider) {
+            return Err(ConfigError::DangerousField {
+                path: "tools.web_provider".into(),
+                reason: format!(
+                    "unknown web provider '{provider}'; known providers: {}",
+                    WEB_PROVIDER_IDS.join(", ")
+                ),
+            });
+        }
+    }
     let network_bundles = enables_network_tool_bundles(&config.tools);
     let network_profile = is_network_tool_profile(config.profile_id.as_deref());
     if (network_bundles || network_policy == PERMIT_GATED_NETWORK_POLICY) && !network_profile {
@@ -518,6 +551,7 @@ mod tests {
             tools: ToolsConfigV1 {
                 sandbox_root: Some(".".into()),
                 enabled_bundles: vec!["safe-coding".into()],
+                web_provider: None,
             },
             security: SecurityConfigV1::default(),
             receipts: EventLogConfigV1 {
@@ -637,6 +671,18 @@ mock_response = "ok"
         }
         cfg.profile_id = None;
         assert!(cfg.validate().is_err());
+
+        cfg.profile_id = Some("research-workbench".into());
+        assert_eq!(cfg.tools.web_provider_id(), DEFAULT_WEB_PROVIDER_ID);
+        cfg.tools.web_provider = Some("keenable".into());
+        assert!(cfg.validate().is_ok());
+        for unknown in ["bing", "", "Keenable"] {
+            cfg.tools.web_provider = Some(unknown.into());
+            assert!(matches!(
+                cfg.validate(),
+                Err(ConfigError::DangerousField { ref path, .. }) if path == "tools.web_provider"
+            ));
+        }
 
         let mut local = AiDENsConfigV1::safe_default("agent");
         local.profile_id = Some("coding-agent".into());

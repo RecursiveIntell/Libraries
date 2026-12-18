@@ -6,6 +6,9 @@
 //! `web-fetch` send the query or the URLs to Keenable (`api.keenable.ai`), so
 //! each call needs an explicit permit scoped to that endpoint. Keyless use is
 //! free with an hourly cap; a free `KEENABLE_API_KEY` raises the cap.
+//! Keenable is the default provider behind `aidens_tool_kit::WebSearchProvider`;
+//! `tools.web_provider` or `AIDENS_WEB_PROVIDER` selects another, whose own
+//! endpoint then becomes the permit scope.
 
 use aidens_contracts::{
     AiDENsAppPlanV1, CanonicalToolSideEffectClass, MemoryModeV1, ReportLevelV1, RiskDisclosureV1,
@@ -14,7 +17,7 @@ use aidens_contracts::{
 pub const PROFILE_ID: &str = "research-workbench";
 pub const SUPPORT_TIER: &str = "starter-local";
 pub const NON_GOAL: &str =
-    "web results are leads, not verified citations; Keenable is the only search provider";
+    "web results are leads, not verified citations; Keenable is the default and only built-in search provider";
 
 /// Network tool bundles. Queries and URLs leave the machine for Keenable,
 /// and every call needs a permit scoped to the Keenable endpoint.

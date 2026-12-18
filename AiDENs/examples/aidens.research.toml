@@ -15,6 +15,9 @@ sandbox_root = "."
 # environment (never in this file) for a free 100,000-requests-a-month key.
 # Each web call still needs a permit scoped to https://api.keenable.ai.
 enabled_bundles = ["repo-read", "repo-list", "file-stat", "repo-search", "web-search", "web-fetch"]
+# Web provider behind web-search and web-fetch. Keenable is the default;
+# switching provider changes the permit scope, so it needs a new permit.
+web_provider = "keenable"
 
 [receipts]
 store_root = "target/aidens-receipts/aidens-example-research"

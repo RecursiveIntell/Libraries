@@ -2077,6 +2077,59 @@ fn config_network_bundles_match_the_tool_kit_web_bundles() {
 }
 
 #[test]
+fn config_web_provider_ids_match_the_tool_kit_providers() {
+    assert_eq!(
+        aidens_config::WEB_PROVIDER_IDS,
+        aidens_tool_kit::WEB_PROVIDER_IDS
+    );
+    assert_eq!(
+        aidens_config::DEFAULT_WEB_PROVIDER_ID,
+        aidens_tool_kit::DEFAULT_WEB_PROVIDER_ID
+    );
+}
+
+#[test]
+fn doctor_names_the_selected_web_provider_and_blocks_unknown_ones() {
+    let path = workspace_root().join("examples/aidens.research.toml");
+    let mut cfg = load_config_file(&path).unwrap().config;
+    let network_truth = |cfg: &AiDENsConfigV1| {
+        doctor_report_for_config("research example", cfg)
+            .sections
+            .get("security")
+            .and_then(|section| {
+                section
+                    .iter()
+                    .find(|truth| truth.capability_id == "security:network")
+                    .cloned()
+            })
+            .unwrap()
+    };
+    cfg.tools.web_provider = Some("keenable".into());
+    let keenable = network_truth(&cfg);
+    assert!(keenable
+        .states
+        .contains(&CapabilityStateV1::RequiresApproval));
+    let reason = keenable.reason.unwrap_or_default();
+    assert!(reason.contains("keenable web provider"));
+    assert!(reason.contains("new permit"));
+
+    // Validation rejects this id; doctor must still not pretend it works.
+    cfg.tools.web_provider = Some("bing".into());
+    assert!(cfg.validate().is_err());
+    let unknown = network_truth(&cfg);
+    assert!(unknown.states.contains(&CapabilityStateV1::Unavailable));
+    assert!(!unknown
+        .states
+        .contains(&CapabilityStateV1::RequiresApproval));
+    assert!(unknown
+        .reason
+        .unwrap_or_default()
+        .contains("unknown web provider 'bing'"));
+    let registry = tool_registry_for_config(&cfg);
+    assert!(!registry.can_execute(aidens_tool_kit::WEB_SEARCH_TOOL_ID));
+}
+
+#[test]
 fn research_example_reports_permit_gated_keenable_tools() {
     let path = workspace_root().join("examples/aidens.research.toml");
     let loaded = load_config_file(&path).unwrap();

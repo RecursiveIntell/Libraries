@@ -25,5 +25,5 @@ These examples are fixtures, not support claims. A config can only become runtim
 - `provider.api_key` is rejected for `mock`, `disabled`, `local`, and `ollama` providers.
 - Embedded endpoint credentials are rejected.
 - Supported-local configs require `security.write_policy = "approval-required"` and `security.network_policy` of `disabled` or `local-only`.
-- `web-search` and `web-fetch` are accepted only with `profile_id = "research-workbench"` and `security.network_policy = "permit-gated"`; `permit-gated` is accepted only for that profile. The optional Keenable key is read from the `KEENABLE_API_KEY` environment variable, never from config.
+- `web-search` and `web-fetch` are accepted only with `profile_id = "research-workbench"` and `security.network_policy = "permit-gated"`; `permit-gated` is accepted only for that profile. The optional Keenable key is read from the `KEENABLE_API_KEY` environment variable, never from config. `tools.web_provider` selects the web provider (only `keenable`, the default, is built in); unknown ids are rejected, and the permit scope follows the selected provider.
 - Config source paths are canonicalized and fingerprinted when loaded.

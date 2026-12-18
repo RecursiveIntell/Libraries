@@ -757,7 +757,10 @@ fn example_reason_codes(cfg: &AiDENsConfigV1, profile_id: &str) -> Vec<String> {
         reasons.push("provider-not-executable-in-local-smoke".into());
     }
     if aidens_config::enables_network_tool_bundles(&cfg.tools) {
-        reasons.push("network-tools-permit-gated:keenable".into());
+        reasons.push(format!(
+            "network-tools-permit-gated:{}",
+            cfg.tools.web_provider_id()
+        ));
     }
     if cfg.provider.kind == "ollama" {
         reasons.push("provider-local-service-required:ollama".into());

@@ -324,7 +324,9 @@ fn api_key_never_appears_in_debug_output() {
         body: serde_json::json!({"query": "rust"}),
     };
     let mut registry = ToolRegistryV1::default();
-    registry.register_keenable_web_tools(client.clone(), &web_bundles());
+    registry
+        .register_web_tools(Arc::new(client.clone()), &web_bundles())
+        .unwrap();
     for rendered in [
         format!("{client:?}"),
         format!("{:?}", client.config()),
@@ -347,11 +349,12 @@ fn blank_api_key_means_keyless() {
 #[test]
 fn web_tools_register_only_for_their_bundles() {
     let transport = MockTransport::answering(200, SEARCH_OK);
-    let registry = registry_from_enabled_bundles_with_web_client(
+    let registry = registry_from_enabled_bundles_with_web_provider(
         &["repo-read".into(), "web-search".into()],
         None,
-        keyless_client(transport),
-    );
+        Arc::new(keyless_client(transport)),
+    )
+    .unwrap();
     assert!(registry.contains_tool_id(WEB_SEARCH_TOOL_ID));
     assert!(registry.can_execute(WEB_SEARCH_TOOL_ID));
     assert!(!registry.contains_tool_id(WEB_FETCH_TOOL_ID));
@@ -367,7 +370,9 @@ fn web_tools_register_only_for_their_bundles() {
 fn web_tools_are_network_class_and_need_a_permit_to_be_exposed() {
     let transport = MockTransport::answering(200, SEARCH_OK);
     let mut registry = ToolRegistryV1::default();
-    registry.register_keenable_web_tools(keyless_client(transport), &web_bundles());
+    registry
+        .register_web_tools(Arc::new(keyless_client(transport)), &web_bundles())
+        .unwrap();
     for tool_id in [WEB_SEARCH_TOOL_ID, WEB_FETCH_TOOL_ID] {
         let descriptor = registry.descriptor(tool_id).unwrap();
         assert_eq!(
@@ -424,7 +429,9 @@ fn network_policy_is_only_widened_for_web_bundles() {
 async fn dispatcher_requires_a_permit_scoped_to_keenable() {
     let transport = MockTransport::answering(200, SEARCH_OK);
     let mut registry = ToolRegistryV1::default();
-    registry.register_keenable_web_tools(keyless_client(transport.clone()), &web_bundles());
+    registry
+        .register_web_tools(Arc::new(keyless_client(transport.clone())), &web_bundles())
+        .unwrap();
 
     let error = ToolDispatcher::new(registry.clone())
         .invoke(WEB_SEARCH_TOOL_ID, serde_json::json!({"query": "rust"}))
@@ -463,7 +470,9 @@ async fn permitted_search_returns_cited_results_with_deterministic_ids() {
     let run = || async {
         let transport = MockTransport::answering(200, SEARCH_OK);
         let mut registry = ToolRegistryV1::default();
-        registry.register_keenable_web_tools(keyless_client(transport), &web_bundles());
+        registry
+            .register_web_tools(Arc::new(keyless_client(transport)), &web_bundles())
+            .unwrap();
         ToolDispatcher::new(registry)
             .with_permit_policy(web_permit_policy(WEB_SEARCH_TOOL_ID))
             .invoke(
@@ -509,7 +518,9 @@ async fn permitted_search_returns_cited_results_with_deterministic_ids() {
 async fn permitted_fetch_returns_pages_with_digests() {
     let transport = MockTransport::answering(200, FETCH_OK);
     let mut registry = ToolRegistryV1::default();
-    registry.register_keenable_web_tools(keyless_client(transport), &web_bundles());
+    registry
+        .register_web_tools(Arc::new(keyless_client(transport)), &web_bundles())
+        .unwrap();
     let outcome = ToolDispatcher::new(registry)
         .with_permit_policy(web_permit_policy(WEB_FETCH_TOOL_ID))
         .invoke(
@@ -531,7 +542,9 @@ async fn rate_limited_call_fails_with_retry_details_in_the_receipt() {
         r#"{"code":"rate_limited","type":"rate_limit_error","fix":"add an API key","retryable":true,"retry_after_seconds":120}"#,
     );
     let mut registry = ToolRegistryV1::default();
-    registry.register_keenable_web_tools(keyless_client(transport), &web_bundles());
+    registry
+        .register_web_tools(Arc::new(keyless_client(transport)), &web_bundles())
+        .unwrap();
     let error = ToolDispatcher::new(registry)
         .with_permit_policy(web_permit_policy(WEB_SEARCH_TOOL_ID))
         .invoke(WEB_SEARCH_TOOL_ID, serde_json::json!({"query": "rust"}))
@@ -552,7 +565,9 @@ async fn rate_limited_call_fails_with_retry_details_in_the_receipt() {
 async fn api_key_never_reaches_receipts_or_outputs() {
     let ok = MockTransport::answering(200, SEARCH_OK);
     let mut registry = ToolRegistryV1::default();
-    registry.register_keenable_web_tools(keyed_client(ok.clone()), &web_bundles());
+    registry
+        .register_web_tools(Arc::new(keyed_client(ok.clone())), &web_bundles())
+        .unwrap();
     let outcome = ToolDispatcher::new(registry)
         .with_permit_policy(web_permit_policy(WEB_SEARCH_TOOL_ID))
         .invoke(WEB_SEARCH_TOOL_ID, serde_json::json!({"query": "rust"}))
@@ -570,7 +585,9 @@ async fn api_key_never_reaches_receipts_or_outputs() {
 
     let limited = MockTransport::answering(429, r#"{"retryable":true}"#);
     let mut registry = ToolRegistryV1::default();
-    registry.register_keenable_web_tools(keyed_client(limited), &web_bundles());
+    registry
+        .register_web_tools(Arc::new(keyed_client(limited)), &web_bundles())
+        .unwrap();
     let error = ToolDispatcher::new(registry)
         .with_permit_policy(web_permit_policy(WEB_SEARCH_TOOL_ID))
         .invoke(WEB_SEARCH_TOOL_ID, serde_json::json!({"query": "rust"}))
@@ -588,7 +605,9 @@ async fn api_key_never_reaches_receipts_or_outputs() {
 async fn unknown_input_fields_are_rejected_before_any_request() {
     let transport = MockTransport::answering(200, SEARCH_OK);
     let mut registry = ToolRegistryV1::default();
-    registry.register_keenable_web_tools(keyless_client(transport.clone()), &web_bundles());
+    registry
+        .register_web_tools(Arc::new(keyless_client(transport.clone())), &web_bundles())
+        .unwrap();
     let result = ToolDispatcher::new(registry)
         .with_permit_policy(web_permit_policy(WEB_SEARCH_TOOL_ID))
         .invoke(
@@ -598,4 +617,341 @@ async fn unknown_input_fields_are_rejected_before_any_request() {
         .await;
     assert!(result.is_err());
     assert!(transport.requests().is_empty());
+}
+
+/// A second search engine, to prove the web tools are not tied to Keenable.
+#[derive(Debug, Default)]
+struct FakeSearchProvider {
+    queries: Mutex<Vec<WebSearchQuery>>,
+}
+
+const FAKE_PROVIDER_ID: &str = "example-search";
+const FAKE_PROVIDER_ORIGIN: &str = "https://search.example.test";
+
+#[async_trait::async_trait]
+impl WebSearchProvider for FakeSearchProvider {
+    fn provider_id(&self) -> &str {
+        FAKE_PROVIDER_ID
+    }
+
+    fn permit_scope(&self) -> String {
+        FAKE_PROVIDER_ORIGIN.into()
+    }
+
+    fn access_label(&self) -> String {
+        "test-token".into()
+    }
+
+    fn endpoint(&self, operation: WebOperation) -> String {
+        match operation {
+            WebOperation::Search => format!("{FAKE_PROVIDER_ORIGIN}/search"),
+            WebOperation::Fetch => format!("{FAKE_PROVIDER_ORIGIN}/fetch"),
+        }
+    }
+
+    async fn search(&self, query: &WebSearchQuery) -> Result<WebSearchResults, WebProviderError> {
+        self.queries.lock().unwrap().push(query.clone());
+        if query.provider_options.is_some() {
+            return Err(WebProviderError::invalid_request(
+                FAKE_PROVIDER_ID,
+                "no provider options are supported",
+            ));
+        }
+        Ok(WebSearchResults {
+            hits: vec![WebSearchHit {
+                title: Some("Fake hit".into()),
+                url: "https://fake.example.test/page".into(),
+                snippet: Some(format!("about {}", query.query)),
+            }],
+            warnings: Vec::new(),
+            request_id: Some("fake-1".into()),
+        })
+    }
+}
+
+fn permit_for_scope(tool_id: &str, scope: &str) -> PermitPolicyV1 {
+    PermitPolicyV1::default().with_grant(PermitGrantV1::scoped(
+        CanonicalToolSideEffectClass::Analysis,
+        tool_id,
+        scope,
+        "test-operator",
+    ))
+}
+
+#[tokio::test]
+async fn another_provider_drops_in_behind_the_same_tools() {
+    let provider = Arc::new(FakeSearchProvider::default());
+    let registry =
+        registry_from_enabled_bundles_with_web_provider(&web_bundles(), None, provider.clone())
+            .unwrap();
+    assert_eq!(registry.web_provider_id(), Some(FAKE_PROVIDER_ID));
+
+    let exposure = registry.plan_exposure(&ToolExposurePolicyV1::research_default());
+    assert_eq!(exposure.approval_requests.len(), 2);
+    assert!(exposure
+        .approval_requests
+        .iter()
+        .all(|request| request.sandbox_root == FAKE_PROVIDER_ORIGIN));
+
+    let outcome = ToolDispatcher::new(registry.clone())
+        .with_permit_policy(permit_for_scope(WEB_SEARCH_TOOL_ID, FAKE_PROVIDER_ORIGIN))
+        .invoke(
+            WEB_SEARCH_TOOL_ID,
+            serde_json::json!({"query": "rust", "max_results": 3, "site": "example.test"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.output["provider"], FAKE_PROVIDER_ID);
+    assert_eq!(outcome.output["access"], "test-token");
+    assert_eq!(
+        outcome.output["endpoint"],
+        format!("{FAKE_PROVIDER_ORIGIN}/search")
+    );
+    assert_eq!(
+        outcome.output["results"][0]["url"],
+        "https://fake.example.test/page"
+    );
+    assert_eq!(outcome.output["request_id"], "fake-1");
+    assert!(outcome.output_text().contains("example-search"));
+    assert!(!outcome.output_text().contains("Keenable"));
+    assert!(outcome.permit_use_receipt.is_some());
+    let queries = provider.queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].max_results, Some(3));
+    assert_eq!(queries[0].site.as_deref(), Some("example.test"));
+
+    // Fetch is optional for a provider: the default answer is a typed,
+    // receipt-bearing "unsupported" failure named after the provider.
+    let error = ToolDispatcher::new(registry)
+        .with_permit_policy(permit_for_scope(WEB_FETCH_TOOL_ID, FAKE_PROVIDER_ORIGIN))
+        .invoke(
+            WEB_FETCH_TOOL_ID,
+            serde_json::json!({"urls": ["https://example.com/a"]}),
+        )
+        .await
+        .unwrap_err();
+    let error = error.downcast_ref::<ToolInvocationError>().unwrap();
+    assert!(error
+        .receipt()
+        .reason_codes
+        .contains(&"example-search-operation-unsupported".into()));
+}
+
+#[tokio::test]
+async fn a_keenable_permit_does_not_authorize_another_provider() {
+    let provider = Arc::new(FakeSearchProvider::default());
+    let registry =
+        registry_from_enabled_bundles_with_web_provider(&web_bundles(), None, provider.clone())
+            .unwrap();
+    let keenable_permit = web_permit_policy(WEB_SEARCH_TOOL_ID);
+    let exposure = registry.plan_exposure(
+        &ToolExposurePolicyV1::research_default().with_permit_policy(keenable_permit.clone()),
+    );
+    assert!(exposure.exposed_tool_ids.is_empty());
+
+    let error = ToolDispatcher::new(registry)
+        .with_permit_policy(keenable_permit)
+        .invoke(WEB_SEARCH_TOOL_ID, serde_json::json!({"query": "rust"}))
+        .await
+        .unwrap_err();
+    let error = error.downcast_ref::<ToolInvocationError>().unwrap();
+    assert!(error
+        .receipt()
+        .reason_codes
+        .contains(&"permit-required:analysis".into()));
+    assert_eq!(
+        error
+            .approval_request()
+            .map(|request| request.scope.clone()),
+        Some(format!(
+            "tool={WEB_SEARCH_TOOL_ID};sandbox={FAKE_PROVIDER_ORIGIN}"
+        ))
+    );
+    assert!(provider.queries.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn keenable_provider_options_are_typed_and_unknown_ones_rejected() {
+    let transport = MockTransport::answering(200, SEARCH_OK);
+    let mut registry = ToolRegistryV1::default();
+    registry
+        .register_web_tools(Arc::new(keyless_client(transport.clone())), &web_bundles())
+        .unwrap();
+    let dispatcher =
+        ToolDispatcher::new(registry).with_permit_policy(web_permit_policy(WEB_SEARCH_TOOL_ID));
+    dispatcher
+        .invoke(
+            WEB_SEARCH_TOOL_ID,
+            serde_json::json!({
+                "query": "rust",
+                "site": "rust-lang.org",
+                "provider_options": {"mode": "realtime", "disable_cards": true}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.requests()[0].body,
+        serde_json::json!({
+            "query": "rust",
+            "mode": "realtime",
+            "site": "rust-lang.org",
+            "disable_cards": true
+        })
+    );
+
+    let error = dispatcher
+        .invoke(
+            WEB_SEARCH_TOOL_ID,
+            serde_json::json!({"query": "rust", "provider_options": {"api_key": "x"}}),
+        )
+        .await
+        .unwrap_err();
+    let error = error.downcast_ref::<ToolInvocationError>().unwrap();
+    assert!(error
+        .receipt()
+        .reason_codes
+        .contains(&"keenable-invalid-request".into()));
+    assert_eq!(transport.requests().len(), 1);
+
+    // Keenable-only fields are not top-level tool input any more.
+    assert!(dispatcher
+        .invoke(
+            WEB_SEARCH_TOOL_ID,
+            serde_json::json!({"query": "rust", "mode": "pro"}),
+        )
+        .await
+        .is_err());
+    assert_eq!(transport.requests().len(), 1);
+}
+
+#[test]
+fn provider_selection_defaults_to_keenable_and_rejects_unknown_ids() {
+    assert_eq!(DEFAULT_WEB_PROVIDER_ID, "keenable");
+    assert_eq!(KEENABLE_PROVIDER_ID, DEFAULT_WEB_PROVIDER_ID);
+    assert!(WEB_PROVIDER_IDS.contains(&DEFAULT_WEB_PROVIDER_ID));
+    assert_eq!(
+        resolve_web_provider_id_from(None, None).unwrap(),
+        "keenable"
+    );
+    assert_eq!(
+        resolve_web_provider_id_from(None, Some("  ")).unwrap(),
+        "keenable"
+    );
+    assert_eq!(
+        resolve_web_provider_id_from(None, Some("keenable")).unwrap(),
+        "keenable"
+    );
+    assert_eq!(
+        resolve_web_provider_id_from(Some("keenable"), Some("other")).unwrap(),
+        "keenable",
+        "config wins over the environment"
+    );
+    for (configured, env) in [
+        (Some("bing"), None),
+        (None, Some("bing")),
+        (Some(""), None),
+        (Some("Keenable"), None),
+    ] {
+        let error = resolve_web_provider_id_from(configured, env).unwrap_err();
+        assert!(matches!(error, WebProviderSelectionError::Unknown { .. }));
+        assert_eq!(error.reason_code(), "web-provider-unknown");
+        assert!(error.to_string().contains("known providers: keenable"));
+    }
+    assert!(matches!(
+        web_provider_from_id("bing"),
+        Err(WebProviderSelectionError::Unknown { .. })
+    ));
+    let keenable = web_provider_from_id("keenable").unwrap();
+    assert_eq!(keenable.provider_id(), "keenable");
+    assert_eq!(keenable.permit_scope(), KEENABLE_DEFAULT_BASE_URL);
+}
+
+#[test]
+fn registry_uses_keenable_by_default_and_degrades_on_unknown_provider() {
+    let keenable =
+        registry_from_enabled_bundles_with_web_provider_id(&web_bundles(), None, Some("keenable"));
+    assert_eq!(keenable.web_provider_id(), Some("keenable"));
+    assert!(keenable.can_execute(WEB_SEARCH_TOOL_ID));
+    assert!(keenable.construction_degradation_reasons.is_empty());
+    if std::env::var(WEB_PROVIDER_ENV).is_err() {
+        let default = registry_from_enabled_bundles(&web_bundles(), None);
+        assert_eq!(default.web_provider_id(), Some("keenable"));
+    }
+
+    let unknown =
+        registry_from_enabled_bundles_with_web_provider_id(&web_bundles(), None, Some("bing"));
+    assert!(unknown.contains_tool_id(WEB_SEARCH_TOOL_ID));
+    assert!(!unknown.can_execute(WEB_SEARCH_TOOL_ID));
+    assert!(!unknown.can_execute(WEB_FETCH_TOOL_ID));
+    assert_eq!(unknown.web_provider_id(), None);
+    assert!(unknown
+        .construction_degradation_reasons
+        .iter()
+        .any(|reason| reason.starts_with("web-provider-unknown")));
+}
+
+#[derive(Debug)]
+struct BadProvider {
+    id: &'static str,
+    scope: &'static str,
+}
+
+#[async_trait::async_trait]
+impl WebSearchProvider for BadProvider {
+    fn provider_id(&self) -> &str {
+        self.id
+    }
+
+    fn permit_scope(&self) -> String {
+        self.scope.into()
+    }
+
+    fn access_label(&self) -> String {
+        "none".into()
+    }
+
+    fn endpoint(&self, _operation: WebOperation) -> String {
+        self.scope.into()
+    }
+
+    async fn search(&self, _query: &WebSearchQuery) -> Result<WebSearchResults, WebProviderError> {
+        Ok(WebSearchResults::default())
+    }
+}
+
+#[test]
+fn providers_need_a_slug_id_and_a_bare_origin_scope() {
+    for (id, scope) in [
+        ("", "https://ok.example"),
+        ("Upper", "https://ok.example"),
+        ("has space", "https://ok.example"),
+        ("-lead", "https://ok.example"),
+        ("ok", "*"),
+        ("ok", ""),
+        ("ok", "https://"),
+        ("ok", "ftp://ok.example"),
+        ("ok", "https://ok.example/path"),
+        ("ok", "https://user@ok.example"),
+    ] {
+        let mut registry = ToolRegistryV1::default();
+        let result =
+            registry.register_web_tools(Arc::new(BadProvider { id, scope }), &web_bundles());
+        assert!(
+            matches!(result, Err(WebProviderSelectionError::Invalid { .. })),
+            "{id:?} {scope:?}"
+        );
+        assert!(!registry.contains_tool_id(WEB_SEARCH_TOOL_ID));
+    }
+    let mut registry = ToolRegistryV1::default();
+    registry
+        .register_web_tools(
+            Arc::new(BadProvider {
+                id: "local-searx-2",
+                scope: "http://127.0.0.1:8888",
+            }),
+            &web_bundles(),
+        )
+        .unwrap();
+    assert!(registry.can_execute(WEB_SEARCH_TOOL_ID));
 }

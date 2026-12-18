@@ -38,7 +38,7 @@ use aidens_receipts::{
 };
 use aidens_runner::{PlanActVerifyLoopV1, PlanActVerifyLoopV1Output, PlanActVerifyOutcomeV1};
 use aidens_tool_kit::{
-    registry_from_enabled_bundles, safe_coding_registry_for_current_dir,
+    registry_from_enabled_bundles_with_web_provider_id, safe_coding_registry_for_current_dir,
     safe_coding_tool_declarations, web_tool_declarations, ToolDispatcher, ToolExposurePolicyV1,
     ToolInvocationError, ToolInvocationOutcome, ToolRegistryV1,
 };
@@ -94,7 +94,7 @@ const STARTER_PROFILE_LIMITS: &[(&str, &str)] = &[
     ),
     (
         "aidens-profile-research",
-        "Keenable web search and fetch are on but every call needs a permit scoped to api.keenable.ai; queries leave the machine; results are leads, not verified citations",
+        "Keenable web search and fetch are on (Keenable is the default web provider; tools.web_provider selects another) but every call needs a permit scoped to the provider endpoint, api.keenable.ai for Keenable; queries leave the machine; results are leads, not verified citations",
     ),
 ];
 

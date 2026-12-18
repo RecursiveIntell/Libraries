@@ -213,33 +213,55 @@ pub(crate) fn starter_profile_truths() -> Vec<RuntimeCapabilityTruthV1> {
 }
 
 pub(crate) fn network_security_truth(cfg: &AiDENsConfigV1) -> RuntimeCapabilityTruthV1 {
-    if aidens_config::enables_network_tool_bundles(&cfg.tools) {
-        let key = if std::env::var(aidens_tool_kit::KEENABLE_API_KEY_ENV)
-            .map(|key| !key.trim().is_empty())
-            .unwrap_or(false)
-        {
-            "KEENABLE_API_KEY set (keyed endpoints, 100,000 free requests a month)"
-        } else {
-            "no KEENABLE_API_KEY (keyless public endpoints, free with an hourly cap per IP)"
-        };
-        truth(
-            "security:network",
-            vec![
-                CapabilityStateV1::Configured,
-                CapabilityStateV1::RequiresApproval,
-            ],
-            Some(format!(
-                "{}; web-search and web-fetch send queries and URLs off this machine to Keenable ({}); each call needs a permit scoped to that endpoint; {key}",
-                cfg.security.network_policy,
-                aidens_tool_kit::KEENABLE_DEFAULT_BASE_URL
-            )),
-        )
-    } else {
-        truth(
+    if !aidens_config::enables_network_tool_bundles(&cfg.tools) {
+        return truth(
             "security:network",
             vec![CapabilityStateV1::Disabled],
             Some(cfg.security.network_policy.clone()),
-        )
+        );
+    }
+    match aidens_tool_kit::web_provider_from_config(cfg.tools.web_provider.as_deref()) {
+        Ok(provider) => {
+            let access = if provider.provider_id() == aidens_tool_kit::KEENABLE_PROVIDER_ID {
+                if std::env::var(aidens_tool_kit::KEENABLE_API_KEY_ENV)
+                    .map(|key| !key.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    "KEENABLE_API_KEY set (keyed endpoints, 100,000 free requests a month)".into()
+                } else {
+                    "no KEENABLE_API_KEY (keyless public endpoints, free with an hourly cap per IP)"
+                        .into()
+                }
+            } else {
+                format!("access {}", provider.access_label())
+            };
+            truth(
+                "security:network",
+                vec![
+                    CapabilityStateV1::Configured,
+                    CapabilityStateV1::RequiresApproval,
+                ],
+                Some(format!(
+                    "{}; web-search and web-fetch send queries and URLs off this machine to the {} web provider ({}); each call needs a permit scoped to that endpoint, and switching provider needs a new permit; {access}",
+                    cfg.security.network_policy,
+                    provider.provider_id(),
+                    provider.permit_scope()
+                )),
+            )
+        }
+        Err(error) => truth(
+            "security:network",
+            vec![
+                CapabilityStateV1::Declared,
+                CapabilityStateV1::Unavailable,
+            ],
+            Some(format!(
+                "{}; web-search and web-fetch are declared but cannot run: {error} (set tools.web_provider or {}; default {})",
+                cfg.security.network_policy,
+                aidens_tool_kit::WEB_PROVIDER_ENV,
+                aidens_tool_kit::DEFAULT_WEB_PROVIDER_ID
+            )),
+        ),
     }
 }
 
@@ -252,9 +274,10 @@ pub(crate) fn tool_declarations_for_config(
 }
 
 pub(crate) fn tool_registry_for_config(cfg: &AiDENsConfigV1) -> ToolRegistryV1 {
-    registry_from_enabled_bundles(
+    registry_from_enabled_bundles_with_web_provider_id(
         &cfg.tools.enabled_bundles,
         cfg.tools.sandbox_root.as_deref(),
+        cfg.tools.web_provider.as_deref(),
     )
 }
 

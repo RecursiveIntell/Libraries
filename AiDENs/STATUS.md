@@ -18,6 +18,10 @@ The research plan is the only plan with network tools: `aidens-tool-kit` now
 ships Keenable-backed `aidens:web-search:1` and `aidens:web-fetch:1`
 (`analysis` risk class, permit scoped to `https://api.keenable.ai`), tested
 against a mock transport only. No live Keenable call is part of the gates.
+Keenable is the default provider behind the `WebSearchProvider` trait;
+`tools.web_provider` or `AIDENS_WEB_PROVIDER` selects another built-in
+provider (only `keenable` exists today), and the permit scope follows the
+selected provider. A test plugs a fake second provider into both tools.
 
 | Crate | Status |
 |---|---|
