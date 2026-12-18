@@ -7,10 +7,10 @@
 
 use aidens_contracts::{ArtifactId, CanonicalToolSideEffectClass, ScheduleOccurrenceV1};
 use chrono::{
-    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc,
-    Weekday,
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
+    TimeZone, Utc, Weekday,
 };
-use chrono_tz::Tz;
+use chrono_tz::{GapInfo, Tz};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -36,6 +36,8 @@ pub enum ScheduleError {
     UnknownTimeZone(String),
     #[error("set either time_zone or a non-zero utc_offset_minutes, not both")]
     ConflictingZone,
+    #[error("no recurrence instant is representable within the calendar range")]
+    DateOutOfRange,
 }
 
 /// How a recurring schedule repeats.
@@ -222,11 +224,6 @@ enum WallClockZone {
     Named(Tz),
 }
 
-/// Longest stretch of local time a daylight-saving or zone change can skip.
-/// Real-world jumps are at most a day (Samoa, 2011); scanning past that
-/// minute by minute finds the first valid local time after any gap.
-const MAX_GAP_MINUTES: i64 = 24 * 60 + 1;
-
 impl WallClockZone {
     fn resolve(utc_offset_minutes: i32, time_zone: Option<&str>) -> Result<Self, ScheduleError> {
         match time_zone {
@@ -248,29 +245,28 @@ impl WallClockZone {
         }
     }
 
-    fn local_date(self, instant: DateTime<Utc>) -> NaiveDate {
-        match self {
-            Self::Fixed(offset) => instant.with_timezone(&offset).date_naive(),
-            Self::Named(tz) => instant.with_timezone(&tz).date_naive(),
-        }
+    fn local_date(self, instant: DateTime<Utc>) -> Result<NaiveDate, ScheduleError> {
+        let utc = instant.naive_utc();
+        let offset = match self {
+            Self::Fixed(offset) => offset,
+            Self::Named(tz) => tz.offset_from_utc_datetime(&utc).fix(),
+        };
+        utc.checked_add_offset(offset)
+            .map(|local| local.date())
+            .ok_or(ScheduleError::DateOutOfRange)
     }
 
-    /// The instant a wall-clock time maps to: the earlier one when the time
-    /// happens twice, the first valid time after a skipped stretch.
+    /// Use the earlier instant on a fold and the precise endpoint of a gap.
     fn instant_of(self, local: NaiveDateTime) -> Option<DateTime<Utc>> {
-        for shift in 0..=MAX_GAP_MINUTES {
-            let probe = local + Duration::minutes(shift);
-            let mapped = match self {
-                Self::Fixed(offset) => earliest(offset.from_local_datetime(&probe)),
-                Self::Named(tz) => earliest(tz.from_local_datetime(&probe)),
-            };
-            if mapped.is_some() {
-                // Inside a gap the first local minute that maps is the
-                // moment the clocks jumped, so the run happens right then.
-                return mapped;
-            }
+        match self {
+            Self::Fixed(offset) => earliest(offset.from_local_datetime(&local)),
+            Self::Named(tz) => match tz.from_local_datetime(&local) {
+                LocalResult::None => GapInfo::new(&local, &tz)
+                    .and_then(|gap| gap.end)
+                    .map(|instant| instant.with_timezone(&Utc)),
+                mapped => earliest(mapped),
+            },
         }
-        None
     }
 }
 
@@ -293,11 +289,16 @@ fn next_matching_day(
     day_matches: impl Fn(Weekday) -> bool,
 ) -> Result<DateTime<Utc>, ScheduleError> {
     let time = time_of_day(hour, minute)?;
-    let local_date = zone.local_date(after);
-    // Start a day early so a time pushed past midnight by a gap is not
-    // missed, and look eight days ahead so every weekday comes up.
-    for days_ahead in -1..=8 {
-        let date = local_date + Duration::days(days_ahead);
+    let local_date = zone.local_date(after)?;
+    let first_day = if matches!(zone, WallClockZone::Named(_)) {
+        -1
+    } else {
+        0
+    };
+    for days_ahead in first_day..=8 {
+        let Some(date) = local_date.checked_add_signed(Duration::days(days_ahead)) else {
+            continue;
+        };
         if !day_matches(date.weekday()) {
             continue;
         }
@@ -308,7 +309,7 @@ fn next_matching_day(
             return Ok(candidate);
         }
     }
-    Err(ScheduleError::NoWeekdays)
+    Err(ScheduleError::DateOutOfRange)
 }
 
 /// List the occurrences of `schedule` due in `(window_start, now]`.
@@ -441,6 +442,39 @@ pub fn one_shot_occurrence(
 mod tests {
     use super::*;
     use aidens_contracts::DaemonNamespaceV1;
+
+    #[test]
+    fn daily_calendar_limit_is_checked_in_fixed_and_named_utc() {
+        let min = DateTime::<Utc>::MIN_UTC;
+        let expected = min.date_naive().and_hms_opt(8, 30, 0).unwrap().and_utc();
+        for time_zone in [None, Some("UTC".into())] {
+            let rule = RecurrenceRuleV1::Daily {
+                hour: 8,
+                minute: 30,
+                utc_offset_minutes: 0,
+                time_zone,
+            };
+            assert_eq!(rule.next_after(min).unwrap(), expected);
+            assert!(matches!(
+                rule.next_after(DateTime::<Utc>::MAX_UTC),
+                Err(ScheduleError::DateOutOfRange)
+            ));
+        }
+    }
+
+    #[test]
+    fn named_subminute_gap_uses_the_exact_end() {
+        let rule = RecurrenceRuleV1::Daily {
+            hour: 0,
+            minute: 0,
+            utc_offset_minutes: 0,
+            time_zone: Some("Africa/Monrovia".into()),
+        };
+        assert_eq!(
+            rule.next_after(utc("1972-01-07T00:44:29Z")).unwrap(),
+            utc("1972-01-07T00:44:30Z")
+        );
+    }
 
     fn chicago_daily(hour: u32, minute: u32) -> RecurrenceRuleV1 {
         RecurrenceRuleV1::Daily {
