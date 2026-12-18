@@ -24,7 +24,7 @@ aidens,aidens-queue-kit,0.1.0,crates/aidens-queue-kit/Cargo.toml,crates/aidens-q
 aidens,aidens-receipts,0.1.0,crates/aidens-receipts/Cargo.toml,crates/aidens-receipts,workspace_member,1,0,0,False,True,False,aidens-contracts;serde;serde_json;thiserror;aidens-testkit
 aidens,aidens-repair-kit,0.1.0,crates/aidens-repair-kit/Cargo.toml,crates/aidens-repair-kit,workspace_member,1,0,0,False,True,False,aidens-contracts;aidens-memory-kit;serde;serde_json;thiserror;chrono
 aidens,aidens-runner,0.1.0,crates/aidens-runner/Cargo.toml,crates/aidens-runner,workspace_member,3,2,0,False,True,False,aidens-receipts;aidens-provider-kit;aidens-contracts;aidens-tool-kit;aidens-permit-kit;aidens-budget-kit;aidens-boundary-kit;serde;serde_json;thiserror;anyhow;tokio
-aidens,aidens-schedule-kit,0.1.0,crates/aidens-schedule-kit/Cargo.toml,crates/aidens-schedule-kit,workspace_member,1,0,0,False,True,False,aidens-contracts;chrono;serde;serde_json;thiserror
+aidens,aidens-schedule-kit,0.1.0,crates/aidens-schedule-kit/Cargo.toml,crates/aidens-schedule-kit,workspace_member,1,0,0,False,True,False,aidens-contracts;chrono;chrono-tz;serde;serde_json;thiserror
 aidens,aidens-security-kit,0.1.0,crates/aidens-security-kit/Cargo.toml,crates/aidens-security-kit,workspace_member,1,0,0,False,True,False,aidens-contracts;serde;thiserror
 aidens,aidens-testkit,0.1.0,crates/aidens-testkit/Cargo.toml,crates/aidens-testkit,workspace_member,2,1,0,False,True,False,aidens-contracts;serde;serde_json;thiserror
 aidens,aidens-tool-kit,0.1.0,crates/aidens-tool-kit/Cargo.toml,crates/aidens-tool-kit,workspace_member,2,1,0,False,True,False,aidens-boundary-kit;aidens-contracts;aidens-permit-kit;aidens-security-kit;anyhow;serde;serde_json;thiserror;aidens-testkit;tokio
