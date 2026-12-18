@@ -28,6 +28,7 @@ plan does not supervise or execute queued work. Both remain starter-local.
 | `aidens-contracts` | implemented |
 | `aidens-daemon-kit` | implemented |
 | `aidens-delegation-kit` | implemented |
+| `aidens-desktop` | partial |
 | `aidens-governance-kit` | implemented |
 | `aidens-integration-tests` | implemented |
 | `aidens-kernel-kit` | implemented |
@@ -50,6 +51,16 @@ plan does not supervise or execute queued work. Both remain starter-local.
 | `aidens-tool-kit` | implemented |
 | `aidens-wake-kit` | implemented |
 | `boundary-compiler-core` | partial |
+
+## Desktop app
+
+`aidens-desktop` (partial, starter-local) serves a local operator app: runs and
+receipts, approve or deny pending approval requests through the permit
+contracts, a read-only view of the daemon queue and schedules, profiles, and
+starting agent runs with the local mock provider route. Run it with
+`cargo run -p aidens-desktop -- --workspace <dir>`; see `docs/desktop-app.md`.
+It does not supervise the daemon, run unattended work, or let agents run under
+the `desktop-assistant` profile.
 
 ## Evidence boundary
 

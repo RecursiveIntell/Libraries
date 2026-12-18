@@ -14,7 +14,7 @@ These examples are fixtures, not support claims. A config can only become runtim
 | `examples/aidens.memory.toml` | explicit mock | read-only bundles; memory writes need a permit | memory-agent fixture; canonical memory owner remains sibling crates |
 | `examples/aidens.daemon.toml` | explicit mock | read-only bundles; no broad daemon authority | safe-mode daemon fixture, not broad autonomy |
 | `examples/aidens.research.toml` | explicit mock | read-only bundles; no live research authority | research fixture, not external citation proof |
-| `examples/aidens.desktop.toml` | explicit mock | read-only bundles plus patch-propose; applying needs a permit | desktop-assistant fixture; no desktop UI ships |
+| `examples/aidens.desktop.toml` | explicit mock | read-only bundles plus patch-propose; applying needs a permit | desktop-assistant fixture; the agent runner does not accept this profile yet |
 | `examples/aidens.openai-unavailable.toml` | cloud provider without key | no tool bundles | unavailable-cloud route example |
 | `examples/configs/*.toml` | fixture/mock unless explicitly unavailable | no write/admin default without approval | template fixtures |
 | `examples/flagship-local-coding-agent/aidens.toml` | explicit mock | patch-apply listed but still permit-gated | local fixture, not autonomous write authority |
