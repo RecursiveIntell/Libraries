@@ -6,7 +6,7 @@ rust-version = "1.75.0"
 description = "LLM activity monitor for the RecursiveIntell local-first AI stack — captures tracing events, llm-pipeline events, and stack-ids trace context into a queryable SQLite store"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/RecursiveIntell/stack-monitor"
+repository = "https://github.com/RecursiveIntell/Libraries"
 
 [dependencies]
 rusqlite = { workspace = true, features = ["bundled"] }
@@ -21,8 +21,8 @@ llm-pipeline = { version = "0.3.0", path = "../llm-pipeline" }
 chrono = { workspace = true, features = ["serde"] }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
-llm-tool-runtime = { version = "0.1.0", path = "../llm-tool-runtime", optional = true }
-semantic-memory = { version = "0.5.15", path = "../semantic-memory", default-features = false, features = ["brute-force"], optional = true }
+llm-tool-runtime = { version = "0.2.0", path = "../llm-tool-runtime", optional = true }
+semantic-memory = { version = "0.7.0", path = "../semantic-memory", default-features = false, features = ["brute-force"], optional = true }
 anyhow = "1"
 uuid = { workspace = true, features = ["v4"] }
 blake3 = "1.8.3"

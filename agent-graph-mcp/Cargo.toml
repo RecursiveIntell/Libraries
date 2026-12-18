@@ -32,8 +32,8 @@ observability = ["dep:stack-monitor"]
 
 [dev-dependencies]
 tempfile = "3"
-# Keep workspace test builds on the last non-yanked semantic-memory release.
-semantic-memory = { version = "0.5.14", path = "../semantic-memory" }
+# Path dependency tracks the workspace semantic-memory crate.
+semantic-memory = { version = "0.7.0", path = "../semantic-memory" }
 
 [lints]
 workspace = true

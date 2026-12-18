@@ -1,20 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+### Breaking
+
+- `ContextGovernorError::BudgetExceeded` no longer carries `target_tokens` and `minimum_required_tokens`. The variant fields are `target` and `actual`.
+- `ContextGovernorError` is exhaustive and gains variants for key authority, lineage, SQLite, summary safety, receipt integrity, and V3 projection. Matches must handle them.
+- V2 receipts are a different schema. A mixed store discriminates on `receipt.schema` and will not silently rewrite a V2 receipt as V1.
 
 ### Added
 
-- `ContextCompactionReceiptV2` with one-parent recursive lineage, monotonic
-  generations, explicit supersession, deterministic lineage digests, and
-  transitive original-source identities.
-- Append-only V2 file-store admission, restart-safe tip recovery, ancestry-aware
-  retention, and exact expansion through verified V1/V2 parent chains.
-- Governed CLI `compact-v2`, authenticated `finalize-v2`, and two-phase
-  `prepare-v2`/`pending-v2`/`activate-v2`/`discard-v2` surfaces for thin host
-  adapters; pending receipts are inert until the matching host transcript is
-  durably committed.
-- Independent V2 evidence HMACs keep exact provenance/source recovery
-  authenticated even when only the rebuildable summary projection is damaged.
+- `ContextCompactionReceiptV2` with one-parent recursive lineage, monotonic generations, explicit supersession, deterministic lineage digests, and transitive original-source identities.
+- Append-only V2 file-store admission, restart-safe tip recovery, ancestry-aware retention, and exact expansion through verified V1/V2 parent chains.
+- Governed CLI `compact-v2`, authenticated `finalize-v2`, and two-phase `prepare-v2` / `pending-v2` / `activate-v2` / `discard-v2`. Pending receipts stay inert until the matching host transcript is durably committed.
+- Independent V2 evidence HMACs so exact provenance and source recovery stay authenticated when only the rebuildable summary projection is damaged.
+- V3 projection and verifier modules, key-authority lifecycle, and failure envelopes.
+
+### Changed
+
+- Existing V1 receipts stay unchanged and need an explicit parent locator before their proven exact leaves can seed a V2 bridge.
+- V2 authoritative operations require inherited governed descriptors. V1 verification still accepts historical 8-hex fingerprints and legacy key lengths.
+- `repository` is the public Libraries monorepo. The crates.io `0.2.0` metadata pointed at `RecursiveIntell/context-governor`, which does not exist.
+
+## 0.2.0
+
+### Added
+
 - Explicit `TokenCounterKind` recorded in compaction receipts.
 - `TokenCounterKind::ProviderChatApprox` for provider-style chat overhead estimates without pretending to be a native tokenizer.
 - `BudgetMode::{SoftWarn, HardCascade, FailClosed}` for honest budget behavior.
@@ -39,13 +50,6 @@
 
 ### Changed
 
-- Mixed receipt stores now discriminate on `receipt.schema`; V2 cannot be
-  silently deserialized and rewritten as V1.
-- Existing V1 receipts remain unchanged and require an explicit parent locator
-  before their proven exact leaves can seed a V2 bridge.
-- V2 authoritative operations require inherited governed descriptors. V1
-  verification accepts historical 8-hex fingerprints and legacy key lengths
-  without weakening V2's 32-byte key/full-ID requirement.
 - Compaction receipts now disclose token counter kind.
 - Summary text now includes structured anchors before lossy previews.
 - Receipt-only omitted items can still contribute content-kind-aware previews to the recovery summary while exact fallback remains authoritative.

@@ -3,10 +3,15 @@ name = "stack-observation"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75.0"
+authors = ["Josh Stevenson <j.stevenson.cs@gmail.com>"]
 description = "Dependency-light versioned observation contract for the RecursiveIntell stack"
 license = "MIT"
 repository = "https://github.com/RecursiveIntell/Libraries"
+homepage = "https://github.com/RecursiveIntell/Libraries"
+documentation = "https://docs.rs/stack-observation"
 readme = "README.md"
+keywords = ["observability", "telemetry", "events", "tracing"]
+categories = ["development-tools"]
 
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }
