@@ -85,7 +85,7 @@ impl AiDENsProfile {
                 "starter research profile; read-only local sources plus Keenable web search and fetch; queries leave the machine and each call needs a permit"
             }
             Self::DesktopAssistant => {
-                "starter interactive profile; reads and proposes changes, applying needs a permit, no desktop UI ships"
+                "starter interactive profile; reads and proposes changes, applying needs a permit, the agent runner does not accept it yet"
             }
         }
     }
