@@ -1,7 +1,14 @@
 //! Research-workbench profile: scope a question, gather sources with read-only
-//! tools, then write a cited report. Findings are kept in memory when it is
-//! configured. Network access stays off unless a permit grants it, and AiDENs
-//! ships no web-search tool yet, so local files are the default sources.
+//! tools and Keenable web search, then write a cited report. Findings are kept
+//! in memory when it is configured.
+//!
+//! This is the only profile that turns on network tools. `web-search` and
+//! `web-fetch` send the query or the URLs to Keenable (`api.keenable.ai`), so
+//! each call needs an explicit permit scoped to that endpoint. Keyless use is
+//! free with an hourly cap; a free `KEENABLE_API_KEY` raises the cap.
+//! Keenable is the default provider behind `aidens_tool_kit::WebSearchProvider`;
+//! `tools.web_provider` or `AIDENS_WEB_PROVIDER` selects another, whose own
+//! endpoint then becomes the permit scope.
 
 use aidens_contracts::{
     AiDENsAppPlanV1, CanonicalToolSideEffectClass, MemoryModeV1, ReportLevelV1, RiskDisclosureV1,
@@ -9,12 +16,29 @@ use aidens_contracts::{
 
 pub const PROFILE_ID: &str = "research-workbench";
 pub const SUPPORT_TIER: &str = "starter-local";
-pub const NON_GOAL: &str = "no built-in web search; network sources need an explicit permit";
+pub const NON_GOAL: &str =
+    "web results are leads, not verified citations; Keenable is the default and only built-in search provider";
 
-/// Tool bundles this profile turns on. Every one is read-only.
-pub const ENABLED_TOOL_BUNDLES: &[&str] = &["repo-read", "repo-list", "file-stat", "repo-search"];
+/// Network tool bundles. Queries and URLs leave the machine for Keenable,
+/// and every call needs a permit scoped to the Keenable endpoint.
+pub const NETWORK_TOOL_BUNDLES: &[&str] = &["web-search", "web-fetch"];
 
-/// Tool bundles this profile keeps off.
+/// Read-only local tool bundles.
+pub const LOCAL_TOOL_BUNDLES: &[&str] = &["repo-read", "repo-list", "file-stat", "repo-search"];
+
+/// Tool bundles this profile turns on: the read-only local tools, then the
+/// permit-gated network tools.
+pub const ENABLED_TOOL_BUNDLES: &[&str] = &[
+    "repo-read",
+    "repo-list",
+    "file-stat",
+    "repo-search",
+    "web-search",
+    "web-fetch",
+];
+
+/// Tool bundles this profile keeps off. `network-auto` stays off: web tools
+/// never run without a permit.
 pub const DISABLED_TOOL_BUNDLES: &[&str] = &[
     "patch-apply",
     "run-checks",
@@ -35,7 +59,7 @@ impl Default for ProfileResearchStatus {
         Self {
             enabled: true,
             note: format!(
-                "{PROFILE_ID}: {SUPPORT_TIER}; read-only sources, full receipts for citation provenance; {NON_GOAL}"
+                "{PROFILE_ID}: {SUPPORT_TIER}; read-only local sources plus Keenable web search and fetch (queries leave the machine, each call needs a permit), full receipts for citation provenance; {NON_GOAL}"
             ),
         }
     }
@@ -52,7 +76,7 @@ pub fn research_workbench_plan(app_id: impl Into<String>) -> AiDENsAppPlanV1 {
         risk_disclosures: [
             (
                 CanonicalToolSideEffectClass::Analysis,
-                "network access for outside sources requires an explicit permit",
+                "web-search and web-fetch send queries and URLs to Keenable (api.keenable.ai); each call requires an explicit permit scoped to that endpoint",
             ),
             (
                 CanonicalToolSideEffectClass::Write,
@@ -96,7 +120,14 @@ mod tests {
             .enabled_tool_bundles
             .iter()
             .all(|bundle| !plan.disabled_tool_bundles.contains(bundle)));
-        for side_effect_bundle in ["patch-apply", "run-checks", "shell-auto", "network-auto"] {
+        for side_effect_bundle in [
+            "patch-apply",
+            "patch-propose",
+            "run-checks",
+            "shell-auto",
+            "network-auto",
+            "file-write-auto",
+        ] {
             assert!(!plan
                 .enabled_tool_bundles
                 .contains(&side_effect_bundle.to_string()));
@@ -121,9 +152,27 @@ mod tests {
         assert!(plan
             .disabled_tool_bundles
             .contains(&"network-auto".to_string()));
-        assert!(plan
+        let network = plan
             .risk_disclosures
             .iter()
-            .any(|risk| risk.risk_class == CanonicalToolSideEffectClass::Analysis));
+            .find(|risk| risk.risk_class == CanonicalToolSideEffectClass::Analysis)
+            .expect("research plan discloses its network risk");
+        assert!(network.permit_required && !network.granted_by_default);
+        assert!(network.reason.contains("api.keenable.ai"));
+    }
+
+    #[test]
+    fn research_profile_enables_keenable_web_tools_and_local_reads() {
+        let plan = research_workbench_plan("agent");
+        let expected = LOCAL_TOOL_BUNDLES
+            .iter()
+            .chain(NETWORK_TOOL_BUNDLES)
+            .map(|bundle| (*bundle).to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(plan.enabled_tool_bundles, expected);
+        assert_eq!(ENABLED_TOOL_BUNDLES.len(), expected.len());
+        let status = ProfileResearchStatus::default();
+        assert!(status.note.contains("Keenable"));
+        assert!(status.note.contains("permit"));
     }
 }

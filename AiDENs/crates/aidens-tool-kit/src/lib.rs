@@ -20,15 +20,20 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod canonical_stack;
 mod descriptors;
 mod executors;
 mod exposure;
+mod web;
+mod web_provider;
 
 pub use descriptors::*;
 use executors::*;
+pub use web::*;
+pub use web_provider::*;
 
 // Delegate tool-runtime types to the canonical llm_tool_runtime crate.
 pub use llm_tool_runtime;
@@ -45,13 +50,45 @@ pub struct ToolRegistryV1 {
 
 #[derive(Debug, Clone)]
 enum ToolExecutorV1 {
-    RepoRead { sandbox_root: PathBuf },
-    RepoList { sandbox_root: PathBuf },
-    FileStat { sandbox_root: PathBuf },
-    RepoSearch { sandbox_root: PathBuf },
-    PatchPropose { sandbox_root: PathBuf },
-    PatchApply { sandbox_root: PathBuf },
-    RunChecks { sandbox_root: PathBuf },
+    RepoRead {
+        sandbox_root: PathBuf,
+    },
+    RepoList {
+        sandbox_root: PathBuf,
+    },
+    FileStat {
+        sandbox_root: PathBuf,
+    },
+    RepoSearch {
+        sandbox_root: PathBuf,
+    },
+    PatchPropose {
+        sandbox_root: PathBuf,
+    },
+    PatchApply {
+        sandbox_root: PathBuf,
+    },
+    RunChecks {
+        sandbox_root: PathBuf,
+    },
+    WebSearch {
+        provider: Arc<dyn WebSearchProvider>,
+    },
+    WebFetch {
+        provider: Arc<dyn WebSearchProvider>,
+    },
+}
+
+impl ToolExecutorV1 {
+    /// Permit scope for a network executor: the endpoint origin data goes to.
+    fn network_permit_scope(&self) -> Option<String> {
+        match self {
+            Self::WebSearch { provider } | Self::WebFetch { provider } => {
+                Some(provider.permit_scope())
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +259,56 @@ impl ToolRegistryV1 {
         self.sandbox_root = Some(sandbox_root.clone());
         self.executors.insert(tool_id, executor(sandbox_root));
         Ok(true)
+    }
+
+    /// Register the web tools that `enabled_bundles` turns on (`web-search`,
+    /// `web-fetch`) over `provider`. They are network tools: exposing or
+    /// running them needs a permit scoped to the provider's origin. The
+    /// provider is checked first ([`validate_web_provider`]); nothing is
+    /// registered when it fails.
+    pub fn register_web_tools(
+        &mut self,
+        provider: Arc<dyn WebSearchProvider>,
+        enabled_bundles: &[String],
+    ) -> Result<Vec<String>, WebProviderSelectionError> {
+        validate_web_provider(provider.as_ref())?;
+        let mut registered = Vec::new();
+        for descriptor in web_tool_declarations(enabled_bundles) {
+            let tool_id = descriptor.tool_id();
+            let executor = if tool_id == WEB_SEARCH_TOOL_ID {
+                ToolExecutorV1::WebSearch {
+                    provider: Arc::clone(&provider),
+                }
+            } else {
+                ToolExecutorV1::WebFetch {
+                    provider: Arc::clone(&provider),
+                }
+            };
+            if self.register_enabled(descriptor, true) {
+                self.executors.insert(tool_id.clone(), executor);
+                registered.push(tool_id);
+            }
+        }
+        Ok(registered)
+    }
+
+    /// The web provider the registered web tools use, if any.
+    pub fn web_provider_id(&self) -> Option<&str> {
+        self.executors.values().find_map(|executor| match executor {
+            ToolExecutorV1::WebSearch { provider } | ToolExecutorV1::WebFetch { provider } => {
+                Some(provider.provider_id())
+            }
+            _ => None,
+        })
+    }
+
+    /// Permit scope for one tool: the endpoint origin for network tools,
+    /// otherwise the given sandbox scope.
+    fn permit_scope_for(&self, tool_id: &str, sandbox_scope: Option<&str>) -> Option<String> {
+        self.executors
+            .get(tool_id)
+            .and_then(ToolExecutorV1::network_permit_scope)
+            .or_else(|| sandbox_scope.map(str::to_string))
     }
 
     pub fn with_sandbox_root(mut self, sandbox_root: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -456,7 +543,8 @@ impl ToolRegistryV1 {
         let mut permit_grant_id = None;
         let mut permit_use_receipt = None;
         if requires_permit(&descriptor.risk_class) {
-            let Some(permit_scope) = sandbox_root else {
+            let permit_scope = self.permit_scope_for(&tool_id, sandbox_root);
+            let Some(permit_scope) = permit_scope.as_deref() else {
                 return GateDescriptorOutcome::blocked(vec![
                     "permit-scope-missing-sandbox-root".into(),
                     format!("permit-required:{}", descriptor.risk_class),
@@ -609,7 +697,55 @@ fn safe_coding_registry_for_sandbox_root(root: impl AsRef<Path>) -> ToolRegistry
     })
 }
 
+/// Registry for a bundle list. The web tools, when enabled, use the provider
+/// named by `AIDENS_WEB_PROVIDER`, or Keenable by default; see
+/// [`registry_from_enabled_bundles_with_web_provider_id`].
 pub fn registry_from_enabled_bundles(
+    enabled_bundles: &[String],
+    sandbox_root: Option<&str>,
+) -> ToolRegistryV1 {
+    registry_from_enabled_bundles_with_web_provider_id(enabled_bundles, sandbox_root, None)
+}
+
+/// Registry for a bundle list, with the web provider chosen by id (config's
+/// `tools.web_provider`), falling back to `AIDENS_WEB_PROVIDER` and then to
+/// Keenable. If the provider cannot be selected or built, the web tools are
+/// declared without an executor and the reason is recorded as a construction
+/// degradation; they never fall back to another provider.
+pub fn registry_from_enabled_bundles_with_web_provider_id(
+    enabled_bundles: &[String],
+    sandbox_root: Option<&str>,
+    web_provider_id: Option<&str>,
+) -> ToolRegistryV1 {
+    let mut registry = local_registry_from_enabled_bundles(enabled_bundles, sandbox_root);
+    if web_tool_bundles_enabled(enabled_bundles) {
+        let registered = web_provider_from_config(web_provider_id)
+            .and_then(|provider| registry.register_web_tools(provider, enabled_bundles));
+        if let Err(error) = registered {
+            for descriptor in web_tool_declarations(enabled_bundles) {
+                registry.register_enabled(descriptor, true);
+            }
+            registry
+                .construction_degradation_reasons
+                .push(format!("{}: {error}", error.reason_code()));
+        }
+    }
+    registry
+}
+
+/// Same as [`registry_from_enabled_bundles`], with the web provider given by
+/// the caller (for example Keenable over a mock transport, or another engine).
+pub fn registry_from_enabled_bundles_with_web_provider(
+    enabled_bundles: &[String],
+    sandbox_root: Option<&str>,
+    provider: Arc<dyn WebSearchProvider>,
+) -> Result<ToolRegistryV1, WebProviderSelectionError> {
+    let mut registry = local_registry_from_enabled_bundles(enabled_bundles, sandbox_root);
+    registry.register_web_tools(provider, enabled_bundles)?;
+    Ok(registry)
+}
+
+fn local_registry_from_enabled_bundles(
     enabled_bundles: &[String],
     sandbox_root: Option<&str>,
 ) -> ToolRegistryV1 {
@@ -811,6 +947,16 @@ impl ToolDispatcher {
                     run_checks(sandbox_root, &input, permit_grant_id, permit_use_receipt_id)
                 })
             }
+            ToolExecutorV1::WebSearch { provider } => {
+                network_executor_guard(tool_id, descriptor, &receipt)?;
+                let result = web_search(provider.as_ref(), &input).await;
+                self.finish_invocation(tool_id, receipt, permit_use_receipt, result)
+            }
+            ToolExecutorV1::WebFetch { provider } => {
+                network_executor_guard(tool_id, descriptor, &receipt)?;
+                let result = web_fetch(provider.as_ref(), &input).await;
+                self.finish_invocation(tool_id, receipt, permit_use_receipt, result)
+            }
         }
     }
 
@@ -845,7 +991,17 @@ impl ToolDispatcher {
         permit_use_receipt: Option<PermitUseReportV1>,
         execute: impl FnOnce() -> anyhow::Result<Value>,
     ) -> anyhow::Result<ToolInvocationOutcome> {
-        match execute() {
+        self.finish_invocation(tool_id, receipt, permit_use_receipt, execute())
+    }
+
+    fn finish_invocation(
+        &self,
+        tool_id: &str,
+        receipt: ToolInvocationReportV1,
+        permit_use_receipt: Option<PermitUseReportV1>,
+        result: anyhow::Result<Value>,
+    ) -> anyhow::Result<ToolInvocationOutcome> {
+        match result {
             Ok(output) => {
                 let receipt = receipt.complete_success(output.clone());
                 Ok(ToolInvocationOutcome {
@@ -888,6 +1044,9 @@ impl ToolDispatcher {
                 | ToolExecutorV1::PatchPropose { sandbox_root }
                 | ToolExecutorV1::PatchApply { sandbox_root }
                 | ToolExecutorV1::RunChecks { sandbox_root } => sandbox_root.display().to_string(),
+                ToolExecutorV1::WebSearch { provider } | ToolExecutorV1::WebFetch { provider } => {
+                    provider.permit_scope()
+                }
             })
             .or_else(|| self.registry.sandbox_root_display())
             .unwrap_or_else(|| UNKNOWN_SANDBOX_SCOPE.into())
@@ -987,6 +1146,30 @@ impl fmt::Display for ReceiptBearingToolFailure {
 
 impl std::error::Error for ReceiptBearingToolFailure {}
 
+/// Network executors only run tools declared with the network (analysis) risk class.
+fn network_executor_guard(
+    tool_id: &str,
+    descriptor: &ToolDescriptorV1,
+    receipt: &ToolInvocationReportV1,
+) -> anyhow::Result<()> {
+    if descriptor.read_only
+        || !matches!(
+            &descriptor.risk_class,
+            CanonicalToolSideEffectClass::Analysis
+        )
+    {
+        let failed = receipt
+            .clone()
+            .complete_failure("network-executor-risk-mismatch");
+        return Err(ToolInvocationError::new(
+            format!("tool '{tool_id}' is blocked by network executor policy"),
+            failed,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn executor_reason_code(error: String) -> String {
     let lower = error.to_ascii_lowercase();
     if lower.contains("traversal") {
@@ -1010,3 +1193,6 @@ fn executor_reason_code(error: String) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod web_tests;

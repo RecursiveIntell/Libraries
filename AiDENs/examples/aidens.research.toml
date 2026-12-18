@@ -10,7 +10,14 @@ mock_response = "mock research response from AiDENs"
 
 [tools]
 sandbox_root = "."
-enabled_bundles = ["repo-read", "repo-list", "file-stat", "repo-search"]
+# web-search and web-fetch send queries and URLs to Keenable (api.keenable.ai).
+# Keyless use is free with an hourly cap; set KEENABLE_API_KEY in the
+# environment (never in this file) for a free 100,000-requests-a-month key.
+# Each web call still needs a permit scoped to https://api.keenable.ai.
+enabled_bundles = ["repo-read", "repo-list", "file-stat", "repo-search", "web-search", "web-fetch"]
+# Web provider behind web-search and web-fetch. Keenable is the default;
+# switching provider changes the permit scope, so it needs a new permit.
+web_provider = "keenable"
 
 [receipts]
 store_root = "target/aidens-receipts/aidens-example-research"
@@ -20,5 +27,5 @@ store_root = "target/aidens-memory/aidens-example-research"
 
 [security]
 approval_mode = "require-side-effects"
-network_policy = "disabled"
+network_policy = "permit-gated"
 write_policy = "approval-required"
