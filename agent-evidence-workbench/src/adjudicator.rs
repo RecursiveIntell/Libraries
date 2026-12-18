@@ -9,20 +9,19 @@ pub struct AdjudicatedClaim {
     pub bundle: claim_ledger::EvidenceBundle,
 }
 
+/// Workbench assessment labels are observations, not independent admissions
+/// or resolved contradictions. The original report retains those labels.
 pub fn support_state(status: &ClaimStatus, has_evidence: bool) -> SupportState {
     match status {
-        ClaimStatus::Verified => SupportState::Supported,
-        ClaimStatus::Partial => SupportState::PartiallySupported,
-        ClaimStatus::Unsupported => SupportState::Unsupported,
-        ClaimStatus::Contradicted => SupportState::Contradicted,
         ClaimStatus::NotChecked if has_evidence => SupportState::HeuristicOnly,
-        ClaimStatus::NotChecked => SupportState::Unknown,
+        _ => SupportState::Unknown,
     }
 }
 
 pub fn adjudicate(claim: &AgentClaim, evidence: &[EvidenceItem]) -> AdjudicatedClaim {
     let bundle = bundle_for_claim(claim, evidence);
-    let state = support_state(&claim.status, !evidence.is_empty());
+    // Bound citation evidence is still not a support-admission receipt.
+    let state = support_state(&claim.status, false);
     let mut mapped = Claim::new(
         "agent-evidence-workbench",
         &claim.id,
