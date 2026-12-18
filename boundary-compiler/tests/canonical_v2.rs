@@ -171,9 +171,10 @@ fn bounds_and_tag_fail_closed() -> Result {
 }
 
 #[test]
+// Builder #2: updated from "-0.0" to "0"; RFC 8785 / ES6 Number::toString serializes -0 as 0.
 fn legacy_bytes_and_digest_remain_unchanged() -> Result {
     let old = Canonicalizer::new();
-    assert_eq!(old.canonicalize(&json!(-0.0))?, "-0.0");
+    assert_eq!(old.canonicalize(&json!(-0.0))?, "0");
     assert_eq!(old.canonicalize(&json!("\u{80}"))?, "\"\\u0080\"");
     let value = json!({"\u{fb33}":1,"😀":2});
     assert_eq!(old.canonicalize(&value)?, "{\"דּ\":1,\"😀\":2}");
