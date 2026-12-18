@@ -7,16 +7,17 @@ use aidens_agency_kit::{
 use aidens_boundary_kit::{parse_json_boundary, BoundaryRepairPolicyV1};
 use aidens_budget_kit::BudgetV1;
 use aidens_contracts::{
-    display_only_unstable_id, AgentMemoryModeV1, AgentProviderModeV1, AgentSpecSupportLabelV1,
-    AgentSpecV1, AgentVerificationCheckV1, AiDENsRunBudgetDeadlineV1, AiDENsRunBundleV3,
+    unset_record_id, AgentMemoryModeV1, AgentProviderModeV1, AgentSpecSupportLabelV1, AgentSpecV1,
+    AgentVerificationCheckV1, AiDENsRunBudgetDeadlineV1, AiDENsRunBundleV3,
     AiDENsRunEventLogDigestV1, AiDENsRunFailureTaxonomyV1, AiDENsRunReplayNormalizationV1,
     AiDENsRunSupportTierEvidenceV1, AidensRunContextV1, ArtifactId, BoundaryRepairReportV1,
     BudgetExhaustionReportDraftV1, BudgetExhaustionReportV1, DegradationEventV1, DisplayDigestV1,
     JsonBoundaryRepairDisplayReportV1, ProjectionDigestV1, ProviderRouteKindV1,
-    ProviderRouteReportV1, QueryWideningReportV1, ReportLevelV1, RunReportV1, RuntimeViewRequestV1,
-    StackAttemptId, StackTrialId, StopRuleReportV1, StopRuleV1, ToolCallRequestV1,
-    ToolCallResultV1, ToolCallSourceV1, ToolExposureSetV1, ToolInvocationReportV1,
-    TurnExecutionPlanV1, TurnFinalStateV1, TurnModeV1, TurnReportV1, ViewDisclosureReportV1,
+    ProviderRouteReportV1, QueryWideningReportV1, RecordIdMaterial, ReportLevelV1, RunReportV1,
+    RuntimeViewRequestV1, StackAttemptId, StackTrialId, StopRuleReportV1, StopRuleV1,
+    ToolCallRequestV1, ToolCallResultV1, ToolCallSourceV1, ToolExposureSetV1,
+    ToolInvocationReportV1, TurnExecutionPlanV1, TurnFinalStateV1, TurnModeV1, TurnReportV1,
+    ViewDisclosureReportV1,
 };
 use aidens_governance_kit::{canonical_stack as governance_stack, CanonicalGovernanceAdapter};
 use aidens_memory_kit::{
@@ -140,19 +141,23 @@ impl PlanActVerifyLoopV1 {
         input: impl Into<String>,
     ) -> anyhow::Result<PlanActVerifyLoopV1Output> {
         let prompt = input.into();
+        let scope = AgentRecordScope::new(&self.spec, &self.app_id);
         if let Err(reason_codes) = self.spec.validate() {
             let mut output = PlanActVerifyLoopV1Output::abstention(
                 &self.spec,
                 1,
                 "agent-spec-validation-failed",
             );
-            output.verification_receipts.push(VerificationReceiptV1 {
-                receipt_id: display_only_unstable_id("agent-verification"),
-                step: 1,
-                check: "agent-spec".into(),
-                passed: false,
-                reason_codes,
-            });
+            output.verification_receipts.push(
+                VerificationReceiptV1 {
+                    receipt_id: unset_record_id(),
+                    step: 1,
+                    check: "agent-spec".into(),
+                    passed: false,
+                    reason_codes,
+                }
+                .with_scoped_id(&scope),
+            );
             return Ok(output);
         }
 
@@ -171,38 +176,47 @@ impl PlanActVerifyLoopV1 {
                         "memory-grounding-failed",
                     );
                     output.memory_grounding_receipts = vec![error.to_string()];
-                    output.abstention_receipt = Some(AbstentionReceiptV1 {
-                        receipt_id: display_only_unstable_id("agent-abstention"),
-                        step: 1,
-                        reason_code: "memory-grounding-failed".into(),
-                        blocked_action: "memory-grounding-query".into(),
-                        evidence: vec![error.to_string()],
-                        required_permits: Vec::new(),
-                        can_resume: true,
-                        support_impact: "degraded".into(),
-                    });
-                    output.finalization = Some(FinalizationReceiptV1 {
-                        receipt_id: display_only_unstable_id("agent-finalization"),
-                        step: 1,
-                        outcome: "abstained-memory-grounding".into(),
-                        final_state: "memory-grounding-error".into(),
-                        blocked: true,
-                        support_label: self.spec.support_label.to_string(),
-                        reason_codes: vec!["memory-grounding-failed".into()],
-                    });
-                    output.repair_plan = Some(RepairPlanDisplayReceiptV1 {
-                        repair_id: display_only_unstable_id("agent-repair"),
-                        source_run_id: None,
-                        failure_kind: "memory-grounding".into(),
-                        candidate_repair_actions: vec![
-                            "re-check memory seam fixture availability".into(),
-                            "adjust query for grounded scope".into(),
-                        ],
-                        required_verification: vec!["memory-grounding".into()],
-                        required_permits: Vec::new(),
-                        risk_level: "moderate".into(),
-                        canonical_owner: Some("knowledge-runtime".into()),
-                    });
+                    output.abstention_receipt = Some(
+                        AbstentionReceiptV1 {
+                            receipt_id: unset_record_id(),
+                            step: 1,
+                            reason_code: "memory-grounding-failed".into(),
+                            blocked_action: "memory-grounding-query".into(),
+                            evidence: vec![error.to_string()],
+                            required_permits: Vec::new(),
+                            can_resume: true,
+                            support_impact: "degraded".into(),
+                        }
+                        .with_scoped_id(&scope),
+                    );
+                    output.finalization = Some(
+                        FinalizationReceiptV1 {
+                            receipt_id: unset_record_id(),
+                            step: 1,
+                            outcome: "abstained-memory-grounding".into(),
+                            final_state: "memory-grounding-error".into(),
+                            blocked: true,
+                            support_label: self.spec.support_label.to_string(),
+                            reason_codes: vec!["memory-grounding-failed".into()],
+                        }
+                        .with_scoped_id(&scope),
+                    );
+                    output.repair_plan = Some(
+                        RepairPlanDisplayReceiptV1 {
+                            repair_id: unset_record_id(),
+                            source_run_id: None,
+                            failure_kind: "memory-grounding".into(),
+                            candidate_repair_actions: vec![
+                                "re-check memory seam fixture availability".into(),
+                                "adjust query for grounded scope".into(),
+                            ],
+                            required_verification: vec!["memory-grounding".into()],
+                            required_permits: Vec::new(),
+                            risk_level: "moderate".into(),
+                            canonical_owner: Some("knowledge-runtime".into()),
+                        }
+                        .with_scoped_id(&scope),
+                    );
                     return Ok(output);
                 }
             }
@@ -216,53 +230,63 @@ impl PlanActVerifyLoopV1 {
                 "tool-policy-contains-unsupported-alias",
             );
             output.memory_grounding_receipts = memory_grounding_receipts;
-            output.verification_receipts.push(VerificationReceiptV1 {
-                receipt_id: display_only_unstable_id("agent-verification"),
-                step: 1,
-                check: "tool-policy".into(),
-                passed: false,
-                reason_codes: mapped_tools
-                    .unsupported
-                    .iter()
-                    .map(|alias| format!("unsupported-tool-alias:{alias}"))
-                    .collect(),
-            });
-            output.repair_plan = Some(RepairPlanDisplayReceiptV1 {
-                repair_id: display_only_unstable_id("agent-repair"),
-                source_run_id: None,
-                failure_kind: "unsupported-tool-alias".into(),
-                candidate_repair_actions: vec![
-                    "remove unsupported tool aliases from allowed tool list".into(),
-                    "replace run.replay requests with a supported alias".into(),
-                ],
-                required_verification: vec!["tool-policy".into()],
-                required_permits: Vec::new(),
-                risk_level: "low".into(),
-                canonical_owner: Some("aidens-tool-kit".into()),
-            });
-            output.finalization = Some(FinalizationReceiptV1 {
-                receipt_id: display_only_unstable_id("agent-finalization"),
-                step: 1,
-                outcome: "abstained-unsupported-tools".into(),
-                final_state: "tool-policy-check".into(),
-                blocked: true,
-                support_label: self.spec.support_label.to_string(),
-                reason_codes: vec!["tool-policy-contains-unsupported-alias".into()],
-            });
+            output.verification_receipts.push(
+                VerificationReceiptV1 {
+                    receipt_id: unset_record_id(),
+                    step: 1,
+                    check: "tool-policy".into(),
+                    passed: false,
+                    reason_codes: mapped_tools
+                        .unsupported
+                        .iter()
+                        .map(|alias| format!("unsupported-tool-alias:{alias}"))
+                        .collect(),
+                }
+                .with_scoped_id(&scope),
+            );
+            output.repair_plan = Some(
+                RepairPlanDisplayReceiptV1 {
+                    repair_id: unset_record_id(),
+                    source_run_id: None,
+                    failure_kind: "unsupported-tool-alias".into(),
+                    candidate_repair_actions: vec![
+                        "remove unsupported tool aliases from allowed tool list".into(),
+                        "replace run.replay requests with a supported alias".into(),
+                    ],
+                    required_verification: vec!["tool-policy".into()],
+                    required_permits: Vec::new(),
+                    risk_level: "low".into(),
+                    canonical_owner: Some("aidens-tool-kit".into()),
+                }
+                .with_scoped_id(&scope),
+            );
+            output.finalization = Some(
+                FinalizationReceiptV1 {
+                    receipt_id: unset_record_id(),
+                    step: 1,
+                    outcome: "abstained-unsupported-tools".into(),
+                    final_state: "tool-policy-check".into(),
+                    blocked: true,
+                    support_label: self.spec.support_label.to_string(),
+                    reason_codes: vec!["tool-policy-contains-unsupported-alias".into()],
+                }
+                .with_scoped_id(&scope),
+            );
             return Ok(output);
         }
 
         let plan = PlanReceiptV1 {
-            receipt_id: display_only_unstable_id("agent-plan"),
-            plan_id: display_only_unstable_id("agent-plan"),
+            receipt_id: unset_record_id(),
+            plan_id: unset_record_id(),
             step: 1,
             action: "bounded plan-act-verify".into(),
             reason_codes: vec!["agent-spec-valid".into(), "tool-policy-authorized".into()],
-        };
+        }
+        .with_scoped_id(&scope);
         let local_policy_uses_mock_fixture =
             self.spec.provider_policy.provider == AgentProviderModeV1::Local;
         let route_receipt = ToolRouteReceiptV1 {
-            receipt_id: display_only_unstable_id("tool-route"),
+            receipt_id: unset_record_id(),
             plan_id: plan.plan_id.clone(),
             step: 1,
             requested_tool_ids: mapped_tools.canonical.clone(),
@@ -272,7 +296,8 @@ impl PlanActVerifyLoopV1 {
             } else {
                 Vec::new()
             },
-        };
+        }
+        .with_scoped_id(&scope);
 
         let provider_spec = ProviderSpecV1 {
             kind: match self.spec.provider_policy.provider {
@@ -290,28 +315,34 @@ impl PlanActVerifyLoopV1 {
                 "provider-mock-response-missing",
             );
             output.memory_grounding_receipts = memory_grounding_receipts;
-            output.repair_plan = Some(RepairPlanDisplayReceiptV1 {
-                repair_id: display_only_unstable_id("agent-repair"),
-                source_run_id: None,
-                failure_kind: "provider-config".into(),
-                candidate_repair_actions: vec![
-                    "configure a local provider mock response before execution".into(),
-                    "validate local provider route and retry".into(),
-                ],
-                required_verification: vec!["provider-routing".into()],
-                required_permits: Vec::new(),
-                risk_level: "high".into(),
-                canonical_owner: Some("aidens-provider-kit".into()),
-            });
-            output.finalization = Some(FinalizationReceiptV1 {
-                receipt_id: display_only_unstable_id("agent-finalization"),
-                step: 1,
-                outcome: "abstained-setup".into(),
-                final_state: "provider-mock-missing".into(),
-                blocked: true,
-                support_label: self.spec.support_label.to_string(),
-                reason_codes: vec!["provider-mock-response-missing".into()],
-            });
+            output.repair_plan = Some(
+                RepairPlanDisplayReceiptV1 {
+                    repair_id: unset_record_id(),
+                    source_run_id: None,
+                    failure_kind: "provider-config".into(),
+                    candidate_repair_actions: vec![
+                        "configure a local provider mock response before execution".into(),
+                        "validate local provider route and retry".into(),
+                    ],
+                    required_verification: vec!["provider-routing".into()],
+                    required_permits: Vec::new(),
+                    risk_level: "high".into(),
+                    canonical_owner: Some("aidens-provider-kit".into()),
+                }
+                .with_scoped_id(&scope),
+            );
+            output.finalization = Some(
+                FinalizationReceiptV1 {
+                    receipt_id: unset_record_id(),
+                    step: 1,
+                    outcome: "abstained-setup".into(),
+                    final_state: "provider-mock-missing".into(),
+                    blocked: true,
+                    support_label: self.spec.support_label.to_string(),
+                    reason_codes: vec!["provider-mock-response-missing".into()],
+                }
+                .with_scoped_id(&scope),
+            );
             return Ok(output);
         }
 
@@ -374,73 +405,96 @@ impl PlanActVerifyLoopV1 {
                 Ok(run_output) => run_output,
                 Err(error) => {
                     output.outcome = PlanActVerifyOutcomeV1::Abstained;
-                    output.abstention_receipt = Some(AbstentionReceiptV1 {
-                        receipt_id: display_only_unstable_id("agent-abstention"),
-                        step,
-                        reason_code: format!("runner-execution-error:{error}"),
-                        blocked_action: "provider/completion".into(),
-                        evidence: vec![error.to_string()],
-                        required_permits: Vec::new(),
-                        can_resume: false,
-                        support_impact: "degraded".into(),
-                    });
-                    output.repair_plan = Some(RepairPlanDisplayReceiptV1 {
-                        repair_id: display_only_unstable_id("agent-repair"),
-                        source_run_id: None,
-                        failure_kind: "runner-execution".into(),
-                        candidate_repair_actions: vec![
-                            "collect provider and tool-chain evidence for the error".into(),
-                            "retry with corrected local provider configuration".into(),
-                        ],
-                        required_verification: vec!["runner".into()],
-                        required_permits: Vec::new(),
-                        risk_level: "high".into(),
-                        canonical_owner: Some("aidens-provider-kit".into()),
-                    });
-                    output.finalization = Some(FinalizationReceiptV1 {
-                        receipt_id: display_only_unstable_id("agent-finalization"),
-                        step,
-                        outcome: "failed-runner-error".into(),
-                        final_state: "failed".into(),
-                        blocked: true,
-                        support_label: self.spec.support_label.to_string(),
-                        reason_codes: vec![error.to_string()],
-                    });
+                    output.abstention_receipt = Some(
+                        AbstentionReceiptV1 {
+                            receipt_id: unset_record_id(),
+                            step,
+                            reason_code: format!("runner-execution-error:{error}"),
+                            blocked_action: "provider/completion".into(),
+                            evidence: vec![error.to_string()],
+                            required_permits: Vec::new(),
+                            can_resume: false,
+                            support_impact: "degraded".into(),
+                        }
+                        .with_scoped_id(&scope),
+                    );
+                    output.repair_plan = Some(
+                        RepairPlanDisplayReceiptV1 {
+                            repair_id: unset_record_id(),
+                            source_run_id: None,
+                            failure_kind: "runner-execution".into(),
+                            candidate_repair_actions: vec![
+                                "collect provider and tool-chain evidence for the error".into(),
+                                "retry with corrected local provider configuration".into(),
+                            ],
+                            required_verification: vec!["runner".into()],
+                            required_permits: Vec::new(),
+                            risk_level: "high".into(),
+                            canonical_owner: Some("aidens-provider-kit".into()),
+                        }
+                        .with_scoped_id(&scope),
+                    );
+                    output.finalization = Some(
+                        FinalizationReceiptV1 {
+                            receipt_id: unset_record_id(),
+                            step,
+                            outcome: "failed-runner-error".into(),
+                            final_state: "failed".into(),
+                            blocked: true,
+                            support_label: self.spec.support_label.to_string(),
+                            reason_codes: vec![error.to_string()],
+                        }
+                        .with_scoped_id(&scope),
+                    );
                     return Ok(output);
                 }
             };
+            let turn_scope = scope.for_run(turn_output.receipt.context.run_id.as_str());
             let plan_id = output
                 .plan_receipts
                 .first()
                 .map(|p| p.plan_id.clone())
-                .unwrap_or_else(|| display_only_unstable_id("agent-plan"));
+                .unwrap_or_else(|| {
+                    PlanReceiptV1 {
+                        receipt_id: unset_record_id(),
+                        plan_id: unset_record_id(),
+                        step,
+                        action: "missing-plan-receipt".into(),
+                        reason_codes: Vec::new(),
+                    }
+                    .with_scoped_id(&scope)
+                    .plan_id
+                });
             output.run_output = Some(turn_output.clone());
-            output.tool_call_receipts.push(ToolCallReceiptV1 {
-                receipt_id: display_only_unstable_id("agent-tool-call"),
-                plan_id,
-                step,
-                run_id: turn_output.receipt.context.run_id.to_string(),
-                permitted_tool_calls: turn_output.receipt.permit_use_receipts.len(),
-                blocked_tool_calls: turn_output.receipt.approval_requests.len(),
-                succeeded_tool_calls: turn_output
-                    .receipt
-                    .tool_invocation_receipts
-                    .iter()
-                    .filter(|receipt| receipt.succeeded)
-                    .count(),
-                failed_tool_calls: turn_output
-                    .receipt
-                    .tool_invocation_receipts
-                    .iter()
-                    .filter(|receipt| !receipt.succeeded)
-                    .count(),
-                reason_codes: turn_output
-                    .receipt
-                    .tool_invocation_receipts
-                    .iter()
-                    .flat_map(|receipt| receipt.reason_codes.iter().cloned())
-                    .collect(),
-            });
+            output.tool_call_receipts.push(
+                ToolCallReceiptV1 {
+                    receipt_id: unset_record_id(),
+                    plan_id,
+                    step,
+                    run_id: turn_output.receipt.context.run_id.to_string(),
+                    permitted_tool_calls: turn_output.receipt.permit_use_receipts.len(),
+                    blocked_tool_calls: turn_output.receipt.approval_requests.len(),
+                    succeeded_tool_calls: turn_output
+                        .receipt
+                        .tool_invocation_receipts
+                        .iter()
+                        .filter(|receipt| receipt.succeeded)
+                        .count(),
+                    failed_tool_calls: turn_output
+                        .receipt
+                        .tool_invocation_receipts
+                        .iter()
+                        .filter(|receipt| !receipt.succeeded)
+                        .count(),
+                    reason_codes: turn_output
+                        .receipt
+                        .tool_invocation_receipts
+                        .iter()
+                        .flat_map(|receipt| receipt.reason_codes.iter().cloned())
+                        .collect(),
+                }
+                .with_scoped_id(&turn_scope),
+            );
 
             output
                 .verification_receipts
@@ -448,6 +502,7 @@ impl PlanActVerifyLoopV1 {
                     &self.spec,
                     &turn_output,
                     &mapped_tools.canonical,
+                    &turn_scope,
                 ));
             let failed_checks = output
                 .verification_receipts
@@ -457,56 +512,68 @@ impl PlanActVerifyLoopV1 {
             if failed_checks && self.spec.verification_policy.fail_closed {
                 output.outcome = PlanActVerifyOutcomeV1::Abstained;
                 let failed_checks = failed_verification_checks(&output.verification_receipts);
-                output.abstention_receipt = Some(AbstentionReceiptV1 {
-                    receipt_id: display_only_unstable_id("agent-abstention"),
-                    step,
-                    reason_code: "verification-failed".into(),
-                    blocked_action: "execution".into(),
-                    evidence: vec![turn_output.receipt.receipt_id.to_string()],
-                    required_permits: Vec::new(),
-                    can_resume: false,
-                    support_impact: "degraded".into(),
-                });
-                output.repair_plan = Some(RepairPlanDisplayReceiptV1 {
-                    repair_id: display_only_unstable_id("agent-repair"),
-                    source_run_id: Some(turn_output.receipt.context.run_id.to_string()),
-                    failure_kind: "verification-failed".into(),
-                    candidate_repair_actions: vec![
-                        "re-run with fixed verification-policy inputs".into(),
-                        "remove or correct unsupported tool-call evidence".into(),
-                    ],
-                    required_verification: failed_checks,
-                    required_permits: Vec::new(),
-                    risk_level: "moderate".into(),
-                    canonical_owner: Some("aidens-verification-kit".into()),
-                });
-                output.finalization = Some(FinalizationReceiptV1 {
-                    receipt_id: display_only_unstable_id("agent-finalization"),
-                    step,
-                    outcome: "abstained-verification".into(),
-                    final_state: format!("{:?}", turn_output.turn_receipt.final_state),
-                    blocked: true,
-                    support_label: self.spec.support_label.to_string(),
-                    reason_codes: vec!["verification-failed".into()],
-                });
+                output.abstention_receipt = Some(
+                    AbstentionReceiptV1 {
+                        receipt_id: unset_record_id(),
+                        step,
+                        reason_code: "verification-failed".into(),
+                        blocked_action: "execution".into(),
+                        evidence: vec![turn_output.receipt.receipt_id.to_string()],
+                        required_permits: Vec::new(),
+                        can_resume: false,
+                        support_impact: "degraded".into(),
+                    }
+                    .with_scoped_id(&turn_scope),
+                );
+                output.repair_plan = Some(
+                    RepairPlanDisplayReceiptV1 {
+                        repair_id: unset_record_id(),
+                        source_run_id: Some(turn_output.receipt.context.run_id.to_string()),
+                        failure_kind: "verification-failed".into(),
+                        candidate_repair_actions: vec![
+                            "re-run with fixed verification-policy inputs".into(),
+                            "remove or correct unsupported tool-call evidence".into(),
+                        ],
+                        required_verification: failed_checks,
+                        required_permits: Vec::new(),
+                        risk_level: "moderate".into(),
+                        canonical_owner: Some("aidens-verification-kit".into()),
+                    }
+                    .with_scoped_id(&turn_scope),
+                );
+                output.finalization = Some(
+                    FinalizationReceiptV1 {
+                        receipt_id: unset_record_id(),
+                        step,
+                        outcome: "abstained-verification".into(),
+                        final_state: format!("{:?}", turn_output.turn_receipt.final_state),
+                        blocked: true,
+                        support_label: self.spec.support_label.to_string(),
+                        reason_codes: vec!["verification-failed".into()],
+                    }
+                    .with_scoped_id(&turn_scope),
+                );
                 return Ok(output);
             }
 
             if turn_output.turn_receipt.final_state == TurnFinalStateV1::FinalOutput {
                 output.outcome = PlanActVerifyOutcomeV1::Success;
-                output.finalization = Some(FinalizationReceiptV1 {
-                    receipt_id: display_only_unstable_id("agent-finalization"),
-                    step,
-                    outcome: "success".into(),
-                    final_state: "FinalOutput".into(),
-                    blocked: false,
-                    support_label: self.spec.support_label.to_string(),
-                    reason_codes: if local_policy_uses_mock_fixture {
-                        vec!["provider-policy-local-routed-to-explicit-mock-fixture".into()]
-                    } else {
-                        Vec::new()
-                    },
-                });
+                output.finalization = Some(
+                    FinalizationReceiptV1 {
+                        receipt_id: unset_record_id(),
+                        step,
+                        outcome: "success".into(),
+                        final_state: "FinalOutput".into(),
+                        blocked: false,
+                        support_label: self.spec.support_label.to_string(),
+                        reason_codes: if local_policy_uses_mock_fixture {
+                            vec!["provider-policy-local-routed-to-explicit-mock-fixture".into()]
+                        } else {
+                            Vec::new()
+                        },
+                    }
+                    .with_scoped_id(&turn_scope),
+                );
                 return Ok(output);
             }
 
@@ -514,96 +581,114 @@ impl PlanActVerifyLoopV1 {
                 output.outcome = PlanActVerifyOutcomeV1::Abstained;
                 let stop_reasons = turn_output_block_reason_codes(&turn_output);
                 let blocked_action = blocked_turn_action(turn_output.turn_receipt.final_state);
-                output.abstention_receipt = Some(AbstentionReceiptV1 {
-                    receipt_id: display_only_unstable_id("agent-abstention"),
-                    step,
-                    reason_code: format!("turn-blocked:{}", stop_reasons.join("|")),
-                    blocked_action: blocked_action.into(),
-                    evidence: {
-                        let mut evidence = vec![turn_output.receipt.receipt_id.to_string()];
-                        evidence.extend(stop_reasons);
-                        evidence
-                    },
-                    required_permits: turn_output
-                        .receipt
-                        .approval_requests
-                        .iter()
-                        .map(|request| request.tool_id.clone())
-                        .collect(),
-                    can_resume: !turn_output.receipt.approval_requests.is_empty(),
-                    support_impact: "deferred".into(),
-                });
-                output.repair_plan = Some(RepairPlanDisplayReceiptV1 {
-                    repair_id: display_only_unstable_id("agent-repair"),
-                    source_run_id: Some(turn_output.receipt.context.run_id.to_string()),
-                    failure_kind: "blocked".into(),
-                    candidate_repair_actions: vec![
-                        "request permits for blocked tools".into(),
-                        "inspect stop rule codes and adjust tool authority".into(),
-                        "tighten tool policy to explicit writable tools".into(),
-                    ],
-                    required_verification: turn_output
-                        .receipt
-                        .stop_rule_receipts
-                        .iter()
-                        .flat_map(|receipt| receipt.reason_codes.iter().cloned())
-                        .collect(),
-                    required_permits: turn_output
-                        .receipt
-                        .approval_requests
-                        .iter()
-                        .map(|request| request.tool_id.clone())
-                        .collect(),
-                    risk_level: "moderate".into(),
-                    canonical_owner: Some("aidens-tool-kit".into()),
-                });
-                output.finalization = Some(FinalizationReceiptV1 {
-                    receipt_id: display_only_unstable_id("agent-finalization"),
-                    step,
-                    outcome: "abstained-blocked".into(),
-                    final_state: format!("{:?}", turn_output.turn_receipt.final_state),
-                    blocked: true,
-                    support_label: self.spec.support_label.to_string(),
-                    reason_codes: vec!["turn-blocked".into()],
-                });
+                output.abstention_receipt = Some(
+                    AbstentionReceiptV1 {
+                        receipt_id: unset_record_id(),
+                        step,
+                        reason_code: format!("turn-blocked:{}", stop_reasons.join("|")),
+                        blocked_action: blocked_action.into(),
+                        evidence: {
+                            let mut evidence = vec![turn_output.receipt.receipt_id.to_string()];
+                            evidence.extend(stop_reasons);
+                            evidence
+                        },
+                        required_permits: turn_output
+                            .receipt
+                            .approval_requests
+                            .iter()
+                            .map(|request| request.tool_id.clone())
+                            .collect(),
+                        can_resume: !turn_output.receipt.approval_requests.is_empty(),
+                        support_impact: "deferred".into(),
+                    }
+                    .with_scoped_id(&turn_scope),
+                );
+                output.repair_plan = Some(
+                    RepairPlanDisplayReceiptV1 {
+                        repair_id: unset_record_id(),
+                        source_run_id: Some(turn_output.receipt.context.run_id.to_string()),
+                        failure_kind: "blocked".into(),
+                        candidate_repair_actions: vec![
+                            "request permits for blocked tools".into(),
+                            "inspect stop rule codes and adjust tool authority".into(),
+                            "tighten tool policy to explicit writable tools".into(),
+                        ],
+                        required_verification: turn_output
+                            .receipt
+                            .stop_rule_receipts
+                            .iter()
+                            .flat_map(|receipt| receipt.reason_codes.iter().cloned())
+                            .collect(),
+                        required_permits: turn_output
+                            .receipt
+                            .approval_requests
+                            .iter()
+                            .map(|request| request.tool_id.clone())
+                            .collect(),
+                        risk_level: "moderate".into(),
+                        canonical_owner: Some("aidens-tool-kit".into()),
+                    }
+                    .with_scoped_id(&turn_scope),
+                );
+                output.finalization = Some(
+                    FinalizationReceiptV1 {
+                        receipt_id: unset_record_id(),
+                        step,
+                        outcome: "abstained-blocked".into(),
+                        final_state: format!("{:?}", turn_output.turn_receipt.final_state),
+                        blocked: true,
+                        support_label: self.spec.support_label.to_string(),
+                        reason_codes: vec!["turn-blocked".into()],
+                    }
+                    .with_scoped_id(&turn_scope),
+                );
                 return Ok(output);
             }
 
             if step >= max_turns {
                 output.outcome = PlanActVerifyOutcomeV1::Abstained;
-                output.abstention_receipt = Some(AbstentionReceiptV1 {
-                    receipt_id: display_only_unstable_id("agent-abstention"),
-                    step,
-                    reason_code: "max-turns-exhausted".into(),
-                    blocked_action: "repeat".into(),
-                    evidence: vec![turn_output.receipt.receipt_id.to_string()],
-                    required_permits: Vec::new(),
-                    can_resume: true,
-                    support_impact: "degraded".into(),
-                });
-                output.finalization = Some(FinalizationReceiptV1 {
-                    receipt_id: display_only_unstable_id("agent-finalization"),
-                    step,
-                    outcome: "abstained-bounds-exhausted".into(),
-                    final_state: format!("{:?}", turn_output.turn_receipt.final_state),
-                    blocked: true,
-                    support_label: self.spec.support_label.to_string(),
-                    reason_codes: vec!["max-turns-exhausted".into()],
-                });
+                output.abstention_receipt = Some(
+                    AbstentionReceiptV1 {
+                        receipt_id: unset_record_id(),
+                        step,
+                        reason_code: "max-turns-exhausted".into(),
+                        blocked_action: "repeat".into(),
+                        evidence: vec![turn_output.receipt.receipt_id.to_string()],
+                        required_permits: Vec::new(),
+                        can_resume: true,
+                        support_impact: "degraded".into(),
+                    }
+                    .with_scoped_id(&turn_scope),
+                );
+                output.finalization = Some(
+                    FinalizationReceiptV1 {
+                        receipt_id: unset_record_id(),
+                        step,
+                        outcome: "abstained-bounds-exhausted".into(),
+                        final_state: format!("{:?}", turn_output.turn_receipt.final_state),
+                        blocked: true,
+                        support_label: self.spec.support_label.to_string(),
+                        reason_codes: vec!["max-turns-exhausted".into()],
+                    }
+                    .with_scoped_id(&turn_scope),
+                );
                 return Ok(output);
             }
         }
 
         output.outcome = PlanActVerifyOutcomeV1::RepairNeeded;
-        output.finalization = Some(FinalizationReceiptV1 {
-            receipt_id: display_only_unstable_id("agent-finalization"),
-            step: output.turns_used,
-            outcome: "repair-needed".into(),
-            final_state: "repair".into(),
-            blocked: true,
-            support_label: self.spec.support_label.to_string(),
-            reason_codes: vec!["loop-exited-without-success".into()],
-        });
+        output.finalization = Some(
+            FinalizationReceiptV1 {
+                receipt_id: unset_record_id(),
+                step: output.turns_used,
+                outcome: "repair-needed".into(),
+                final_state: "repair".into(),
+                blocked: true,
+                support_label: self.spec.support_label.to_string(),
+                reason_codes: vec!["loop-exited-without-success".into()],
+            }
+            .with_scoped_id(&scope),
+        );
         Ok(output)
     }
 }

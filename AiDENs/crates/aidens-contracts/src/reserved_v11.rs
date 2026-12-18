@@ -178,10 +178,16 @@ impl RegionNodeV1 {
         label: impl Into<String>,
         source_artifact_id: Option<ArtifactId>,
     ) -> Self {
+        let label = label.into();
+        let node_id = RecordIdMaterial::new("region-node")
+            .debug(&node_kind)
+            .part(&label)
+            .opt(source_artifact_id.as_ref().map(ArtifactId::as_str))
+            .id();
         Self {
-            node_id: display_only_unstable_id("region-node"),
+            node_id,
             node_kind,
-            label: label.into(),
+            label,
             source_artifact_id,
             reason_codes: vec!["region-node-defined".into()],
         }
@@ -202,11 +208,17 @@ impl RegionEdgeV1 {
         to_node_id: ArtifactId,
         relation: impl Into<String>,
     ) -> Self {
+        let relation = relation.into();
+        let edge_id = RecordIdMaterial::new("region-edge")
+            .part(from_node_id.as_str())
+            .part(to_node_id.as_str())
+            .part(&relation)
+            .id();
         Self {
-            edge_id: display_only_unstable_id("region-edge"),
+            edge_id,
             from_node_id,
             to_node_id,
-            relation: relation.into(),
+            relation,
         }
     }
 }
@@ -222,10 +234,15 @@ impl RegionHyperedgeV1 {
     pub fn new(mut node_ids: Vec<ArtifactId>, relation: impl Into<String>) -> Self {
         node_ids.sort();
         node_ids.dedup();
+        let relation = relation.into();
+        let hyperedge_id = RecordIdMaterial::new("region-hyperedge")
+            .ids(&node_ids)
+            .part(&relation)
+            .id();
         Self {
-            hyperedge_id: display_only_unstable_id("region-hyperedge"),
+            hyperedge_id,
             node_ids,
-            relation: relation.into(),
+            relation,
         }
     }
 }
@@ -248,10 +265,16 @@ impl RegionFactorV1 {
     ) -> Self {
         scope_node_ids.sort();
         scope_node_ids.dedup();
+        let factor_kind = factor_kind.into();
+        let factor_id = RecordIdMaterial::new("region-factor")
+            .ids(&scope_node_ids)
+            .part(&factor_kind)
+            .part(format!("f64-bits:{:016x}", weight.to_bits()))
+            .id();
         Self {
-            factor_id: display_only_unstable_id("region-factor"),
+            factor_id,
             scope_node_ids,
-            factor_kind: factor_kind.into(),
+            factor_kind,
             weight,
             reason_codes: vec!["bounded-region-factor".into()],
         }
@@ -303,8 +326,17 @@ impl RegionContractV1 {
         factor_ids.dedup();
         let local_repair_allowed =
             graph_kind == RegionGraphKindV1::Repair || graph_kind == RegionGraphKindV1::Inference;
+        let contract_id = RecordIdMaterial::new("region-contract")
+            .part(graph_id.as_str())
+            .debug(&graph_kind)
+            .part(region_id.as_str())
+            .ids(&node_ids)
+            .ids(&boundary_node_ids)
+            .ids(&factor_ids)
+            .part(max_nodes.to_string())
+            .id();
         Self {
-            contract_id: display_only_unstable_id("region-contract"),
+            contract_id,
             kind: ArtifactKindV1::RegionContract,
             graph_id,
             graph_kind,
@@ -688,8 +720,8 @@ impl KernelResidualReportV1 {
     ) -> Self {
         let delta = (previous_value - current_value).abs();
         let converged = current_value <= threshold;
-        Self {
-            residual_id: display_only_unstable_id("residual"),
+        let mut record = Self {
+            residual_id: unset_record_id(),
             kind: ArtifactKindV1::Residual,
             graph_id,
             region_id,
@@ -720,7 +752,12 @@ impl KernelResidualReportV1 {
                 ),
             ],
             measured_at: Utc::now(),
-        }
+        };
+        record.residual_id = content_record_id("residual", &record, |probe| {
+            probe.residual_id = unset_record_id();
+            probe.measured_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn blocks_promotion_as_exact(&self) -> bool {
@@ -770,8 +807,8 @@ impl KernelSyndromeReportV1 {
         contradiction_witness_id: ArtifactId,
         affected_claim_ids: Vec<ArtifactId>,
     ) -> Self {
-        Self {
-            syndrome_id: display_only_unstable_id("syndrome"),
+        let mut record = Self {
+            syndrome_id: unset_record_id(),
             kind: ArtifactKindV1::Syndrome,
             syndrome_kind: KernelSyndromeKindDisplayV1::Contradiction,
             graph_id,
@@ -797,7 +834,12 @@ impl KernelSyndromeReportV1 {
                 ),
             ],
             emitted_at: Utc::now(),
-        }
+        };
+        record.syndrome_id = content_record_id("syndrome", &record, |probe| {
+            probe.syndrome_id = unset_record_id();
+            probe.emitted_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn requires_canonical_repair(&self) -> bool {
@@ -851,8 +893,8 @@ impl OracleSliceRequestV1 {
         } else {
             OracleAgreementV1::BoundedDisagreement
         };
-        Self {
-            request_id: display_only_unstable_id("oracle-slice-request"),
+        let mut record = Self {
+            request_id: unset_record_id(),
             kind: ArtifactKindV1::OracleSliceRequest,
             graph_id,
             region_id,
@@ -868,7 +910,12 @@ impl OracleSliceRequestV1 {
                 vec!["oracle-slice-bounded-disagreement".into()]
             },
             requested_at: Utc::now(),
-        }
+        };
+        record.request_id = content_record_id("oracle-slice-request", &record, |probe| {
+            probe.request_id = unset_record_id();
+            probe.requested_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn has_bounded_semantic_diff(&self) -> bool {
@@ -939,8 +986,8 @@ impl ConvergenceReportV1 {
         if residual_degraded {
             reason_codes.push("kernel-residual-above-threshold".into());
         }
-        Self {
-            report_id: display_only_unstable_id("convergence-report"),
+        let mut record = Self {
+            report_id: unset_record_id(),
             kind: ArtifactKindV1::ConvergenceReport,
             graph_id,
             graph_kind,
@@ -957,7 +1004,12 @@ impl ConvergenceReportV1 {
             oscillation_detected,
             reason_codes,
             recorded_at: Utc::now(),
-        }
+        };
+        record.report_id = content_record_id("convergence-report", &record, |probe| {
+            probe.report_id = unset_record_id();
+            probe.recorded_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn has_explicit_stop_rule_evidence(&self) -> bool {
@@ -1027,8 +1079,8 @@ impl KernelRunDisplayReportV1 {
         if !syndromes.is_empty() {
             reason_codes.push("kernel-run-has-syndrome-evidence".into());
         }
-        Self {
-            receipt_id: display_only_unstable_id("kernel-run-report"),
+        let mut record = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::KernelRunReport,
             graph_id: graph.graph_id.clone(),
             graph_kind: graph.graph_kind,
@@ -1062,7 +1114,12 @@ impl KernelRunDisplayReportV1 {
                 ),
             ],
             recorded_at: Utc::now(),
-        }
+        };
+        record.receipt_id = content_record_id("kernel-run-report", &record, |probe| {
+            probe.receipt_id = unset_record_id();
+            probe.recorded_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn convergence_is_evidenced(&self) -> bool {
@@ -1126,8 +1183,8 @@ pub struct InvariantBudgetV1 {
 
 impl InvariantBudgetV1 {
     pub fn full_history() -> Self {
-        Self {
-            budget_id: display_only_unstable_id("invariant-budget"),
+        let mut record = Self {
+            budget_id: unset_record_id(),
             kind: ArtifactKindV1::InvariantBudget,
             history_budget_label: "full-history-preserved".into(),
             as_of_query_horizon: "all-recorded-history".into(),
@@ -1147,7 +1204,12 @@ impl InvariantBudgetV1 {
             approval_receipt_ids: Vec::new(),
             reason_codes: vec!["full-history-budget-preserves-as-of-queries".into()],
             declared_at: Utc::now(),
-        }
+        };
+        record.budget_id = content_record_id("invariant-budget", &record, |probe| {
+            probe.budget_id = unset_record_id();
+            probe.declared_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn with_removal_limits(
@@ -1231,8 +1293,8 @@ impl SupportCoreV1 {
         let accepted_claim_ids = sorted_unique_artifact_ids(accepted_claim_ids);
         let mut all_support_claim_ids = support_claim_ids;
         all_support_claim_ids.extend(accepted_claim_ids.clone());
-        Self {
-            support_core_id: display_only_unstable_id("support-core"),
+        let mut record = Self {
+            support_core_id: unset_record_id(),
             kind: ArtifactKindV1::SupportCore,
             accepted_claim_ids,
             support_claim_ids: sorted_unique_artifact_ids(all_support_claim_ids),
@@ -1247,7 +1309,12 @@ impl SupportCoreV1 {
                 "canonical-support-expression-owner",
             ),
             computed_at: Utc::now(),
-        }
+        };
+        record.support_core_id = content_record_id("support-core", &record, |probe| {
+            probe.support_core_id = unset_record_id();
+            probe.computed_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn claim_is_support(&self, claim_id: &ArtifactId) -> bool {
@@ -1352,8 +1419,8 @@ impl RemovalFrontierV1 {
             || !blocked_evidence_ids.is_empty()
             || !blocked_receipt_ids.is_empty();
 
-        Self {
-            frontier_id: display_only_unstable_id("removal-frontier"),
+        let mut record = Self {
+            frontier_id: unset_record_id(),
             kind: ArtifactKindV1::RemovalFrontier,
             support_core_id: support_core.support_core_id.clone(),
             candidate_claim_ids,
@@ -1377,7 +1444,12 @@ impl RemovalFrontierV1 {
                 "canonical-removal-support-owner",
             ),
             computed_at: Utc::now(),
-        }
+        };
+        record.frontier_id = content_record_id("removal-frontier", &record, |probe| {
+            probe.frontier_id = unset_record_id();
+            probe.computed_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn is_blocked(&self) -> bool {
@@ -1432,8 +1504,8 @@ impl SubtractionPlanV1 {
         }
         let blocked = frontier.is_blocked()
             || (!frontier.candidate_receipt_ids.is_empty() && !budget.allows_receipt_compaction());
-        Self {
-            plan_id: display_only_unstable_id("subtraction-plan"),
+        let mut record = Self {
+            plan_id: unset_record_id(),
             kind: ArtifactKindV1::SubtractionPlan,
             operator,
             support_core_id: support_core.support_core_id.clone(),
@@ -1455,7 +1527,12 @@ impl SubtractionPlanV1 {
                 "canonical-subtraction-retraction-owner",
             ),
             planned_at: Utc::now(),
-        }
+        };
+        record.plan_id = content_record_id("subtraction-plan", &record, |probe| {
+            probe.plan_id = unset_record_id();
+            probe.planned_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn is_lawful_append_only_reduction(&self) -> bool {
@@ -1523,8 +1600,8 @@ impl HistoryPreservationReportV1 {
         if digest_stable {
             reason_codes.push("before-after-digests-stable".into());
         }
-        Self {
-            report_id: display_only_unstable_id("history-preservation-report"),
+        let mut record = Self {
+            report_id: unset_record_id(),
             kind: ArtifactKindV1::HistoryPreservationReport,
             plan_id: plan.plan_id.clone(),
             invariant_budget_id: budget.budget_id.clone(),
@@ -1539,7 +1616,12 @@ impl HistoryPreservationReportV1 {
             degraded,
             reason_codes,
             recorded_at: Utc::now(),
-        }
+        };
+        record.report_id = content_record_id("history-preservation-report", &record, |probe| {
+            probe.report_id = unset_record_id();
+            probe.recorded_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn preserves_declared_history(&self) -> bool {
@@ -1581,8 +1663,8 @@ impl CompactionReportV1 {
     ) -> Self {
         let compacted =
             plan.is_lawful_append_only_reduction() && report.preserves_declared_history();
-        Self {
-            receipt_id: display_only_unstable_id("compaction-report"),
+        let mut record = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::CompactionReport,
             plan_id: plan.plan_id.clone(),
             support_core_id: plan.support_core_id.clone(),
@@ -1605,7 +1687,12 @@ impl CompactionReportV1 {
                 vec!["compaction-blocked-by-history-preservation".into()]
             },
             compacted_at: Utc::now(),
-        }
+        };
+        record.receipt_id = content_record_id("compaction-report", &record, |probe| {
+            probe.receipt_id = unset_record_id();
+            probe.compacted_at = DateTime::<Utc>::default();
+        });
+        record
     }
 }
 

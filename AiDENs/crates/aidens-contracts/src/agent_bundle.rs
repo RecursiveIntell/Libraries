@@ -318,6 +318,8 @@ impl AiDENsRunBundleV2 {
         failure: AiDENsRunFailureTaxonomyV1,
     ) -> Self {
         let trace_ctx = canonical_execution_context.trace_ctx.clone();
+        let attempt_generated = canonical_execution_context.attempt_id.is_none();
+        let trial_generated = canonical_execution_context.trial_id.is_none();
         let attempt_id = canonical_execution_context
             .attempt_id
             .clone()
@@ -326,9 +328,9 @@ impl AiDENsRunBundleV2 {
             .trial_id
             .clone()
             .unwrap_or_else(StackTrialId::generate);
-        Self {
+        let mut record = Self {
             schema: Self::SCHEMA.into(),
-            bundle_id: display_only_unstable_id("aidens-run-bundle-v2"),
+            bundle_id: unset_record_id(),
             ownership: "AiDENs-local operator run bundle; canonical execution, trace, identity, receipt, memory, and verification semantics remain in owner crates.".into(),
             run_id: run_id.into(),
             profile: profile.into(),
@@ -374,7 +376,23 @@ impl AiDENsRunBundleV2 {
                 ),
             ],
             blocked_checks: Vec::new(),
-        }
+        };
+        // Wall-clock fields (creation time, elapsed time, deadlines) and
+        // locally generated attempt/trial IDs are not stable material.
+        record.bundle_id = content_record_id("aidens-run-bundle-v2", &record, |probe| {
+            probe.bundle_id = unset_record_id();
+            probe.created_at = DateTime::<Utc>::default();
+            probe.budget.elapsed_ms = 0;
+            probe.budget.deadline = None;
+            probe.canonical_execution_context.deadline = None;
+            if attempt_generated {
+                probe.attempt_id = StackAttemptId::new("aidens-generated-attempt-id");
+            }
+            if trial_generated {
+                probe.trial_id = StackTrialId::new("aidens-generated-trial-id");
+            }
+        });
+        record
     }
 }
 
@@ -443,9 +461,9 @@ impl AiDENsRunBundleV3 {
         agent_spec_digest: DisplayDigestV1,
     ) -> Self {
         let trace_ctx = canonical_execution_context.trace_ctx.clone();
-        Self {
+        let mut record = Self {
             schema: Self::SCHEMA.into(),
-            bundle_id: display_only_unstable_id("aidens-run-bundle-v3"),
+            bundle_id: unset_record_id(),
             ownership:
                 "AiDENs-local operator run bundle; canonical execution, trace, identity, receipt, memory, and verification semantics remain in owner crates.".into(),
             run_id: run_id.into(),
@@ -505,6 +523,16 @@ impl AiDENsRunBundleV3 {
                 ),
             ],
             blocked_checks: Vec::new(),
-        }
+        };
+        // Wall-clock fields (creation time, elapsed time, deadlines) are not
+        // stable material.
+        record.bundle_id = content_record_id("aidens-run-bundle-v3", &record, |probe| {
+            probe.bundle_id = unset_record_id();
+            probe.created_at = DateTime::<Utc>::default();
+            probe.budget.elapsed_ms = 0;
+            probe.budget.deadline = None;
+            probe.canonical_execution_context.deadline = None;
+        });
+        record
     }
 }
