@@ -103,8 +103,19 @@ pub struct SupersessionReceipt {
 impl SupersessionReceipt {
     /// Create a new supersession receipt from superseded and superseding records.
     pub fn new(superseded: BitemporalRecord, superseding: BitemporalRecord) -> Self {
-        let superseded_digest = Self::digest_record(&superseded);
-        let superseding_digest = Self::digest_record(&superseding);
+        Self::new_with_values(&superseded, &superseding)
+    }
+
+    /// Create a supersession receipt that also binds the domain values of both
+    /// records. `new` only accepts `BitemporalRecord<()>` and hashes id +
+    /// timestamps, so value changes were invisible to the receipt; this
+    /// constructor includes a canonical JSON digest of each value.
+    pub fn new_with_values<T: Serialize>(
+        superseded: &BitemporalRecord<T>,
+        superseding: &BitemporalRecord<T>,
+    ) -> Self {
+        let superseded_digest = Self::digest_record_with_value(superseded);
+        let superseding_digest = Self::digest_record_with_value(superseding);
 
         let receipt_content = format!(
             "supersession:v1:{}:{}:{}:{}:{}:{}",
@@ -118,10 +129,10 @@ impl SupersessionReceipt {
         let receipt_digest = format!("{:x}", Sha256::digest(receipt_content.as_bytes()));
 
         Self {
-            superseding_id: superseding.id,
+            superseding_id: superseding.id.clone(),
             superseding_recorded_time: superseding.recorded_time,
             superseded: SupersessionTarget {
-                superseded_id: superseded.id,
+                superseded_id: superseded.id.clone(),
                 superseded_recorded_time: superseded.recorded_time,
             },
             superseding_digest,
@@ -130,14 +141,39 @@ impl SupersessionReceipt {
         }
     }
 
-    fn digest_record<T>(record: &BitemporalRecord<T>) -> String {
+    fn digest_record_with_value<T: Serialize>(record: &BitemporalRecord<T>) -> String {
+        let value = canonical_value_json(&record.value);
         let content = format!(
-            "record:v1:{}:{}:{}",
+            "record:v2:{}:{}:{}:{}:{}",
             record.id,
             record.valid_time.timestamp(),
-            record.recorded_time.timestamp()
+            record.recorded_time.timestamp(),
+            value.len(),
+            value
         );
         format!("{:x}", Sha256::digest(content.as_bytes()))
+    }
+
+}
+
+/// Canonical JSON of a value: object keys sorted recursively so that map
+/// iteration order cannot change the digest.
+fn canonical_value_json<T: Serialize>(value: &T) -> String {
+    fn sort(v: serde_json_digest::Value) -> serde_json_digest::Value {
+        use serde_json_digest::Value;
+        match v {
+            Value::Object(m) => {
+                let mut entries: Vec<_> = m.into_iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                Value::Object(entries.into_iter().map(|(k, v)| (k, sort(v))).collect())
+            }
+            Value::Array(a) => Value::Array(a.into_iter().map(sort).collect()),
+            other => other,
+        }
+    }
+    match serde_json_digest::to_value(value) {
+        Ok(v) => sort(v).to_string(),
+        Err(_) => String::from("<unserializable>"),
     }
 }
 
