@@ -86,7 +86,7 @@ const STARTER_PROFILE_LIMITS: &[(&str, &str)] = &[
     ),
     (
         "aidens-profile-desktop",
-        "no desktop UI ships; the profile is the plan a desktop shell runs under",
+        "the agent runner does not accept this profile yet; the aidens-desktop app inspects runs and decides approvals",
     ),
     (
         "aidens-profile-memory",

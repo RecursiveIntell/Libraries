@@ -1,7 +1,8 @@
 //! Desktop-assistant profile: an interactive local assistant with a person at
 //! the keyboard. It can read and search local files and propose changes, but it
-//! never applies them on its own. AiDENs ships no desktop UI; this profile is the
-//! plan a local desktop shell runs under.
+//! never applies them on its own. The `aidens-desktop` crate is the local app
+//! for inspecting runs and deciding approvals; the agent runner does not accept
+//! this profile yet, so this plan is not something an agent can run under.
 
 use aidens_contracts::{
     AiDENsAppPlanV1, CanonicalToolSideEffectClass, MemoryModeV1, ReportLevelV1, RiskDisclosureV1,
@@ -9,7 +10,7 @@ use aidens_contracts::{
 
 pub const PROFILE_ID: &str = "desktop-assistant";
 pub const SUPPORT_TIER: &str = "starter-local";
-pub const NON_GOAL: &str = "no desktop UI ships with AiDENs";
+pub const NON_GOAL: &str = "the agent runner does not accept this profile yet";
 
 /// Tool bundles this profile turns on. Every one is read-only.
 pub const ENABLED_TOOL_BUNDLES: &[&str] = &[

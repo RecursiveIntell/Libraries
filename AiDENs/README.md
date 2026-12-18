@@ -18,13 +18,31 @@ application config can select different bundles.
 | `memory-agent` | `aidens-profile-memory` | starter-local | memory plan and store configuration; generic runs do not inject remembered evidence |
 | `autonomous-daemon` | `aidens-profile-daemon` | starter-local | read-only defaults and separate queue controls; no unattended worker |
 | `research-workbench` | `aidens-profile-research` | starter-local | read-only local sources with full receipts for citations; no built-in web search yet |
-| `desktop-assistant` | `aidens-profile-desktop` | starter-local | interactive local assistant that reads and proposes changes; no desktop UI ships |
+| `desktop-assistant` | `aidens-profile-desktop` | starter-local | interactive local assistant that reads and proposes changes; the agent runner does not accept it yet |
 
 Use `aidens-cli profile list` and `aidens-cli profile explain <id>` to see the
 same table from the code. From Rust, the plans are in `aidens::prelude` (for
 example `memory_agent_plan`) and the packages are under `aidens::profiles`.
 The standalone profile packages are version 0.2.0; the published 0.1.0
 versions were disabled scaffolds.
+
+## Desktop app
+
+`aidens-desktop` is a local app for operating a workspace: runs with their
+receipts and digest checks, pending approval requests with approve and deny
+(decided through the permit contracts and recorded in a hash-chained decision
+log), the daemon queue and recurring schedules, the starter profiles, and
+starting a run with approved permits attached. It is a small Rust server that
+renders plain HTML with no scripts; open it in a browser or an app-mode window.
+
+```bash
+cd AiDENs
+cargo run -p aidens-desktop -- --workspace ~/aidens-workspace
+# then open the printed http://127.0.0.1:7878/?token=... address
+```
+
+Why it is built this way, the workspace layout, the approval flow and its
+limits are in [docs/desktop-app.md](docs/desktop-app.md).
 
 ## Recorded support status
 

@@ -9,6 +9,7 @@ aidens,aidens-config,0.1.0,crates/aidens-config/Cargo.toml,crates/aidens-config,
 aidens,aidens-contracts,0.1.0,crates/aidens-contracts/Cargo.toml,crates/aidens-contracts,workspace_member,1,0,0,False,True,False,chrono;schemars;serde;serde_json;sha2;uuid
 aidens,aidens-daemon-kit,0.1.0,crates/aidens-daemon-kit/Cargo.toml,crates/aidens-daemon-kit,workspace_member,1,0,0,False,True,False,aidens-contracts;aidens-queue-kit;aidens-schedule-kit;aidens-wake-kit;chrono;serde;serde_json;thiserror
 aidens,aidens-delegation-kit,0.1.0,crates/aidens-delegation-kit/Cargo.toml,crates/aidens-delegation-kit,workspace_member,1,0,0,False,True,False,authority-delegation;serde;thiserror
+aidens,aidens-desktop,0.1.0,crates/aidens-desktop/Cargo.toml,crates/aidens-desktop,workspace_member,7,1,0,False,True,True,aidens-app-kit;aidens-cli;aidens-contracts;aidens-daemon-kit;aidens-permit-kit;aidens-profile-desktop;aidens-queue-kit;aidens-receipts;aidens-schedule-kit;anyhow;axum;chrono;clap;getrandom;serde;serde_json;tokio
 aidens,aidens-governance-kit,0.1.0,crates/aidens-governance-kit/Cargo.toml,crates/aidens-governance-kit,workspace_member,1,0,0,False,True,False,aidens-contracts;serde;serde_json;thiserror
 aidens,aidens-kernel-kit,0.1.0,crates/aidens-kernel-kit/Cargo.toml,crates/aidens-kernel-kit,workspace_member,1,0,0,False,True,False,aidens-contracts;serde;serde_json;thiserror;chrono
 aidens,aidens-memory-kit,0.1.0,crates/aidens-memory-kit/Cargo.toml,crates/aidens-memory-kit,workspace_member,1,0,0,False,True,False,aidens-contracts;aidens-receipts;chrono;serde;serde_json;thiserror
