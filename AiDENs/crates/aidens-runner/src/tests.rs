@@ -1398,3 +1398,53 @@ async fn provider_deadline_bounds_a_pending_completion() {
 async fn provider_deadline_rejects_a_late_ready_completion() {
     assert_provider_deadline_is_receipted(true).await;
 }
+
+#[tokio::test]
+async fn plan_act_verify_receipt_ids_are_content_derived_and_repeatable() {
+    let spec = p26_loop_spec(false, AgentMemoryModeV1::Fixture, false);
+    let first = PlanActVerifyLoopV1::new(spec.clone())
+        .execute("need provider config")
+        .await
+        .unwrap();
+    let second = PlanActVerifyLoopV1::new(spec.clone())
+        .execute("need provider config")
+        .await
+        .unwrap();
+
+    let abstention_id = |output: &PlanActVerifyLoopV1Output| {
+        output
+            .abstention_receipt
+            .as_ref()
+            .map(|receipt| receipt.receipt_id.clone())
+    };
+    let repair_id = |output: &PlanActVerifyLoopV1Output| {
+        output
+            .repair_plan
+            .as_ref()
+            .map(|repair| repair.repair_id.clone())
+    };
+    let finalization_id = |output: &PlanActVerifyLoopV1Output| {
+        output
+            .finalization
+            .as_ref()
+            .map(|finalization| finalization.receipt_id.clone())
+    };
+    assert!(abstention_id(&first).is_some());
+    assert_eq!(abstention_id(&first), abstention_id(&second));
+    assert_eq!(repair_id(&first), repair_id(&second));
+    assert_eq!(finalization_id(&first), finalization_id(&second));
+    assert_ne!(abstention_id(&first), finalization_id(&first));
+    assert!(first
+        .abstention_receipt
+        .as_ref()
+        .is_some_and(|receipt| !receipt.receipt_id.as_str().contains("local-process-seq")));
+
+    // A different agent spec scopes its receipts differently.
+    let mut other_spec = spec;
+    other_spec.agent_id = format!("{}-other", other_spec.agent_id);
+    let other = PlanActVerifyLoopV1::new(other_spec)
+        .execute("need provider config")
+        .await
+        .unwrap();
+    assert_ne!(abstention_id(&first), abstention_id(&other));
+}

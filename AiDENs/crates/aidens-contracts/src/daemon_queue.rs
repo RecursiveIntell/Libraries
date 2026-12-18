@@ -362,8 +362,8 @@ impl SafeModeReportV1 {
         affected_job_id: Option<ArtifactId>,
         reason: impl Into<String>,
     ) -> Self {
-        Self {
-            receipt_id: display_only_unstable_id("safe-mode"),
+        let mut record = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::SafeMode,
             namespace_id,
             operation,
@@ -374,7 +374,12 @@ impl SafeModeReportV1 {
             drain_allowed: true,
             reason_codes: vec![reason.into()],
             recorded_at: Utc::now(),
-        }
+        };
+        record.receipt_id = content_record_id("safe-mode", &record, |probe| {
+            probe.receipt_id = unset_record_id();
+            probe.recorded_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn blocks_new_risky_jobs_but_allows_drain(&self) -> bool {
@@ -402,8 +407,8 @@ impl DuplicateSuppressionReportV1 {
         existing_job_id: ArtifactId,
         suppressed_source_kind: impl Into<String>,
     ) -> Self {
-        Self {
-            receipt_id: display_only_unstable_id("duplicate-suppression"),
+        let mut record = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::DuplicateSuppression,
             namespace_id,
             idempotency_key: idempotency_key.into(),
@@ -411,7 +416,12 @@ impl DuplicateSuppressionReportV1 {
             suppressed_source_kind: suppressed_source_kind.into(),
             reason_codes: vec!["duplicate-logical-job-suppressed".into()],
             recorded_at: Utc::now(),
-        }
+        };
+        record.receipt_id = content_record_id("duplicate-suppression", &record, |probe| {
+            probe.receipt_id = unset_record_id();
+            probe.recorded_at = DateTime::<Utc>::default();
+        });
+        record
     }
 }
 
@@ -440,8 +450,8 @@ impl QueueHopReportV1 {
         to_state: JobStateV1,
         reason: impl Into<String>,
     ) -> Self {
-        Self {
-            receipt_id: display_only_unstable_id("queue-hop"),
+        let mut record = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::QueueHop,
             namespace_id,
             job_id,
@@ -451,6 +461,11 @@ impl QueueHopReportV1 {
             to_state,
             reason_codes: vec![reason.into()],
             recorded_at: Utc::now(),
-        }
+        };
+        record.receipt_id = content_record_id("queue-hop", &record, |probe| {
+            probe.receipt_id = unset_record_id();
+            probe.recorded_at = DateTime::<Utc>::default();
+        });
+        record
     }
 }

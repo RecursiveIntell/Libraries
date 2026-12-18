@@ -222,6 +222,7 @@ pub(super) fn verification_checks_for_loop(
     spec: &AgentSpecV1,
     output: &AiDENsRunOutput,
     allowed_tools: &[String],
+    scope: &AgentRecordScope,
 ) -> Vec<VerificationReceiptV1> {
     let mut checks = Vec::new();
     let supported_tools = allowed_tools.iter().cloned().collect::<BTreeSet<_>>();
@@ -261,13 +262,16 @@ pub(super) fn verification_checks_for_loop(
         if !passed && reason_codes.is_empty() {
             reason_codes.push("check-failed".into());
         }
-        checks.push(VerificationReceiptV1 {
-            receipt_id: display_only_unstable_id("agent-verification"),
-            step: 1,
-            check: format!("{check:?}"),
-            passed,
-            reason_codes,
-        });
+        checks.push(
+            VerificationReceiptV1 {
+                receipt_id: unset_record_id(),
+                step: 1,
+                check: format!("{check:?}"),
+                passed,
+                reason_codes,
+            }
+            .with_scoped_id(scope),
+        );
     }
     checks
 }

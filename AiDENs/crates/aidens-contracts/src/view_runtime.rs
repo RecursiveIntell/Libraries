@@ -111,7 +111,7 @@ impl RetrievalPolicyV1 {
         recorded_at: DateTime<Utc>,
     ) -> Self {
         Self {
-            policy_id: display_only_unstable_id("retrieval-policy"),
+            policy_id: unset_record_id(),
             kind: ArtifactKindV1::RetrievalPolicy,
             view_mode,
             time_scope: RuntimeTimeScopeV1::as_of(valid_at, recorded_at),
@@ -127,11 +127,12 @@ impl RetrievalPolicyV1 {
             ),
             created_at: Utc::now(),
         }
+        .with_content_policy_id()
     }
 
     pub fn timeless(view_mode: RuntimeViewModeV1) -> Self {
         Self {
-            policy_id: display_only_unstable_id("retrieval-policy"),
+            policy_id: unset_record_id(),
             kind: ArtifactKindV1::RetrievalPolicy,
             view_mode,
             time_scope: RuntimeTimeScopeV1::timeless(),
@@ -147,6 +148,27 @@ impl RetrievalPolicyV1 {
             ),
             created_at: Utc::now(),
         }
+        .with_content_policy_id()
+    }
+
+    /// Content-derived policy ID over the policy's scope-bearing fields.
+    /// The as-of `valid_at`/`recorded_at` are caller-supplied query scope,
+    /// not wall-clock record time; `created_at` is excluded.
+    pub fn content_policy_id(&self) -> ArtifactId {
+        RecordIdMaterial::new("retrieval-policy")
+            .content(&self.view_mode)
+            .content(&self.time_scope)
+            .content(&self.identity_expansion)
+            .debug(&self.allow_query_widening)
+            .debug(&self.allow_timeless_fallback)
+            .parts(&self.scopes)
+            .parts(&self.reason_codes)
+            .id()
+    }
+
+    fn with_content_policy_id(mut self) -> Self {
+        self.policy_id = self.content_policy_id();
+        self
     }
 
     pub fn with_alias_expansion(mut self) -> Self {
@@ -156,7 +178,7 @@ impl RetrievalPolicyV1 {
             .push("alias-expansion-requires-receipt".into());
         self.reason_codes.sort();
         self.reason_codes.dedup();
-        self
+        self.with_content_policy_id()
     }
 
     pub fn with_timeless_fallback(mut self) -> Self {
@@ -165,14 +187,14 @@ impl RetrievalPolicyV1 {
             .push("timeless-fallback-requires-degradation-event".into());
         self.reason_codes.sort();
         self.reason_codes.dedup();
-        self
+        self.with_content_policy_id()
     }
 
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
         self.scopes.push(scope.into());
         self.scopes.sort();
         self.scopes.dedup();
-        self
+        self.with_content_policy_id()
     }
 
     pub fn forbids_silent_timeless_fallback(&self) -> bool {
@@ -204,7 +226,7 @@ impl RuntimeViewRequestV1 {
     pub fn new(query: impl Into<String>, retrieval_policy: RetrievalPolicyV1) -> Self {
         let view_mode = retrieval_policy.view_mode.clone();
         Self {
-            request_id: display_only_unstable_id("runtime-view-request"),
+            request_id: unset_record_id(),
             kind: ArtifactKindV1::RuntimeViewRequest,
             view_mode,
             query: query.into(),
@@ -220,23 +242,43 @@ impl RuntimeViewRequestV1 {
             ),
             requested_at: Utc::now(),
         }
+        .with_content_request_id()
+    }
+
+    /// Content-derived request ID over query, subject, predicate, aliases,
+    /// and the bound retrieval policy ID. `requested_at` is excluded.
+    pub fn content_request_id(&self) -> ArtifactId {
+        RecordIdMaterial::new("runtime-view-request")
+            .content(&self.view_mode)
+            .part(&self.query)
+            .opt(self.subject.as_deref())
+            .opt(self.predicate.as_deref())
+            .parts(&self.aliases)
+            .part(self.retrieval_policy.policy_id.as_str())
+            .parts(&self.reason_codes)
+            .id()
+    }
+
+    fn with_content_request_id(mut self) -> Self {
+        self.request_id = self.content_request_id();
+        self
     }
 
     pub fn subject(mut self, subject: impl Into<String>) -> Self {
         self.subject = Some(subject.into());
-        self
+        self.with_content_request_id()
     }
 
     pub fn predicate(mut self, predicate: impl Into<String>) -> Self {
         self.predicate = Some(predicate.into());
-        self
+        self.with_content_request_id()
     }
 
     pub fn with_alias(mut self, alias: impl Into<String>) -> Self {
         self.aliases.push(alias.into());
         self.aliases.sort();
         self.aliases.dedup();
-        self
+        self.with_content_request_id()
     }
 
     pub fn is_time_scoped(&self) -> bool {
@@ -269,8 +311,15 @@ impl QueryWideningReportV1 {
         original_terms: Vec<String>,
         widened_terms: Vec<String>,
     ) -> Self {
+        let receipt_id = RecordIdMaterial::new("query-widening")
+            .part("alias-expansion")
+            .part(request.request_id.as_str())
+            .part(request.retrieval_policy.policy_id.as_str())
+            .parts(&original_terms)
+            .parts(&widened_terms)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("query-widening"),
+            receipt_id,
             kind: ArtifactKindV1::QueryWidening,
             request_id: request.request_id.clone(),
             policy_id: request.retrieval_policy.policy_id.clone(),
@@ -322,15 +371,23 @@ impl DegradationEventV1 {
         fallback_allowed: bool,
         affected_claim_ids: Vec<ArtifactId>,
     ) -> Self {
+        let reason_code = reason_code.into();
+        let event_id = RecordIdMaterial::new("degradation-event")
+            .part(request.request_id.as_str())
+            .part(&reason_code)
+            .debug(&fallback_attempted)
+            .debug(&fallback_allowed)
+            .ids(&affected_claim_ids)
+            .id();
         Self {
-            event_id: display_only_unstable_id("degradation-event"),
+            event_id,
             kind: ArtifactKindV1::DegradationEvent,
             request_id: request.request_id.clone(),
             view_mode: request.view_mode.clone(),
             degraded: true,
             fallback_attempted,
             fallback_allowed,
-            reason_code: reason_code.into(),
+            reason_code,
             affected_claim_ids,
             canonical_degradation_record_id: None,
             canonical_backpointers: canonical_owner_backpointer(
@@ -381,8 +438,17 @@ impl ProjectionDigestV1 {
         source_evidence_ids: Vec<ArtifactId>,
         digest_payload: serde_json::Value,
     ) -> Self {
+        let digest = DisplayDigestV1::for_json_value(&digest_payload);
+        let projection_id = RecordIdMaterial::new("projection-digest")
+            .content(&view_mode)
+            .part(policy_id.as_str())
+            .ids(&source_episode_ids)
+            .ids(&source_claim_ids)
+            .ids(&source_evidence_ids)
+            .part(&digest.digest)
+            .id();
         Self {
-            projection_id: display_only_unstable_id("projection-digest"),
+            projection_id,
             kind: ArtifactKindV1::ProjectionDigest,
             view_mode,
             policy_id,
@@ -391,7 +457,7 @@ impl ProjectionDigestV1 {
             source_evidence_ids,
             canonical_projection_id: None,
             canonical_import_batch_id: None,
-            digest: DisplayDigestV1::for_json_value(&digest_payload),
+            digest,
             rebuilt_from_authoritative_memory: true,
             reason_codes: vec!["projection-rebuild-from-authoritative-memory".into()],
             canonical_backpointers: vec![
@@ -446,8 +512,16 @@ impl ViewDisclosureReportV1 {
         query_widening_receipt_ids: Vec<ArtifactId>,
         degradation_event_ids: Vec<ArtifactId>,
     ) -> Self {
+        let receipt_id = RecordIdMaterial::new("view-disclosure")
+            .part(request.request_id.as_str())
+            .part(request.retrieval_policy.policy_id.as_str())
+            .part(projection_digest.projection_id.as_str())
+            .ids(&matched_claim_ids)
+            .ids(&query_widening_receipt_ids)
+            .ids(&degradation_event_ids)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("view-disclosure"),
+            receipt_id,
             kind: ArtifactKindV1::ViewDisclosure,
             request_id: request.request_id.clone(),
             view_mode: request.view_mode.clone(),

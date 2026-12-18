@@ -170,6 +170,7 @@ impl PermitPolicyV1 {
                         .unwrap_or(UNKNOWN_PERMIT_SCOPE_TOKEN)
                 );
             }
+            request.request_id = request.content_request_id();
             Some(request)
         } else {
             None

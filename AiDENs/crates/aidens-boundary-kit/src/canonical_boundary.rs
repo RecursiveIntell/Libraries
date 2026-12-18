@@ -6,9 +6,9 @@
 //! `aidens-contracts` types.
 
 use aidens_contracts::{
-    display_only_unstable_id, ArtifactId, ArtifactKindV1, BoundaryCompileOutcomeV1,
+    unset_record_id, ArtifactId, ArtifactKindV1, BoundaryCompileOutcomeV1,
     BoundaryCompileRequestV1, CanonicalBackpointerV1, DisplayDigestV1, DuplicateKeyFindingV1,
-    JsonBoundaryRepairDisplayReportV1,
+    JsonBoundaryRepairDisplayReportV1, RecordIdMaterial,
 };
 use boundary_compiler_core as bcc;
 
@@ -65,20 +65,22 @@ fn result_to_outcome(
         .errors
         .iter()
         .filter(|e| matches!(e.kind, bcc::BoundaryErrorKind::DuplicateKey))
-        .map(|e| {
+        .enumerate()
+        .map(|(index, e)| {
             DuplicateKeyFindingV1::new(
                 e.path.clone().unwrap_or_default(),
                 e.message.clone(),
                 None,
                 None,
             )
+            .with_occurrence_index(index)
         })
         .collect();
 
     let repair_receipt = result
         .repair_receipt
         .map(|rr| JsonBoundaryRepairDisplayReportV1 {
-            receipt_id: display_only_unstable_id("json-repair"),
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::BoundaryRepair,
             changed: true,
             repair_kind: rr.repair_operator,
@@ -98,10 +100,33 @@ fn result_to_outcome(
                 "BoundaryRepairRecord",
                 "canonical-boundary-repair-owner",
             )],
+        })
+        .map(|mut receipt| {
+            receipt.receipt_id = receipt.content_receipt_id();
+            receipt
         });
 
+    let outcome_id = RecordIdMaterial::new("boundary-compile-outcome")
+        .part("canonical-compile")
+        .part(request_id.as_str())
+        .debug(&accepted)
+        .debug(&degraded)
+        .opt(display_digest.as_ref().map(|digest| digest.digest.as_str()))
+        .ids(
+            duplicate_key_findings
+                .iter()
+                .map(|finding| &finding.finding_id),
+        )
+        .opt(
+            repair_receipt
+                .as_ref()
+                .map(|receipt| receipt.receipt_id.as_str()),
+        )
+        .parts(&reason_codes)
+        .id();
+
     BoundaryCompileOutcomeV1 {
-        outcome_id: display_only_unstable_id("boundary-compile-outcome"),
+        outcome_id,
         request_id,
         accepted,
         degraded,

@@ -24,15 +24,23 @@ impl PoisonReportEntryV1 {
         reason: impl Into<String>,
     ) -> Self {
         let raw_line = raw_line.into();
+        let source_path = source_path.into();
+        let reason = reason.into();
+        let raw_digest =
+            non_authoritative_json_display_digest(&serde_json::Value::String(raw_line.clone()));
+        let poison_id = RecordIdMaterial::new("poison-receipt")
+            .part(&source_path)
+            .part(line_number.to_string())
+            .part(&raw_digest)
+            .part(&reason)
+            .id();
         Self {
-            poison_id: display_only_unstable_id("poison-receipt"),
-            source_path: source_path.into(),
+            poison_id,
+            source_path,
             line_number,
-            raw_digest: non_authoritative_json_display_digest(&serde_json::Value::String(
-                raw_line.clone(),
-            )),
+            raw_digest,
             raw_line,
-            reason_codes: vec![reason.into()],
+            reason_codes: vec![reason],
             recorded_at: Utc::now(),
         }
     }
@@ -54,8 +62,23 @@ impl ExecutionLineageGraphV1 {
         nodes: Vec<ExecutionLineageNodeV1>,
         edges: Vec<ExecutionLineageEdgeV1>,
     ) -> Self {
+        let graph_id = RecordIdMaterial::new("execution-lineage-graph")
+            .opt(run_id.as_ref().map(ArtifactId::as_str))
+            .parts(nodes.iter().map(|node| {
+                format!(
+                    "{}\u{1f}{:?}\u{1f}{}",
+                    node.receipt_id, node.kind, node.content_digest
+                )
+            }))
+            .parts(edges.iter().map(|edge| {
+                format!(
+                    "{}\u{1f}{}\u{1f}{}",
+                    edge.parent_receipt_id, edge.child_receipt_id, edge.relation
+                )
+            }))
+            .id();
         Self {
-            graph_id: display_only_unstable_id("execution-lineage-graph"),
+            graph_id,
             run_id,
             nodes,
             edges,
@@ -133,10 +156,19 @@ impl CapabilityGateDecisionV1 {
         executable_this_turn: bool,
         reason_codes: Vec<String>,
     ) -> Self {
+        let capability_id = capability_id.into();
+        let decision_id = RecordIdMaterial::new("capability-gate")
+            .part("capability")
+            .part(&capability_id)
+            .debug(&outcome)
+            .debug(&lifecycle)
+            .debug(&executable_this_turn)
+            .parts(&reason_codes)
+            .id();
         Self {
-            decision_id: display_only_unstable_id("capability-gate"),
+            decision_id,
             kind: ArtifactKindV1::ToolExposure,
-            capability_id: capability_id.into(),
+            capability_id,
             outcome,
             lifecycle,
             risk_class: None,
@@ -151,8 +183,27 @@ impl CapabilityGateDecisionV1 {
     }
 
     pub fn for_tool(draft: CapabilityGateDecisionDraftV1) -> Self {
+        let decision_id = RecordIdMaterial::new("capability-gate")
+            .part("tool")
+            .part(&draft.tool_id)
+            .debug(&draft.outcome)
+            .debug(&draft.lifecycle)
+            .part(draft.risk_class.to_string())
+            .debug(&draft.permit_required)
+            .debug(&draft.executable_this_turn)
+            .opt(draft.sandbox_root.as_deref())
+            .opt(
+                draft
+                    .approval_request
+                    .as_ref()
+                    .map(|request| request.request_id.as_str()),
+            )
+            .opt(draft.permit_grant_id.as_ref().map(ArtifactId::as_str))
+            .opt(draft.permit_use_receipt_id.as_ref().map(ArtifactId::as_str))
+            .parts(&draft.reason_codes)
+            .id();
         Self {
-            decision_id: display_only_unstable_id("capability-gate"),
+            decision_id,
             kind: ArtifactKindV1::ToolExposure,
             capability_id: draft.tool_id,
             outcome: draft.outcome,
@@ -214,8 +265,8 @@ impl PermitGrantV1 {
         granted_by: impl Into<String>,
     ) -> Self {
         let scope = scope.into();
-        Self {
-            permit_id: display_only_unstable_id("permit"),
+        let mut grant = Self {
+            permit_id: unset_record_id(),
             risk_class,
             tool_id: "*".into(),
             sandbox_root: scope.clone(),
@@ -226,7 +277,9 @@ impl PermitGrantV1 {
             run_id: None,
             attempt_id: None,
             reason_codes: Vec::new(),
-        }
+        };
+        grant.permit_id = grant.content_permit_id();
+        grant
     }
 
     pub fn scoped(
@@ -237,8 +290,8 @@ impl PermitGrantV1 {
     ) -> Self {
         let tool_id = tool_id.into();
         let sandbox_root = sandbox_root.into();
-        Self {
-            permit_id: display_only_unstable_id("permit"),
+        let mut grant = Self {
+            permit_id: unset_record_id(),
             risk_class,
             tool_id: tool_id.clone(),
             sandbox_root: sandbox_root.clone(),
@@ -249,7 +302,23 @@ impl PermitGrantV1 {
             run_id: None,
             attempt_id: None,
             reason_codes: Vec::new(),
-        }
+        };
+        grant.permit_id = grant.content_permit_id();
+        grant
+    }
+
+    /// Content-derived permit ID over every scope-bearing field (no timestamps).
+    pub fn content_permit_id(&self) -> ArtifactId {
+        RecordIdMaterial::new("permit")
+            .part(self.risk_class.to_string())
+            .part(&self.tool_id)
+            .part(&self.sandbox_root)
+            .part(&self.scope)
+            .part(&self.granted_by)
+            .opt(self.run_id.as_ref().map(ArtifactId::as_str))
+            .opt(self.attempt_id.as_ref().map(ArtifactId::as_str))
+            .parts(&self.reason_codes)
+            .id()
     }
 
     pub fn for_execution_context(mut self, context: &AidensRunContextV1) -> Self {
@@ -261,6 +330,7 @@ impl PermitGrantV1 {
             context.run_id.as_str(),
             context.attempt_id.as_str()
         );
+        self.permit_id = self.content_permit_id();
         self
     }
 
@@ -326,8 +396,8 @@ impl ApprovalRequestV1 {
         reason: impl Into<String>,
     ) -> Self {
         let scope = scope.into();
-        Self {
-            request_id: display_only_unstable_id("approval-request"),
+        let mut request = Self {
+            request_id: unset_record_id(),
             tool_id: tool_id.into(),
             risk_class,
             sandbox_root: scope.clone(),
@@ -337,7 +407,9 @@ impl ApprovalRequestV1 {
             reason: reason.into(),
             reason_codes: vec!["approval-required".into()],
             requested_at: Utc::now(),
-        }
+        };
+        request.request_id = request.content_request_id();
+        request
     }
 
     pub fn scoped(
@@ -348,8 +420,8 @@ impl ApprovalRequestV1 {
     ) -> Self {
         let tool_id = tool_id.into();
         let sandbox_root = sandbox_root.into();
-        Self {
-            request_id: display_only_unstable_id("approval-request"),
+        let mut request = Self {
+            request_id: unset_record_id(),
             tool_id: tool_id.clone(),
             risk_class,
             scope: format!("tool={tool_id};sandbox={sandbox_root}"),
@@ -359,7 +431,23 @@ impl ApprovalRequestV1 {
             reason: reason.into(),
             reason_codes: vec!["approval-required".into()],
             requested_at: Utc::now(),
-        }
+        };
+        request.request_id = request.content_request_id();
+        request
+    }
+
+    /// Content-derived request ID over every scope-bearing field (no timestamps).
+    pub fn content_request_id(&self) -> ArtifactId {
+        RecordIdMaterial::new("approval-request")
+            .part(&self.tool_id)
+            .part(self.risk_class.to_string())
+            .part(&self.scope)
+            .part(&self.sandbox_root)
+            .opt(self.run_id.as_ref().map(ArtifactId::as_str))
+            .opt(self.attempt_id.as_ref().map(ArtifactId::as_str))
+            .part(&self.reason)
+            .parts(&self.reason_codes)
+            .id()
     }
 
     pub fn for_execution_context(mut self, context: &AidensRunContextV1) -> Self {
@@ -371,6 +459,7 @@ impl ApprovalRequestV1 {
             context.run_id.as_str(),
             context.attempt_id.as_str()
         );
+        self.request_id = self.content_request_id();
         self
     }
 }
@@ -393,14 +482,22 @@ impl ApprovalDecisionV1 {
         decided_by: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
+        let decided_by = decided_by.into();
+        let reason = reason.into();
+        let decision_id = RecordIdMaterial::new("approval-decision")
+            .part("denied")
+            .part(request_id.as_str())
+            .part(&decided_by)
+            .part(&reason)
+            .id();
         Self {
-            decision_id: display_only_unstable_id("approval-decision"),
+            decision_id,
             request_id,
             approved: false,
             permit_grant: None,
-            decided_by: decided_by.into(),
+            decided_by,
             decided_at: Utc::now(),
-            reason_codes: vec![reason.into()],
+            reason_codes: vec![reason],
         }
     }
 
@@ -409,12 +506,19 @@ impl ApprovalDecisionV1 {
         permit_grant: PermitGrantV1,
         decided_by: impl Into<String>,
     ) -> Self {
+        let decided_by = decided_by.into();
+        let decision_id = RecordIdMaterial::new("approval-decision")
+            .part("approved")
+            .part(request_id.as_str())
+            .part(permit_grant.permit_id.as_str())
+            .part(&decided_by)
+            .id();
         Self {
-            decision_id: display_only_unstable_id("approval-decision"),
+            decision_id,
             request_id,
             approved: true,
             permit_grant: Some(permit_grant),
-            decided_by: decided_by.into(),
+            decided_by,
             decided_at: Utc::now(),
             reason_codes: Vec::new(),
         }
@@ -447,13 +551,24 @@ impl PermitUseReportV1 {
         run_id: Option<ArtifactId>,
         attempt_id: Option<ArtifactId>,
     ) -> Self {
+        let tool_id = tool_id.into();
+        let sandbox_root = sandbox_root.into();
+        let receipt_id = RecordIdMaterial::new("permit-use")
+            .part("allowed")
+            .part(grant.permit_id.as_str())
+            .part(&tool_id)
+            .part(grant.risk_class.to_string())
+            .part(&sandbox_root)
+            .opt(run_id.as_ref().map(ArtifactId::as_str))
+            .opt(attempt_id.as_ref().map(ArtifactId::as_str))
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("permit-use"),
+            receipt_id,
             kind: ArtifactKindV1::PermitUse,
             permit_id: grant.permit_id.clone(),
-            tool_id: tool_id.into(),
+            tool_id,
             risk_class: grant.risk_class.clone(),
-            sandbox_root: sandbox_root.into(),
+            sandbox_root,
             run_id,
             attempt_id,
             allowed: true,
@@ -469,17 +584,28 @@ impl PermitUseReportV1 {
         sandbox_root: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
+        let tool_id = tool_id.into();
+        let sandbox_root = sandbox_root.into();
+        let reason = reason.into();
+        let receipt_id = RecordIdMaterial::new("permit-use")
+            .part("denied")
+            .part(permit_id.as_str())
+            .part(&tool_id)
+            .part(risk_class.to_string())
+            .part(&sandbox_root)
+            .part(&reason)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("permit-use"),
+            receipt_id,
             kind: ArtifactKindV1::PermitUse,
             permit_id,
-            tool_id: tool_id.into(),
+            tool_id,
             risk_class,
-            sandbox_root: sandbox_root.into(),
+            sandbox_root,
             run_id: None,
             attempt_id: None,
             allowed: false,
-            reason_codes: vec![reason.into()],
+            reason_codes: vec![reason],
             used_at: Utc::now(),
         }
     }
@@ -539,11 +665,21 @@ impl ToolCallRequestV1 {
         raw_provider_text: Option<String>,
         reason_codes: Vec<String>,
     ) -> Self {
-        Self {
-            call_id: display_only_unstable_id("tool-call"),
+        let tool_id = tool_id.into();
+        let input_digest = json_digest(&input);
+        let call_id = tool_call_id(
             source,
-            tool_id: tool_id.into(),
-            input_digest: json_digest(&input),
+            &tool_id,
+            &input_digest,
+            raw_provider_text.as_deref(),
+            &reason_codes,
+            None,
+        );
+        Self {
+            call_id,
+            source,
+            tool_id,
+            input_digest,
             input,
             degraded: source == ToolCallSourceV1::ParserFallback,
             raw_provider_text,
@@ -556,6 +692,38 @@ impl ToolCallRequestV1 {
             requested_at: Utc::now(),
         }
     }
+
+    /// Bind the call's position among the calls parsed from one completion,
+    /// so identical calls in one completion get distinct IDs.
+    pub fn with_call_index(mut self, index: usize) -> Self {
+        self.call_id = tool_call_id(
+            self.source,
+            &self.tool_id,
+            &self.input_digest,
+            self.raw_provider_text.as_deref(),
+            &self.reason_codes,
+            Some(index),
+        );
+        self
+    }
+}
+
+fn tool_call_id(
+    source: ToolCallSourceV1,
+    tool_id: &str,
+    input_digest: &str,
+    raw_provider_text: Option<&str>,
+    reason_codes: &[String],
+    index: Option<usize>,
+) -> ArtifactId {
+    RecordIdMaterial::new("tool-call")
+        .debug(&source)
+        .part(tool_id)
+        .part(input_digest)
+        .opt(raw_provider_text.map(non_authoritative_text_display_digest))
+        .parts(reason_codes)
+        .opt(index.map(|index| index.to_string()))
+        .id()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -580,8 +748,12 @@ impl ToolCallResultV1 {
         request: &ToolCallRequestV1,
         invocation_receipt: &ToolInvocationReportV1,
     ) -> Self {
+        let result_id = RecordIdMaterial::new("tool-call-result")
+            .part(request.call_id.as_str())
+            .part(invocation_receipt.receipt_id.as_str())
+            .id();
         Self {
-            result_id: display_only_unstable_id("tool-call-result"),
+            result_id,
             call_id: request.call_id.clone(),
             tool_id: request.tool_id.clone(),
             input_digest: request.input_digest.clone(),
@@ -635,8 +807,18 @@ impl TurnExecutionPlanV1 {
         max_turn_millis: u64,
         reason_codes: Vec<String>,
     ) -> Self {
+        let plan_id = RecordIdMaterial::new("turn-plan")
+            .part(mode.to_string())
+            .content(&provider_route)
+            .part(tool_exposure.exposure_id.as_str())
+            .parts(&tool_exposure.exposed_tool_ids)
+            .part(max_tool_calls.to_string())
+            .part(max_retries.to_string())
+            .part(max_turn_millis.to_string())
+            .parts(&reason_codes)
+            .id();
         Self {
-            plan_id: display_only_unstable_id("turn-plan"),
+            plan_id,
             mode,
             provider_route,
             tool_exposure_id: tool_exposure.exposure_id.clone(),
@@ -689,8 +871,14 @@ pub struct TurnReportV1 {
 
 impl TurnReportV1 {
     pub fn started(context: &AidensRunContextV1, plan: &TurnExecutionPlanV1) -> Self {
+        let receipt_id = RecordIdMaterial::new("turn")
+            .part(context.run_id.as_str())
+            .part(context.attempt_id.as_str())
+            .part(plan.plan_id.as_str())
+            .part(plan.mode.to_string())
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("turn"),
+            receipt_id,
             kind: ArtifactKindV1::Turn,
             run_id: context.run_id.clone(),
             attempt_id: context.attempt_id.clone(),
@@ -773,8 +961,14 @@ impl StopRuleReportV1 {
         rule: StopRuleV1,
         reason_codes: Vec<String>,
     ) -> Self {
+        let receipt_id = RecordIdMaterial::new("stop-rule")
+            .part(context.run_id.as_str())
+            .part(context.attempt_id.as_str())
+            .debug(&rule)
+            .parts(&reason_codes)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("stop-rule"),
+            receipt_id,
             kind: ArtifactKindV1::StopRule,
             run_id: context.run_id.clone(),
             attempt_id: context.attempt_id.clone(),
@@ -805,8 +999,18 @@ pub struct BudgetExhaustionReportV1 {
 
 impl BudgetExhaustionReportV1 {
     pub fn new(draft: BudgetExhaustionReportDraftV1) -> Self {
+        let receipt_id = RecordIdMaterial::new("budget-exhaustion")
+            .part(draft.run_id.as_str())
+            .part(draft.attempt_id.as_str())
+            .part(draft.max_tool_calls.to_string())
+            .part(draft.attempted_tool_calls.to_string())
+            .part(draft.max_retries.to_string())
+            .part(draft.retries.to_string())
+            .part(draft.max_turn_millis.to_string())
+            .parts(&draft.reason_codes)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("budget-exhaustion"),
+            receipt_id,
             kind: ArtifactKindV1::BudgetExhaustion,
             run_id: draft.run_id,
             attempt_id: draft.attempt_id,
@@ -877,7 +1081,7 @@ pub type ToolAttemptReportV1 = ToolInvocationReportV1;
 impl ToolInvocationReportV1 {
     pub fn started(tool_id: impl Into<String>, input: serde_json::Value) -> Self {
         Self {
-            receipt_id: display_only_unstable_id("tool-invocation"),
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::ToolInvocation,
             run_id: None,
             attempt_id: None,
@@ -903,38 +1107,72 @@ impl ToolInvocationReportV1 {
             started_at: Utc::now(),
             completed_at: None,
         }
+        .with_content_receipt_id()
+    }
+
+    /// Content-derived receipt ID over the invocation's current material:
+    /// tool, input, run binding, outcome, output, permits, approvals,
+    /// schema validations, lifecycle, and reasons. Timestamps are excluded.
+    pub fn content_receipt_id(&self) -> ArtifactId {
+        RecordIdMaterial::new("tool-invocation")
+            .part(&self.tool_id)
+            .part(&self.input_digest)
+            .opt(self.run_id.as_ref().map(ArtifactId::as_str))
+            .opt(self.attempt_id.as_ref().map(ArtifactId::as_str))
+            .debug(&self.outcome)
+            .debug(&self.succeeded)
+            .opt(self.output_digest.as_deref())
+            .opt(self.permit_grant_id.as_ref().map(ArtifactId::as_str))
+            .opt(self.permit_use_receipt_id.as_ref().map(ArtifactId::as_str))
+            .opt(self.approval_decision_id.as_ref().map(ArtifactId::as_str))
+            .opt(self.approval_request_id.as_ref().map(ArtifactId::as_str))
+            .ids(&self.schema_validation_receipt_ids)
+            .parts(self.canonical_backpointers.iter().map(|pointer| {
+                format!(
+                    "{}\u{1f}{}\u{1f}{}\u{1f}{:?}",
+                    pointer.owner_crate, pointer.owner_type, pointer.role, pointer.external_id
+                )
+            }))
+            .debug(&self.lifecycle)
+            .parts(&self.reason_codes)
+            .id()
+    }
+
+    fn with_content_receipt_id(mut self) -> Self {
+        self.receipt_id = self.content_receipt_id();
+        self
     }
 
     pub fn with_execution_context(mut self, context: &AidensRunContextV1) -> Self {
         self.run_id = Some(context.run_id.clone());
         self.attempt_id = Some(context.attempt_id.clone());
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn with_permit_grant(mut self, permit_grant_id: ArtifactId) -> Self {
         self.permit_grant_id = Some(permit_grant_id);
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn with_permit_use(mut self, permit_use_receipt_id: ArtifactId) -> Self {
         self.permit_use_receipt_id = Some(permit_use_receipt_id);
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn with_approval_request(mut self, approval_request_id: ArtifactId) -> Self {
         self.approval_request_id = Some(approval_request_id);
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn with_approval_decision(mut self, approval_decision_id: ArtifactId) -> Self {
         self.approval_decision_id = Some(approval_decision_id);
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn with_schema_validation(mut self, schema_validation_receipt_id: ArtifactId) -> Self {
         self.schema_validation_receipt_ids
             .push(schema_validation_receipt_id);
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn with_canonical_tool_receipt(mut self, receipt_id: impl Into<String>) -> Self {
@@ -945,7 +1183,7 @@ impl ToolInvocationReportV1 {
                 "canonical-tool-receipt-id",
                 receipt_id,
             ));
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn complete_success(mut self, output: serde_json::Value) -> Self {
@@ -955,7 +1193,7 @@ impl ToolInvocationReportV1 {
         self.outcome = ToolInvocationOutcomeV1::Succeeded;
         self.lifecycle.push(ToolLifecycleStateV1::Succeeded);
         self.completed_at = Some(Utc::now());
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn complete_failure(mut self, reason: impl Into<String>) -> Self {
@@ -964,7 +1202,7 @@ impl ToolInvocationReportV1 {
         self.outcome = ToolInvocationOutcomeV1::Failed;
         self.lifecycle.push(ToolLifecycleStateV1::Failed);
         self.completed_at = Some(Utc::now());
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn complete_failure_with_output(

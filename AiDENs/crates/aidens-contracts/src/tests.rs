@@ -25,12 +25,32 @@ fn stack_digest_is_exposed_as_non_authoritative_display_digest() {
 
 #[test]
 fn p28_generated_artifact_ids_are_not_random_uuids_and_stable_material_ids_are_replayable() {
-    let first = display_only_unstable_id("receipt");
-    let second = display_only_unstable_id("receipt");
-    assert!(first.as_str().starts_with("receipt:local-process-seq-"));
-    assert!(second.as_str().starts_with("receipt:local-process-seq-"));
-    assert_ne!(first, second);
+    let first = record_id("receipt", &["operator", "input", "output"]);
+    let second = record_id("receipt", &["operator", "input", "output"]);
+    let different = record_id("receipt", &["operator", "input", "other-output"]);
+    assert_eq!(first, second, "same material must give the same id");
+    assert_ne!(
+        first, different,
+        "different material must give different ids"
+    );
+    assert!(first.as_str().starts_with("receipt:"));
+    assert!(!first.as_str().contains("local-process-seq"));
     assert!(!first.as_str().contains('-') || !first.as_str().contains("0000-"));
+
+    // Length-prefixed parts cannot be confused by re-splitting.
+    assert_ne!(
+        record_id("receipt", &["ab", "c"]),
+        record_id("receipt", &["a", "bc"])
+    );
+    assert_ne!(
+        RecordIdMaterial::new("receipt").opt(None::<&str>).id(),
+        RecordIdMaterial::new("receipt").opt(Some("")).id()
+    );
+    // The record kind is part of the material, not only the prefix.
+    assert_ne!(
+        record_id("receipt", &["x"]).as_str().split(':').nth(1),
+        record_id("other", &["x"]).as_str().split(':').nth(1)
+    );
 
     let stable_a = generated_artifact_id_from_material("receipt", "operator|input|output");
     let stable_b = generated_artifact_id_from_material("receipt", "operator|input|output");
@@ -43,7 +63,9 @@ fn p28_generated_artifact_ids_are_not_random_uuids_and_stable_material_ids_are_r
 fn p30_legacy_process_local_generated_artifact_id_api_is_absent() {
     let lib_rs = include_str!("lib.rs");
     assert!(!lib_rs.contains("pub fn generated_artifact_id("));
-    assert!(lib_rs.contains("pub fn display_only_unstable_id("));
+    assert!(!lib_rs.contains(concat!("pub fn display_only", "_unstable_id(")));
+    assert!(!lib_rs.contains(concat!("DISPLAY_ONLY", "_UNSTABLE_ID_COUNTER")));
+    assert!(!lib_rs.contains(concat!("local-process", "-seq-")));
     assert!(lib_rs.contains("pub fn generated_artifact_id_from_material("));
 }
 
@@ -256,7 +278,7 @@ fn p03_tool_invocation_receipt_links_run_attempt_and_digests() {
 fn p03_turn_receipt_records_stop_budget_and_tool_evidence() {
     let context = AidensRunContextV1::new("p03-test");
     let exposure = ToolExposureSetV1 {
-        exposure_id: display_only_unstable_id("tool-exposure"),
+        exposure_id: record_id("tool-exposure", &["p03-test"]),
         declared_tool_ids: vec!["aidens:repo-read:1".into()],
         registered_tool_ids: vec!["aidens:repo-read:1".into()],
         executable_tool_ids: vec!["aidens:repo-read:1".into()],
@@ -458,13 +480,13 @@ fn p05_display_json_digest_is_stack_owned_and_stable_across_json_layout() {
 
 #[test]
 fn p05_remaining_artifact_constructors_produce_linkable_shapes() {
-    let receipt_id = display_only_unstable_id("receipt");
-    let parent_receipt_id = display_only_unstable_id("receipt");
+    let receipt_id = record_id("receipt", &["p05", "child"]);
+    let parent_receipt_id = record_id("receipt", &["p05", "parent"]);
     let content_digest =
         non_authoritative_json_display_digest(&serde_json::json!({"tool":"read","ok":false}));
     let poison = PoisonReportEntryV1::new("receipt-transactions.ndjson", 7, "{bad}", "json-error");
     let graph = ExecutionLineageGraphV1::new(
-        Some(display_only_unstable_id("run")),
+        Some(record_id("run", &["p05"])),
         vec![ExecutionLineageNodeV1 {
             receipt_id: receipt_id.clone(),
             kind: ArtifactKindV1::ToolInvocation,
@@ -494,7 +516,7 @@ fn p06_boundary_contracts_are_receipt_bearing_and_cryptographic() {
         Vec::new(),
     );
     let repair = JsonBoundaryRepairDisplayReportV1 {
-        receipt_id: display_only_unstable_id("json-repair"),
+        receipt_id: record_id("json-repair", &["p06", "json-substring-extracted"]),
         kind: ArtifactKindV1::BoundaryRepair,
         changed: true,
         repair_kind: "json-substring-extracted".into(),
@@ -516,8 +538,8 @@ fn p06_boundary_contracts_are_receipt_bearing_and_cryptographic() {
         ),
     };
     let outcome = BoundaryCompileOutcomeV1 {
-        outcome_id: display_only_unstable_id("boundary-compile-outcome"),
-        request_id: display_only_unstable_id("boundary-compile-request"),
+        outcome_id: record_id("boundary-compile-outcome", &["p06"]),
+        request_id: record_id("boundary-compile-request", &["p06"]),
         accepted: false,
         degraded: true,
         value: Some(left.clone()),
@@ -2662,7 +2684,7 @@ fn p12_operator_invocation_authorization_requires_effects_manifests_receipts_and
     ]);
     let mut execution_context = ExecutionContextEnvelopeV1::local_started(
         "aidens.tool.repo_read",
-        display_only_unstable_id("p12-attempt"),
+        record_id("p12-attempt", &["p12"]),
         "mock",
         "aidens.tool.repo_read",
     );
@@ -2698,7 +2720,7 @@ fn p12_operator_invocation_authorization_requires_effects_manifests_receipts_and
 
     let mut over_budget_success = ExecutionContextEnvelopeV1::local_started(
         "aidens.tool.repo_read",
-        display_only_unstable_id("p12-attempt-over-budget"),
+        record_id("p12-attempt-over-budget", &["p12"]),
         "mock",
         "aidens.tool.repo_read",
     );
@@ -3399,4 +3421,114 @@ fn run_context_ids_are_material_derived_and_distinct_within_a_process() {
         )
     );
     assert_ne!(report.receipt_id, RunReportV1::started(second).receipt_id);
+}
+
+#[test]
+fn content_derived_record_ids_are_equal_for_same_material_in_fresh_contexts() {
+    fn build_batch(
+        context: &AidensRunContextV1,
+    ) -> (
+        RepoReadReportV1,
+        CommandRunReportV1,
+        ToolInvocationReportV1,
+        StopRuleReportV1,
+        KernelResidualReportV1,
+        ApprovalRequestV1,
+    ) {
+        let read = RepoReadReportV1::allowed("/sandbox", "src/lib.rs", "src/lib.rs", 4, "body");
+        let command = CommandRunReportV1::completed(
+            "/sandbox",
+            vec!["cargo".into(), "test".into()],
+            None,
+            None,
+            Some(0),
+            "ok",
+            "",
+        );
+        let invocation =
+            ToolInvocationReportV1::started("aidens:repo-read:1", serde_json::json!({"path": "a"}))
+                .with_execution_context(context)
+                .complete_success(serde_json::json!({"content": "x"}));
+        let stop = StopRuleReportV1::triggered(
+            context,
+            StopRuleV1::MaxToolCalls,
+            vec!["max-tool-calls".into()],
+        );
+        let residual = KernelResidualReportV1::new(
+            ArtifactId::new("graph:determinism"),
+            ArtifactId::new("region:determinism"),
+            2,
+            0.5,
+            0.25,
+            0.1,
+            KernelStopRuleReportV1::new(CanonicalKernelStopReason::FixedPoint, 3, 8, 0.5, 0.5, 0.1),
+        );
+        let approval = ApprovalRequestV1::scoped(
+            "aidens:patch-apply:1",
+            CanonicalToolSideEffectClass::Write,
+            "/sandbox",
+            "needs permit",
+        )
+        .for_execution_context(context);
+        (read, command, invocation, stop, residual, approval)
+    }
+
+    let context = AidensRunContextV1::new("determinism");
+    let first = build_batch(&context);
+    // Unrelated records built in between must not shift any ID.
+    for index in 0..5 {
+        let _ = RepoReadReportV1::denied("/other", format!("noise-{index}"), "denied");
+        let _ = PatchProposalV1::new("noise", "diff", vec![format!("p{index}")]);
+    }
+    let second = build_batch(&context);
+
+    assert_eq!(first.0.receipt_id, second.0.receipt_id);
+    assert_eq!(first.1.receipt_id, second.1.receipt_id);
+    assert_eq!(first.2.receipt_id, second.2.receipt_id);
+    assert_eq!(first.3.receipt_id, second.3.receipt_id);
+    assert_eq!(first.4.residual_id, second.4.residual_id);
+    assert_eq!(first.5.request_id, second.5.request_id);
+    // Wall-clock fields differ between the builds but are not material.
+    assert_ne!(first.0.read_at, DateTime::<Utc>::default());
+
+    // Different content gives a different ID.
+    let other_read = RepoReadReportV1::allowed("/sandbox", "src/main.rs", "src/main.rs", 4, "body");
+    assert_ne!(first.0.receipt_id, other_read.receipt_id);
+    let failed = CommandRunReportV1::completed(
+        "/sandbox",
+        vec!["cargo".into(), "test".into()],
+        None,
+        None,
+        Some(1),
+        "ok",
+        "",
+    );
+    assert_ne!(first.1.receipt_id, failed.receipt_id);
+
+    // The same invocation in a different run, or with a different outcome,
+    // is a different record.
+    let other_context = AidensRunContextV1::new("determinism");
+    let other_run = build_batch(&other_context);
+    assert_ne!(first.2.receipt_id, other_run.2.receipt_id);
+    assert_ne!(first.3.receipt_id, other_run.3.receipt_id);
+    assert_ne!(first.5.request_id, other_run.5.request_id);
+    let failed_invocation =
+        ToolInvocationReportV1::started("aidens:repo-read:1", serde_json::json!({"path": "a"}))
+            .with_execution_context(&context)
+            .complete_failure("tool-failed");
+    assert_ne!(first.2.receipt_id, failed_invocation.receipt_id);
+
+    // Repeated identical parser-fallback calls are told apart by their index.
+    let call = |index| {
+        ToolCallRequestV1::new(
+            ToolCallSourceV1::ParserFallback,
+            "aidens:repo-read:1",
+            serde_json::json!({"path": "a"}),
+            Some("raw".into()),
+            Vec::new(),
+        )
+        .with_call_index(index)
+    };
+    assert_eq!(call(0).call_id, call(0).call_id);
+    assert_ne!(call(0).call_id, call(1).call_id);
 }

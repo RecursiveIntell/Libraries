@@ -136,8 +136,11 @@ pub struct ProviderBackendMatrixV1 {
 
 impl ProviderBackendMatrixV1 {
     pub fn new(entries: Vec<ProviderBackendMatrixEntryV1>) -> Self {
+        let matrix_id = RecordIdMaterial::new("provider-backend-matrix")
+            .content(&entries)
+            .id();
         Self {
-            matrix_id: display_only_unstable_id("provider-backend-matrix"),
+            matrix_id,
             generated_at: Utc::now(),
             entries,
         }
@@ -180,8 +183,11 @@ pub struct ProviderReadinessReportDraftV1 {
 
 impl ProviderReadinessReportV1 {
     pub fn new(draft: ProviderReadinessReportDraftV1) -> Self {
+        let receipt_id = RecordIdMaterial::new("provider-readiness")
+            .content(&draft)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("provider-readiness"),
+            receipt_id,
             kind: ArtifactKindV1::ProviderReadiness,
             provider_kind: draft.provider_kind,
             model: draft.model,
@@ -229,8 +235,9 @@ pub struct ProviderRouteReportDraftV2 {
 
 impl ProviderRouteReportV2 {
     pub fn new(draft: ProviderRouteReportDraftV2) -> Self {
+        let receipt_id = RecordIdMaterial::new("provider-route").content(&draft).id();
         Self {
-            receipt_id: display_only_unstable_id("provider-route"),
+            receipt_id,
             kind: ArtifactKindV1::ProviderRoute,
             provider_kind: draft.provider_kind,
             model: draft.model,
@@ -288,8 +295,11 @@ pub struct ProviderCertificationFixtureDraftV1 {
 
 impl ProviderCertificationFixtureV1 {
     pub fn new(draft: ProviderCertificationFixtureDraftV1) -> Self {
+        let fixture_id = RecordIdMaterial::new("provider-certification-fixture")
+            .content(&draft)
+            .id();
         Self {
-            fixture_id: display_only_unstable_id("provider-certification-fixture"),
+            fixture_id,
             provider_kind: draft.provider_kind,
             scenario: draft.scenario,
             input_config: draft.input_config,

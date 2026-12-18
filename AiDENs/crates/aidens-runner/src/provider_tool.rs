@@ -171,13 +171,16 @@ pub(super) fn parse_parser_fallback_tool_calls(text: &str) -> CompletionToolCall
             .get("input")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
-        parsed_calls.push(ToolCallRequestV1::new(
-            ToolCallSourceV1::ParserFallback,
-            tool_id,
-            input,
-            Some(text.into()),
-            completion_reason_codes.clone(),
-        ));
+        parsed_calls.push(
+            ToolCallRequestV1::new(
+                ToolCallSourceV1::ParserFallback,
+                tool_id,
+                input,
+                Some(text.into()),
+                completion_reason_codes.clone(),
+            )
+            .with_call_index(index),
+        );
     }
     let repair_receipt_changed = outcome.repair_receipt.changed;
     let boundary_repair_receipts = repair_receipt_changed.then_some(outcome.repair_receipt);
