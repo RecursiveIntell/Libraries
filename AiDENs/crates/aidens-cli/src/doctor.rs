@@ -116,11 +116,7 @@ pub(crate) fn doctor_report_for_config(
                     cfg.security.approval_mode, cfg.security.write_policy
                 )),
             ),
-            truth(
-                "security:network",
-                vec![CapabilityStateV1::Disabled],
-                Some(cfg.security.network_policy.clone()),
-            ),
+            network_security_truth(cfg),
         ],
     );
     sections.insert("receipts".into(), vec![receipt_store_truth_for_config(cfg)]);
@@ -216,6 +212,45 @@ pub(crate) fn starter_profile_truths() -> Vec<RuntimeCapabilityTruthV1> {
         .collect()
 }
 
+pub(crate) fn network_security_truth(cfg: &AiDENsConfigV1) -> RuntimeCapabilityTruthV1 {
+    if aidens_config::enables_network_tool_bundles(&cfg.tools) {
+        let key = if std::env::var(aidens_tool_kit::KEENABLE_API_KEY_ENV)
+            .map(|key| !key.trim().is_empty())
+            .unwrap_or(false)
+        {
+            "KEENABLE_API_KEY set (keyed endpoints, 100,000 free requests a month)"
+        } else {
+            "no KEENABLE_API_KEY (keyless public endpoints, free with an hourly cap per IP)"
+        };
+        truth(
+            "security:network",
+            vec![
+                CapabilityStateV1::Configured,
+                CapabilityStateV1::RequiresApproval,
+            ],
+            Some(format!(
+                "{}; web-search and web-fetch send queries and URLs off this machine to Keenable ({}); each call needs a permit scoped to that endpoint; {key}",
+                cfg.security.network_policy,
+                aidens_tool_kit::KEENABLE_DEFAULT_BASE_URL
+            )),
+        )
+    } else {
+        truth(
+            "security:network",
+            vec![CapabilityStateV1::Disabled],
+            Some(cfg.security.network_policy.clone()),
+        )
+    }
+}
+
+pub(crate) fn tool_declarations_for_config(
+    cfg: &AiDENsConfigV1,
+) -> Vec<aidens_contracts::ToolDescriptorV1> {
+    let mut declarations = safe_coding_tool_declarations();
+    declarations.extend(web_tool_declarations(&cfg.tools.enabled_bundles));
+    declarations
+}
+
 pub(crate) fn tool_registry_for_config(cfg: &AiDENsConfigV1) -> ToolRegistryV1 {
     registry_from_enabled_bundles(
         &cfg.tools.enabled_bundles,
@@ -232,12 +267,13 @@ pub(crate) fn tool_exposure_for_config(
     } else {
         ToolExposurePolicyV1::read_only_default()
     }
+    .allowing_network_tools_for_bundles(&cfg.tools.enabled_bundles)
     .for_provider_route(&route);
     if let Some(sandbox_root) = cfg.tools.sandbox_root.as_deref() {
         policy = policy.with_sandbox_root(sandbox_root);
     }
     tool_registry_for_config(cfg)
-        .plan_exposure_with_declarations(&policy, safe_coding_tool_declarations())
+        .plan_exposure_with_declarations(&policy, tool_declarations_for_config(cfg))
 }
 
 pub(crate) fn plan_runtime_parity_report(

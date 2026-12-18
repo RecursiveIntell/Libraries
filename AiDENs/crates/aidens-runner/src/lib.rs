@@ -858,8 +858,14 @@ impl AiDENsRunner {
     }
 
     pub fn tool_exposure(&self) -> ToolExposureSetV1 {
+        self.tool_exposure_with_policy(ToolExposurePolicyV1::coding_agent_default())
+    }
+
+    /// Exposure under a caller-chosen policy, with this runner's permits and
+    /// provider route applied the same way a turn applies them.
+    pub fn tool_exposure_with_policy(&self, policy: ToolExposurePolicyV1) -> ToolExposureSetV1 {
         let provider_route = self.provider_route();
-        let tool_policy = ToolExposurePolicyV1::coding_agent_default()
+        let tool_policy = policy
             .with_permit_policy(self.permit_policy.clone())
             .for_provider_route(&provider_route);
         self.tools.plan_exposure(&tool_policy)

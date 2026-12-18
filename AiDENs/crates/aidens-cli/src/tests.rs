@@ -98,7 +98,9 @@ fn profile_commands_report_truthful_surface_statuses() {
 
     let research = profile_explain("research-workbench").unwrap();
     assert!(research.contains("Status: starter-local"));
-    assert!(research.contains("no built-in web search"));
+    assert!(research.contains("Keenable web search"));
+    assert!(research.contains("web-search"));
+    assert!(research.contains("api.keenable.ai"));
 
     let daemon = profile_explain("daemon").unwrap();
     assert!(daemon.contains("no unattended worker"));
@@ -466,7 +468,8 @@ enabled_bundles = ["safe-coding"]
     assert!(report.surfaces.iter().any(|surface| {
         surface.surface_id == "crate:aidens-profile-research"
             && surface.state == ReleaseSurfaceStateV1::Partial
-            && surface.reason.contains("no built-in web search")
+            && surface.reason.contains("Keenable web search")
+            && surface.reason.contains("needs a permit")
     }));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2063,4 +2066,99 @@ fn p30_cli_source_does_not_reference_legacy_generated_artifact_id_api() {
     let agent_src = include_str!("agent.rs");
     assert!(!lib_src.contains("generated_artifact_id("));
     assert!(!agent_src.contains("generated_artifact_id("));
+}
+
+#[test]
+fn config_network_bundles_match_the_tool_kit_web_bundles() {
+    assert_eq!(
+        aidens_config::NETWORK_TOOL_BUNDLES,
+        aidens_tool_kit::WEB_TOOL_BUNDLES
+    );
+}
+
+#[test]
+fn research_example_reports_permit_gated_keenable_tools() {
+    let path = workspace_root().join("examples/aidens.research.toml");
+    let loaded = load_config_file(&path).unwrap();
+    let cfg = loaded.config;
+    let exposure = tool_exposure_for_config(&cfg);
+    for tool_id in [
+        aidens_tool_kit::WEB_SEARCH_TOOL_ID,
+        aidens_tool_kit::WEB_FETCH_TOOL_ID,
+    ] {
+        assert!(exposure.declared_tool_ids.contains(&tool_id.to_string()));
+        assert!(exposure.registered_tool_ids.contains(&tool_id.to_string()));
+        assert!(exposure.blocked_tool_ids.contains(&tool_id.to_string()));
+        assert!(!exposure.exposed_tool_ids.contains(&tool_id.to_string()));
+    }
+    assert!(exposure
+        .reason_codes
+        .contains(&"permit-required:analysis".into()));
+
+    let report = doctor_report_for_config("loaded research example", &cfg);
+    let network = report
+        .sections
+        .get("security")
+        .and_then(|section| {
+            section
+                .iter()
+                .find(|truth| truth.capability_id == "security:network")
+        })
+        .unwrap();
+    assert!(network
+        .states
+        .contains(&CapabilityStateV1::RequiresApproval));
+    let reason = network.reason.clone().unwrap_or_default();
+    assert!(reason.contains("permit-gated"));
+    assert!(reason.contains("api.keenable.ai"));
+    assert!(reason.contains("off this machine"));
+
+    let inspected: serde_json::Value =
+        serde_json::from_str(&inspect_tools(Some(path.display().to_string())).unwrap()).unwrap();
+    assert!(inspected["requires_permit"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(aidens_tool_kit::WEB_SEARCH_TOOL_ID)));
+}
+
+#[test]
+fn other_example_configs_have_no_network_tools() {
+    for name in [
+        "aidens.toml",
+        "aidens.mock.toml",
+        "aidens.chat-only.toml",
+        "aidens.memory.toml",
+        "aidens.daemon.toml",
+        "aidens.desktop.toml",
+        "aidens.ollama.toml",
+        "aidens.disabled.toml",
+        "aidens.openai-unavailable.toml",
+    ] {
+        let loaded = load_config_file(workspace_root().join("examples").join(name)).unwrap();
+        let cfg = loaded.config;
+        assert!(
+            !aidens_config::enables_network_tool_bundles(&cfg.tools),
+            "{name}"
+        );
+        let exposure = tool_exposure_for_config(&cfg);
+        assert!(
+            !exposure
+                .declared_tool_ids
+                .iter()
+                .any(|tool_id| tool_id.starts_with("aidens:web-")),
+            "{name}"
+        );
+        assert_ne!(cfg.security.network_policy, "permit-gated", "{name}");
+    }
+}
+
+#[test]
+fn scaffolded_research_apps_start_with_network_off() {
+    let plan = AiDENsProfile::ResearchWorkbench.expand("agent").unwrap();
+    let bundles = scaffold::scaffold_tool_bundles(
+        AiDENsProfile::ResearchWorkbench,
+        &plan.enabled_tool_bundles,
+    );
+    assert!(!aidens_tool_kit::web_tool_bundles_enabled(&bundles));
+    assert!(bundles.contains(&"repo-read".to_string()));
 }

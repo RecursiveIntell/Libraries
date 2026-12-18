@@ -205,7 +205,13 @@ pub(crate) fn scaffold_tool_bundles(
         .map(String::from)
         .collect();
     }
-    plan_bundles.to_vec()
+    // Generated apps start with network off; an operator opts in by adding
+    // the web bundles and network_policy = "permit-gated" to aidens.toml.
+    plan_bundles
+        .iter()
+        .filter(|bundle| !aidens_config::NETWORK_TOOL_BUNDLES.contains(&bundle.as_str()))
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn scaffold_sandbox_root(app_dir: &Path) -> Result<PathBuf> {

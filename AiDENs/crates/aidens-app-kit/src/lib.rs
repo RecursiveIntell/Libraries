@@ -79,7 +79,7 @@ impl AiDENsProfile {
                 "daemon starter plan; read-only tool defaults, no unattended worker"
             }
             Self::ResearchWorkbench => {
-                "starter research profile; read-only local sources, network sources need a permit, no built-in web search"
+                "starter research profile; read-only local sources plus Keenable web search and fetch; queries leave the machine and each call needs a permit"
             }
             Self::DesktopAssistant => {
                 "starter interactive profile; reads and proposes changes, applying needs a permit, no desktop UI ships"
@@ -178,7 +178,17 @@ impl AiDENsApp {
         &self,
         prompt: impl Into<String>,
     ) -> anyhow::Result<aidens_runner::AiDENsRunOutput> {
-        self.runner.run(AiDENsRunInput::new(prompt)).await
+        self.runner
+            .run_with_tool_policy(AiDENsRunInput::new(prompt), self.tool_policy())
+            .await
+    }
+
+    /// The runner's default tool policy, plus permit-gated network tools when
+    /// this app's bundles turn them on (the research profile's `web-search`
+    /// and `web-fetch`). Network tools still need a scoped permit to run.
+    pub fn tool_policy(&self) -> ToolExposurePolicyV1 {
+        ToolExposurePolicyV1::coding_agent_default()
+            .allowing_network_tools_for_bundles(&self.plan.enabled_tool_bundles)
     }
 
     pub fn plan(&self) -> &AiDENsAppPlanV1 {
@@ -202,7 +212,7 @@ impl AiDENsApp {
     }
 
     pub fn inspect_tools(&self) -> aidens_contracts::ToolExposureSetV1 {
-        self.runner.tool_exposure()
+        self.runner.tool_exposure_with_policy(self.tool_policy())
     }
 
     pub fn config_apply_receipt(&self) -> Option<&ConfigApplyReportV1> {
@@ -323,7 +333,9 @@ impl AiDENsAppBuilder {
         let runner = runner.app_id(plan.app_id.clone()).build()?;
         let config_apply_receipt = config_source.map(|source| {
             let route = runner.provider_route();
-            let policy = ToolExposurePolicyV1::read_only_default().for_provider_route(&route);
+            let policy = ToolExposurePolicyV1::read_only_default()
+                .allowing_network_tools_for_bundles(&plan.enabled_tool_bundles)
+                .for_provider_route(&route);
             let exposure = final_tools.plan_exposure(&policy);
             let mut reason_codes = Vec::new();
             if explicit_tools && !config_tool_bundles.is_empty() {
@@ -625,7 +637,13 @@ mod tests {
 
     #[test]
     fn starter_profiles_enable_only_read_only_tools_the_runtime_exposes() {
-        let registry = ToolRegistryV1::safe_coding_with_dispatchers(std::env::temp_dir()).unwrap();
+        let local = ToolRegistryV1::safe_coding_with_dispatchers(std::env::temp_dir()).unwrap();
+        let web_declarations = aidens_tool_kit::web_tool_declarations(
+            &aidens_tool_kit::WEB_TOOL_BUNDLES
+                .iter()
+                .map(|bundle| (*bundle).to_string())
+                .collect::<Vec<_>>(),
+        );
         for profile in [
             AiDENsProfile::MemoryAgent,
             AiDENsProfile::AutonomousDaemon,
@@ -636,17 +654,104 @@ mod tests {
             assert!(!plan.enabled_tool_bundles.is_empty(), "{}", profile.id());
             for bundle in &plan.enabled_tool_bundles {
                 let tool_id = format!("aidens:{bundle}:1");
-                let descriptor = registry
-                    .descriptor(&tool_id)
+                if let Some(descriptor) = local.descriptor(&tool_id) {
+                    assert!(
+                        descriptor.read_only
+                            && descriptor.risk_class == CanonicalToolSideEffectClass::ReadOnly,
+                        "{} enables non-read-only bundle {bundle}",
+                        profile.id()
+                    );
+                    continue;
+                }
+                let descriptor = web_declarations
+                    .iter()
+                    .find(|descriptor| descriptor.tool_id() == tool_id)
                     .unwrap_or_else(|| panic!("{} enables unknown bundle {bundle}", profile.id()));
-                assert!(
-                    descriptor.read_only
-                        && descriptor.risk_class == CanonicalToolSideEffectClass::ReadOnly,
-                    "{} enables non-read-only bundle {bundle}",
+                assert_eq!(
+                    profile,
+                    AiDENsProfile::ResearchWorkbench,
+                    "only the research profile may enable network bundle {bundle}"
+                );
+                assert_eq!(
+                    descriptor.risk_class,
+                    CanonicalToolSideEffectClass::Analysis
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_research_profile_turns_on_network_tools() {
+        assert_eq!(
+            aidens_profile_research::NETWORK_TOOL_BUNDLES,
+            aidens_tool_kit::WEB_TOOL_BUNDLES
+        );
+        for profile in AiDENsProfile::all() {
+            let plan = profile.expand("agent").unwrap();
+            let network_on = aidens_tool_kit::web_tool_bundles_enabled(&plan.enabled_tool_bundles);
+            assert_eq!(
+                network_on,
+                profile == AiDENsProfile::ResearchWorkbench,
+                "{}",
+                profile.id()
+            );
+            assert!(!plan.enabled_tool_bundles.contains(&"network-auto".into()));
+            let registry =
+                aidens_tool_kit::registry_from_enabled_bundles(&plan.enabled_tool_bundles, None);
+            for tool_id in [
+                aidens_tool_kit::WEB_SEARCH_TOOL_ID,
+                aidens_tool_kit::WEB_FETCH_TOOL_ID,
+                "aidens:network:1",
+            ] {
+                let expected = network_on && tool_id != "aidens:network:1";
+                assert_eq!(
+                    registry.contains_tool_id(tool_id),
+                    expected,
+                    "{} {tool_id}",
                     profile.id()
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn research_app_offers_web_tools_only_behind_a_permit() {
+        let app = AiDENsApp::from_plan(AiDENsProfile::ResearchWorkbench.expand("agent").unwrap())
+            .mock_provider("ok")
+            .build()
+            .await
+            .unwrap();
+        let exposure = app.inspect_tools();
+        for tool_id in [
+            aidens_tool_kit::WEB_SEARCH_TOOL_ID,
+            aidens_tool_kit::WEB_FETCH_TOOL_ID,
+        ] {
+            assert!(app.tool_ids().contains(&tool_id.to_string()));
+            assert!(!exposure.exposed_tool_ids.contains(&tool_id.to_string()));
+            assert!(exposure.blocked_tool_ids.contains(&tool_id.to_string()));
+        }
+        assert!(exposure
+            .reason_codes
+            .contains(&"permit-required:analysis".into()));
+        let web_requests = exposure
+            .approval_requests
+            .iter()
+            .filter(|request| request.tool_id.starts_with("aidens:web-"))
+            .collect::<Vec<_>>();
+        assert_eq!(web_requests.len(), 2);
+        assert!(web_requests
+            .iter()
+            .all(|request| request.sandbox_root == aidens_tool_kit::KEENABLE_DEFAULT_BASE_URL));
+
+        let coding = AiDENsApp::from_plan(AiDENsProfile::CodingAgent.expand("agent").unwrap())
+            .mock_provider("ok")
+            .build()
+            .await
+            .unwrap();
+        assert!(!coding
+            .tool_policy()
+            .allowed_risk_classes
+            .contains(&CanonicalToolSideEffectClass::Analysis));
     }
 
     #[test]

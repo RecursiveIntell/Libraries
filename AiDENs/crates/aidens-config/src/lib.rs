@@ -9,6 +9,34 @@ use thiserror::Error;
 
 pub const REDACTION_MASK: &str = "********";
 
+/// Tool bundles that send data off the machine (Keenable web search and
+/// fetch). Kept equal to `aidens_tool_kit::WEB_TOOL_BUNDLES` by a CLI test.
+pub const NETWORK_TOOL_BUNDLES: &[&str] = &["web-search", "web-fetch"];
+
+/// Network policy for configs that enable [`NETWORK_TOOL_BUNDLES`]: network
+/// tools are registered, and each call still needs a scoped permit.
+pub const PERMIT_GATED_NETWORK_POLICY: &str = "permit-gated";
+
+/// The only profile allowed to enable network tools.
+pub const NETWORK_TOOL_PROFILE_ID: &str = "research-workbench";
+
+/// True when the config enables a network tool bundle.
+pub fn enables_network_tool_bundles(tools: &ToolsConfigV1) -> bool {
+    tools
+        .enabled_bundles
+        .iter()
+        .any(|bundle| NETWORK_TOOL_BUNDLES.contains(&bundle.as_str()))
+}
+
+fn is_network_tool_profile(profile_id: Option<&str>) -> bool {
+    matches!(
+        profile_id
+            .map(|id| id.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("research-workbench" | "research")
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiDENsConfigV1 {
     pub app_id: String,
@@ -350,14 +378,31 @@ fn validate_security_defaults(config: &AiDENsConfigV1) -> Result<(), ConfigError
             reason: "write/admin behavior requires approval-required policy".into(),
         });
     }
+    let network_policy = config.security.network_policy.as_str();
     if !matches!(
-        config.security.network_policy.as_str(),
-        "disabled" | "local-only"
+        network_policy,
+        "disabled" | "local-only" | PERMIT_GATED_NETWORK_POLICY
     ) {
         return Err(ConfigError::DangerousField {
             path: "security.network_policy".into(),
-            reason: "network policy must be disabled or local-only in supported-local configs"
+            reason: "network policy must be disabled or local-only in supported-local configs, or permit-gated for the research profile's web tools"
                 .into(),
+        });
+    }
+    let network_bundles = enables_network_tool_bundles(&config.tools);
+    let network_profile = is_network_tool_profile(config.profile_id.as_deref());
+    if (network_bundles || network_policy == PERMIT_GATED_NETWORK_POLICY) && !network_profile {
+        return Err(ConfigError::DangerousField {
+            path: "tools.enabled_bundles".into(),
+            reason: format!(
+                "web-search, web-fetch and the permit-gated network policy are only available to the {NETWORK_TOOL_PROFILE_ID} profile"
+            ),
+        });
+    }
+    if network_bundles && network_policy != PERMIT_GATED_NETWORK_POLICY {
+        return Err(ConfigError::DangerousField {
+            path: "security.network_policy".into(),
+            reason: "web-search and web-fetch send queries and URLs to Keenable; set network_policy = \"permit-gated\" to enable them".into(),
         });
     }
     Ok(())
@@ -563,6 +608,42 @@ mock_response = "ok"
             cfg.validate(),
             Err(ConfigError::DangerousField { .. })
         ));
+    }
+
+    #[test]
+    fn network_tools_need_the_research_profile_and_permit_gated_policy() {
+        let mut cfg = AiDENsConfigV1::safe_default("agent");
+        cfg.tools.enabled_bundles = vec!["repo-read".into(), "web-search".into()];
+        cfg.profile_id = Some("research-workbench".into());
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::DangerousField { ref path, .. }) if path == "security.network_policy"
+        ));
+
+        cfg.security.network_policy = PERMIT_GATED_NETWORK_POLICY.into();
+        assert!(cfg.validate().is_ok());
+
+        for other in [
+            "coding-agent",
+            "memory-agent",
+            "autonomous-daemon",
+            "desktop-assistant",
+        ] {
+            cfg.profile_id = Some(other.into());
+            assert!(matches!(
+                cfg.validate(),
+                Err(ConfigError::DangerousField { ref path, .. }) if path == "tools.enabled_bundles"
+            ));
+        }
+        cfg.profile_id = None;
+        assert!(cfg.validate().is_err());
+
+        let mut local = AiDENsConfigV1::safe_default("agent");
+        local.profile_id = Some("coding-agent".into());
+        local.security.network_policy = PERMIT_GATED_NETWORK_POLICY.into();
+        assert!(local.validate().is_err());
+        local.security.network_policy = "disabled".into();
+        assert!(local.validate().is_ok());
     }
 
     #[test]

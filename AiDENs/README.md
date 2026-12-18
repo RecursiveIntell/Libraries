@@ -17,8 +17,28 @@ application config can select different bundles.
 | `coding-agent` | `aidens-profile-coding` | supported | read, propose and apply patches, run checks; side effects need permits |
 | `memory-agent` | `aidens-profile-memory` | starter-local | memory plan and store configuration; generic runs do not inject remembered evidence |
 | `autonomous-daemon` | `aidens-profile-daemon` | starter-local | read-only defaults and separate queue controls; no unattended worker |
-| `research-workbench` | `aidens-profile-research` | starter-local | read-only local sources with full receipts for citations; no built-in web search yet |
+| `research-workbench` | `aidens-profile-research` | starter-local | read-only local sources plus Keenable web search and page fetch, with full receipts for citations; the only profile with network tools, and each web call needs a permit |
 | `desktop-assistant` | `aidens-profile-desktop` | starter-local | interactive local assistant that reads and proposes changes; no desktop UI ships |
+
+### Web search (research profile only)
+
+The research profile turns on two network tools, `aidens:web-search:1` and
+`aidens:web-fetch:1`, backed by [Keenable](https://keenable.ai). The query or
+the URLs leave your machine and go to `https://api.keenable.ai`, so each call
+needs a permit scoped to that endpoint (risk class `analysis`); without one the
+tools are listed as blocked with an approval request. Every other profile keeps
+network off, and a config may enable `web-search` or `web-fetch` only with
+`profile_id = "research-workbench"` and `security.network_policy = "permit-gated"`.
+
+No paid plan is needed. Without a key the tools use Keenable's keyless public
+endpoints, free with an hourly cap per IP address. A free key raises that to
+100,000 requests a month (then $4 per 1,000, prepaid): put it in the
+`KEENABLE_API_KEY` environment variable, never in `aidens.toml`. The key goes
+only into the `X-API-Key` request header; it is redacted from debug output and
+never written to tool output or receipts. Web results are leads to read, not
+verified citations. The CLI `run` command does not load permits yet, so web
+calls there stop at the approval request; apps that pass a `PermitPolicyV1`
+with a scoped grant can run them.
 
 Use `aidens-cli profile list` and `aidens-cli profile explain <id>` to see the
 same table from the code. From Rust, the plans are in `aidens::prelude` (for

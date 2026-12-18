@@ -13,7 +13,7 @@ These examples are fixtures, not support claims. A config can only become runtim
 | `examples/aidens.chat-only.toml` | explicit mock | no tool bundles | chat-only fixture |
 | `examples/aidens.memory.toml` | explicit mock | read-only bundles; memory writes need a permit | memory-agent fixture; canonical memory owner remains sibling crates |
 | `examples/aidens.daemon.toml` | explicit mock | read-only bundles; no broad daemon authority | safe-mode daemon fixture, not broad autonomy |
-| `examples/aidens.research.toml` | explicit mock | read-only bundles; no live research authority | research fixture, not external citation proof |
+| `examples/aidens.research.toml` | explicit mock | read-only bundles plus Keenable `web-search` and `web-fetch`; network policy `permit-gated`, each web call needs a permit scoped to `https://api.keenable.ai` | research fixture, not external citation proof; queries leave the machine once permitted |
 | `examples/aidens.desktop.toml` | explicit mock | read-only bundles plus patch-propose; applying needs a permit | desktop-assistant fixture; no desktop UI ships |
 | `examples/aidens.openai-unavailable.toml` | cloud provider without key | no tool bundles | unavailable-cloud route example |
 | `examples/configs/*.toml` | fixture/mock unless explicitly unavailable | no write/admin default without approval | template fixtures |
@@ -25,4 +25,5 @@ These examples are fixtures, not support claims. A config can only become runtim
 - `provider.api_key` is rejected for `mock`, `disabled`, `local`, and `ollama` providers.
 - Embedded endpoint credentials are rejected.
 - Supported-local configs require `security.write_policy = "approval-required"` and `security.network_policy` of `disabled` or `local-only`.
+- `web-search` and `web-fetch` are accepted only with `profile_id = "research-workbench"` and `security.network_policy = "permit-gated"`; `permit-gated` is accepted only for that profile. The optional Keenable key is read from the `KEENABLE_API_KEY` environment variable, never from config.
 - Config source paths are canonicalized and fingerprinted when loaded.

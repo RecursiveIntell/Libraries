@@ -26,9 +26,11 @@ pub mod canonical_stack;
 mod descriptors;
 mod executors;
 mod exposure;
+mod web;
 
 pub use descriptors::*;
 use executors::*;
+pub use web::*;
 
 // Delegate tool-runtime types to the canonical llm_tool_runtime crate.
 pub use llm_tool_runtime;
@@ -52,6 +54,18 @@ enum ToolExecutorV1 {
     PatchPropose { sandbox_root: PathBuf },
     PatchApply { sandbox_root: PathBuf },
     RunChecks { sandbox_root: PathBuf },
+    WebSearch { client: KeenableClient },
+    WebFetch { client: KeenableClient },
+}
+
+impl ToolExecutorV1 {
+    /// Permit scope for a network executor: the endpoint origin data goes to.
+    fn network_permit_scope(&self) -> Option<String> {
+        match self {
+            Self::WebSearch { client } | Self::WebFetch { client } => Some(client.permit_scope()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +236,43 @@ impl ToolRegistryV1 {
         self.sandbox_root = Some(sandbox_root.clone());
         self.executors.insert(tool_id, executor(sandbox_root));
         Ok(true)
+    }
+
+    /// Register the Keenable web tools that `enabled_bundles` turns on
+    /// (`web-search`, `web-fetch`). They are network tools: exposing or
+    /// running them needs a permit scoped to the client's endpoint.
+    pub fn register_keenable_web_tools(
+        &mut self,
+        client: KeenableClient,
+        enabled_bundles: &[String],
+    ) -> Vec<String> {
+        let mut registered = Vec::new();
+        for descriptor in web_tool_declarations(enabled_bundles) {
+            let tool_id = descriptor.tool_id();
+            let executor = if tool_id == WEB_SEARCH_TOOL_ID {
+                ToolExecutorV1::WebSearch {
+                    client: client.clone(),
+                }
+            } else {
+                ToolExecutorV1::WebFetch {
+                    client: client.clone(),
+                }
+            };
+            if self.register_enabled(descriptor, true) {
+                self.executors.insert(tool_id.clone(), executor);
+                registered.push(tool_id);
+            }
+        }
+        registered
+    }
+
+    /// Permit scope for one tool: the endpoint origin for network tools,
+    /// otherwise the given sandbox scope.
+    fn permit_scope_for(&self, tool_id: &str, sandbox_scope: Option<&str>) -> Option<String> {
+        self.executors
+            .get(tool_id)
+            .and_then(ToolExecutorV1::network_permit_scope)
+            .or_else(|| sandbox_scope.map(str::to_string))
     }
 
     pub fn with_sandbox_root(mut self, sandbox_root: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -456,7 +507,8 @@ impl ToolRegistryV1 {
         let mut permit_grant_id = None;
         let mut permit_use_receipt = None;
         if requires_permit(&descriptor.risk_class) {
-            let Some(permit_scope) = sandbox_root else {
+            let permit_scope = self.permit_scope_for(&tool_id, sandbox_root);
+            let Some(permit_scope) = permit_scope.as_deref() else {
                 return GateDescriptorOutcome::blocked(vec![
                     "permit-scope-missing-sandbox-root".into(),
                     format!("permit-required:{}", descriptor.risk_class),
@@ -609,7 +661,44 @@ fn safe_coding_registry_for_sandbox_root(root: impl AsRef<Path>) -> ToolRegistry
     })
 }
 
+/// Registry for a bundle list. The Keenable web tools, when enabled, use the
+/// reqwest transport and read an optional key from `KEENABLE_API_KEY`.
 pub fn registry_from_enabled_bundles(
+    enabled_bundles: &[String],
+    sandbox_root: Option<&str>,
+) -> ToolRegistryV1 {
+    let mut registry = local_registry_from_enabled_bundles(enabled_bundles, sandbox_root);
+    if web_tool_bundles_enabled(enabled_bundles) {
+        match KeenableClient::from_env() {
+            Ok(client) => {
+                registry.register_keenable_web_tools(client, enabled_bundles);
+            }
+            Err(error) => {
+                for descriptor in web_tool_declarations(enabled_bundles) {
+                    registry.register_enabled(descriptor, true);
+                }
+                registry
+                    .construction_degradation_reasons
+                    .push(format!("keenable-client-unavailable: {error}"));
+            }
+        }
+    }
+    registry
+}
+
+/// Same as [`registry_from_enabled_bundles`], with the Keenable client given
+/// by the caller (for example one over a mock transport).
+pub fn registry_from_enabled_bundles_with_web_client(
+    enabled_bundles: &[String],
+    sandbox_root: Option<&str>,
+    client: KeenableClient,
+) -> ToolRegistryV1 {
+    let mut registry = local_registry_from_enabled_bundles(enabled_bundles, sandbox_root);
+    registry.register_keenable_web_tools(client, enabled_bundles);
+    registry
+}
+
+fn local_registry_from_enabled_bundles(
     enabled_bundles: &[String],
     sandbox_root: Option<&str>,
 ) -> ToolRegistryV1 {
@@ -811,6 +900,16 @@ impl ToolDispatcher {
                     run_checks(sandbox_root, &input, permit_grant_id, permit_use_receipt_id)
                 })
             }
+            ToolExecutorV1::WebSearch { client } => {
+                network_executor_guard(tool_id, descriptor, &receipt)?;
+                let result = web_search(client, &input).await;
+                self.finish_invocation(tool_id, receipt, permit_use_receipt, result)
+            }
+            ToolExecutorV1::WebFetch { client } => {
+                network_executor_guard(tool_id, descriptor, &receipt)?;
+                let result = web_fetch(client, &input).await;
+                self.finish_invocation(tool_id, receipt, permit_use_receipt, result)
+            }
         }
     }
 
@@ -845,7 +944,17 @@ impl ToolDispatcher {
         permit_use_receipt: Option<PermitUseReportV1>,
         execute: impl FnOnce() -> anyhow::Result<Value>,
     ) -> anyhow::Result<ToolInvocationOutcome> {
-        match execute() {
+        self.finish_invocation(tool_id, receipt, permit_use_receipt, execute())
+    }
+
+    fn finish_invocation(
+        &self,
+        tool_id: &str,
+        receipt: ToolInvocationReportV1,
+        permit_use_receipt: Option<PermitUseReportV1>,
+        result: anyhow::Result<Value>,
+    ) -> anyhow::Result<ToolInvocationOutcome> {
+        match result {
             Ok(output) => {
                 let receipt = receipt.complete_success(output.clone());
                 Ok(ToolInvocationOutcome {
@@ -888,6 +997,9 @@ impl ToolDispatcher {
                 | ToolExecutorV1::PatchPropose { sandbox_root }
                 | ToolExecutorV1::PatchApply { sandbox_root }
                 | ToolExecutorV1::RunChecks { sandbox_root } => sandbox_root.display().to_string(),
+                ToolExecutorV1::WebSearch { client } | ToolExecutorV1::WebFetch { client } => {
+                    client.permit_scope()
+                }
             })
             .or_else(|| self.registry.sandbox_root_display())
             .unwrap_or_else(|| UNKNOWN_SANDBOX_SCOPE.into())
@@ -987,6 +1099,30 @@ impl fmt::Display for ReceiptBearingToolFailure {
 
 impl std::error::Error for ReceiptBearingToolFailure {}
 
+/// Network executors only run tools declared with the network (analysis) risk class.
+fn network_executor_guard(
+    tool_id: &str,
+    descriptor: &ToolDescriptorV1,
+    receipt: &ToolInvocationReportV1,
+) -> anyhow::Result<()> {
+    if descriptor.read_only
+        || !matches!(
+            &descriptor.risk_class,
+            CanonicalToolSideEffectClass::Analysis
+        )
+    {
+        let failed = receipt
+            .clone()
+            .complete_failure("network-executor-risk-mismatch");
+        return Err(ToolInvocationError::new(
+            format!("tool '{tool_id}' is blocked by network executor policy"),
+            failed,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn executor_reason_code(error: String) -> String {
     let lower = error.to_ascii_lowercase();
     if lower.contains("traversal") {
@@ -1010,3 +1146,6 @@ fn executor_reason_code(error: String) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod web_tests;

@@ -14,6 +14,11 @@ packages again, each with a plan, a status and tests; none is scaffold-only.
 The memory plan does not inject persistent memory into generic runs. The daemon
 plan does not supervise or execute queued work. Both remain starter-local.
 
+The research plan is the only plan with network tools: `aidens-tool-kit` now
+ships Keenable-backed `aidens:web-search:1` and `aidens:web-fetch:1`
+(`analysis` risk class, permit scoped to `https://api.keenable.ai`), tested
+against a mock transport only. No live Keenable call is part of the gates.
+
 | Crate | Status |
 |---|---|
 | `aidens` | implemented |

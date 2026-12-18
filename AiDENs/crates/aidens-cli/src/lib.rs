@@ -39,8 +39,8 @@ use aidens_receipts::{
 use aidens_runner::{PlanActVerifyLoopV1, PlanActVerifyLoopV1Output, PlanActVerifyOutcomeV1};
 use aidens_tool_kit::{
     registry_from_enabled_bundles, safe_coding_registry_for_current_dir,
-    safe_coding_tool_declarations, ToolDispatcher, ToolExposurePolicyV1, ToolInvocationError,
-    ToolInvocationOutcome, ToolRegistryV1,
+    safe_coding_tool_declarations, web_tool_declarations, ToolDispatcher, ToolExposurePolicyV1,
+    ToolInvocationError, ToolInvocationOutcome, ToolRegistryV1,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -94,7 +94,7 @@ const STARTER_PROFILE_LIMITS: &[(&str, &str)] = &[
     ),
     (
         "aidens-profile-research",
-        "no built-in web search; network sources need an explicit permit",
+        "Keenable web search and fetch are on but every call needs a permit scoped to api.keenable.ai; queries leave the machine; results are leads, not verified citations",
     ),
 ];
 
@@ -884,7 +884,7 @@ pub fn inspect_tools(config: Option<String>) -> Result<String> {
     ensure_profile_policy(&cfg)?;
     let registry = tool_registry_for_config(&cfg);
     let exposure = tool_exposure_for_config(&cfg);
-    let declarations = safe_coding_tool_declarations();
+    let declarations = tool_declarations_for_config(&cfg);
     let provider_schema_tool_ids = exposure
         .provider_tool_schemas
         .iter()
