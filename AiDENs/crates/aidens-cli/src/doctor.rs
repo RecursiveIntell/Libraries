@@ -153,7 +153,7 @@ pub(crate) fn doctor_report_for_config(
         vec![truth(
             "schedule:runtime",
             vec![CapabilityStateV1::Configured, CapabilityStateV1::Available],
-            Some("P11 one-shot schedule occurrence compiler; recurring schedules remain deferred until built on idempotency keys".into()),
+            Some("schedule occurrence compiler: one-shot, interval, daily and weekly rules keyed by due time; daily and weekly follow daylight saving when given an IANA time zone".into()),
         )],
     );
     sections.insert(
