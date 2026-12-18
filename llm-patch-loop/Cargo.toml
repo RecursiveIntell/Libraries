@@ -1,0 +1,20 @@
+[package]
+name = "llm-patch-loop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+llm-output-parser = { path = "../llm-output-parser" }
+typed-patch = { path = "../Primitives/typed-patch" }
+sandbox-workspace = { path = "../Primitives/sandbox-workspace" }
+check-runner = { path = "../Primitives/check-runner" }
+effect-signature = { path = "../Primitives/effect-signature" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "process", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

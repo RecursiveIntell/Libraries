@@ -4070,6 +4070,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-patch-loop"
+version = "0.1.0"
+dependencies = [
+ "check-runner",
+ "effect-signature",
+ "llm-output-parser 0.2.0",
+ "sandbox-workspace",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "typed-patch",
+]
+
+[[package]]
 name = "llm-pipeline"
 version = "0.3.0"
 dependencies = [
@@ -5003,6 +5017,20 @@ name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
+name = "patch-verdict-ledger"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "boundary-compiler",
+ "claim-ledger",
+ "llm-patch-loop",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "typed-patch",
+]
 
 [[package]]
 name = "pathdiff"
@@ -8319,6 +8347,22 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "verdict-revalidation"
+version = "0.1.0"
+dependencies = [
+ "agent-graph",
+ "blake3",
+ "claim-ledger",
+ "llm-patch-loop",
+ "patch-verdict-ledger",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
 
 [[package]]
 name = "verification-adjudication"
