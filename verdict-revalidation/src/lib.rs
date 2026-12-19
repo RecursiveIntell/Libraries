@@ -219,7 +219,8 @@ impl RevalidatingLedger {
         deps: &[DeclaredDep],
         config: &LoopConfig,
     ) -> Result<RevalidationReport, RevalidationError> {
-        let key = VerdictLedger::key_for(project, raw_patch).map_err(RevalidationError::Ledger)?;
+        let key = VerdictLedger::key_for_evaluation(project, raw_patch, &default_policy(), config)
+            .map_err(RevalidationError::Ledger)?;
 
         if let Some(prior) = self.ledger.lookup(&key).cloned() {
             return match self.snapshots.get(&key) {
@@ -268,7 +269,8 @@ impl RevalidatingLedger {
         deps: &[DeclaredDep],
         config: &LoopConfig,
     ) -> Result<RevalidationReport, RevalidationError> {
-        let key = VerdictLedger::key_for(project, raw_patch).map_err(RevalidationError::Ledger)?;
+        let key = VerdictLedger::key_for_evaluation(project, raw_patch, &default_policy(), config)
+            .map_err(RevalidationError::Ledger)?;
         if self.ledger.lookup(&key).is_none() {
             return Err(RevalidationError::Ledger(
                 "no recorded verdict to re-run".into(),

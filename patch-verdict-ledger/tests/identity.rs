@@ -280,3 +280,87 @@ async fn rejudge_refuses_unknown_keys_and_policy_rejections() {
         .rejudge(&rejected, Outcome::Rejected("x".into()))
         .is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_and_rebuilt_cache_cannot_cross_policy_or_execution_basis() {
+    let project = fixture();
+    let host = LoopConfig::unsandboxed_host_dev();
+    let permissive = default_policy();
+    let mut strict = default_policy();
+    strict.forbidden_paths.push("lib.sh".into());
+
+    let mut ledger = VerdictLedger::default();
+    let pass = ledger
+        .evaluate(&project, PATCH, &permissive, &host)
+        .await
+        .unwrap();
+    assert_eq!(pass.outcome, Outcome::Passed);
+    let rejected = ledger
+        .evaluate(&project, PATCH, &strict, &host)
+        .await
+        .unwrap();
+    assert!(matches!(rejected.outcome, Outcome::Rejected(_)));
+    assert!(!rejected.from_cache);
+    assert_ne!(pass.key, rejected.key);
+    assert_eq!(ledger.check_runs, 1);
+
+    let mut rebuilt = VerdictLedger::from_entries(ledger.entries).unwrap();
+    let again = rebuilt
+        .evaluate(&project, PATCH, &strict, &host)
+        .await
+        .unwrap();
+    assert!(matches!(again.outcome, Outcome::Rejected(_)));
+    assert!(again.from_cache);
+    let pass_again = rebuilt
+        .evaluate(&project, PATCH, &permissive, &host)
+        .await
+        .unwrap();
+    assert_eq!(pass_again.outcome, Outcome::Passed);
+    assert!(pass_again.from_cache);
+    let before = rebuilt.entries.len();
+    assert!(rebuilt
+        .evaluate(&project, PATCH, &permissive, &LoopConfig::default())
+        .await
+        .is_err());
+    assert_eq!(rebuilt.entries.len(), before);
+    assert_eq!(rebuilt.check_runs, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_unscoped_pass_is_history_not_a_cache_hit() {
+    let project = fixture();
+    let legacy = VerdictLedger::key_for(&project, PATCH).unwrap();
+    let mut ledger = VerdictLedger::default();
+    ledger.record(legacy.clone(), Outcome::Passed).unwrap();
+    let mut rebuilt = VerdictLedger::from_entries(ledger.entries).unwrap();
+    let mut strict = default_policy();
+    strict.forbidden_paths.push("lib.sh".into());
+    let verdict = rebuilt
+        .evaluate(
+            &project,
+            PATCH,
+            &strict,
+            &LoopConfig::unsandboxed_host_dev(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(verdict.outcome, Outcome::Rejected(_)));
+    assert!(!verdict.from_cache);
+    assert_ne!(verdict.key, legacy);
+    assert_eq!(rebuilt.lookup(&legacy), Some(&Outcome::Passed));
+}
+
+#[test]
+fn requested_backend_settings_are_part_of_evaluation_identity() {
+    let project = fixture();
+    let policy = default_policy();
+    let host = LoopConfig::unsandboxed_host_dev();
+    let mut changed = host.clone();
+    if let llm_patch_loop::Execution::UnsandboxedHost(config) = &mut changed.execution {
+        config.command_timeout_secs += 1;
+    }
+    let first = VerdictLedger::key_for_evaluation(&project, PATCH, &policy, &host).unwrap();
+    let second = VerdictLedger::key_for_evaluation(&project, PATCH, &policy, &changed).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(first.patch(), second.patch());
+}

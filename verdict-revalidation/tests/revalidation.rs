@@ -210,3 +210,25 @@ async fn a_containment_refusal_records_nothing() {
     assert!(result.is_err());
     assert!(ledger.ledger.entries.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_host_verdict_cannot_satisfy_refusing_configuration() {
+    let project = fixture_copy();
+    let mut ledger = RevalidatingLedger::default();
+    let initial = ledger
+        .evaluate(project.path(), GOOD, &[], &host())
+        .await
+        .unwrap();
+    assert_eq!(initial.fresh_outcome, Some(Outcome::Passed));
+    let before = ledger.ledger.entries.len();
+    assert!(ledger
+        .evaluate(project.path(), GOOD, &[], &LoopConfig::default())
+        .await
+        .is_err());
+    assert!(ledger
+        .rerun(project.path(), GOOD, &[], &LoopConfig::default())
+        .await
+        .is_err());
+    assert_eq!(ledger.ledger.entries.len(), before);
+    assert_eq!(ledger.ledger.check_runs, 1);
+}
