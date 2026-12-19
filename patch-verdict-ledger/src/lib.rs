@@ -292,9 +292,7 @@ impl VerdictLedger {
             },
             "execution": config.evaluation_basis(),
         });
-        let digest = hex_of(
-            &VersionedDigestV2::compute(&basis).map_err(|e| e.to_string())?,
-        );
+        let digest = hex_of(&VersionedDigestV2::compute(&basis).map_err(|e| e.to_string())?);
         VerdictKey::new(digest, patch_digest(raw)?)
     }
 

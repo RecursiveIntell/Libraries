@@ -336,7 +336,12 @@ async fn legacy_unscoped_pass_is_history_not_a_cache_hit() {
     let mut strict = default_policy();
     strict.forbidden_paths.push("lib.sh".into());
     let verdict = rebuilt
-        .evaluate(&project, PATCH, &strict, &LoopConfig::unsandboxed_host_dev())
+        .evaluate(
+            &project,
+            PATCH,
+            &strict,
+            &LoopConfig::unsandboxed_host_dev(),
+        )
         .await
         .unwrap();
     assert!(matches!(verdict.outcome, Outcome::Rejected(_)));
