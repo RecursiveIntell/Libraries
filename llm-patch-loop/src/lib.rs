@@ -79,6 +79,38 @@ impl Default for LoopConfig {
 }
 
 impl LoopConfig {
+    /// Requested execution basis for verdict identity. This is not proof of
+    /// the selected runtime, actual image bytes, or ambient toolchain state.
+    /// Those must be established independently before stronger reuse claims.
+    pub fn evaluation_basis(&self) -> serde_json::Value {
+        let (kind, config) = match &self.execution {
+            Execution::Refuse => return serde_json::json!({"kind": "refuse"}),
+            Execution::Container(config) => ("container", config),
+            Execution::UnsandboxedHost(config) => ("unsandboxed_host", config),
+        };
+        let BackendConfig {
+            mode,
+            execution_backend_preference,
+            container_runtime_preference,
+            sealed_allow_host_backend,
+            rust_image,
+            command_timeout_secs,
+            memory_limit,
+            cpu_limit,
+        } = config;
+        serde_json::json!({
+            "kind": kind,
+            "mode": mode,
+            "execution_backend_preference": execution_backend_preference,
+            "container_runtime_preference": container_runtime_preference,
+            "sealed_allow_host_backend": sealed_allow_host_backend,
+            "rust_image": rust_image,
+            "command_timeout_secs": command_timeout_secs,
+            "memory_limit": memory_limit,
+            "cpu_limit": cpu_limit,
+        })
+    }
+
     /// Run in a container. Fails with [`LoopError::Containment`] when the
     /// `check-runner` container backend is unavailable; it never degrades to
     /// host execution.
