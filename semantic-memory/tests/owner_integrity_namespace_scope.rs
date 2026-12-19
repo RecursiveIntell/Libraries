@@ -106,12 +106,8 @@ async fn imported_namespace_reads_ignore_unrelated_legacy_graph_branch() {
     assert!(facts
         .iter()
         .any(|fact| fact.content == "lineage version two"));
-    // The projection has two candidate successors, but this does not falsify
-    // canonical authority state: neither legacy graph edge owns a lineage.
-    let ops = store.list_facts("ops", 10, 0).await.unwrap();
-    assert_eq!(ops.len(), 2);
-    assert!(ops.iter().any(|fact| fact.content == "legacy child a"));
-    assert!(ops.iter().any(|fact| fact.content == "legacy child b"));
+    // Ambiguous visibility still fails closed where it affects the listing.
+    assert!(store.list_facts("ops", 10, 0).await.is_err());
 
     // Prove the guard still rejects corruption in its canonical owner tables.
     let owner_fact_id = facts
