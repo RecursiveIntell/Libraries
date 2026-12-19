@@ -284,8 +284,13 @@ impl Owner {
                     }
                 }
                 "resolved" => {
+                    // Store the resolution itself, exactly as op_query stores
+                    // it live. Storing the whole log entry made a replay after
+                    // restart answer {kind, operation, result} while a replay
+                    // before restart answered the bare result.
                     let operation = str_field(&entry, "operation");
-                    self.resolved.insert(operation, entry.clone());
+                    let result = entry.get("result").cloned().unwrap_or(Value::Null);
+                    self.resolved.insert(operation, result);
                 }
                 _ => {}
             }
