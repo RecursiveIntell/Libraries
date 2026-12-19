@@ -816,18 +816,23 @@ pub fn list_facts_with_view(
         }
         _ => None,
     };
+    // Canonical lineage integrity belongs to authority_lineages and
+    // authority_versions. graph_edges are a visibility projection and may
+    // legitimately contain multiple sources for one target; they cannot
+    // establish competing canonical heads.
     let inconsistent: i64 = conn.query_row(
         "SELECT COUNT(*) FROM (
-             SELECT target FROM graph_edges
-             WHERE is_invalidated = 0
-               AND COALESCE(
-                   json_extract(edge_type, '$.relation'),
-                   json_extract(edge_type, '$.entity.relation')
-               ) IN ('supersedes', 'redacts')
-               AND (?1 IS NULL OR COALESCE(recorded_time, recorded_at) <= ?1)
-             GROUP BY target HAVING COUNT(DISTINCT source) > 1
+             SELECT av.lineage_id
+             FROM authority_versions av
+             JOIN facts version_fact ON version_fact.id = av.fact_id
+             LEFT JOIN authority_lineages al ON al.lineage_id = av.lineage_id
+             WHERE version_fact.namespace = ?1
+             GROUP BY av.lineage_id
+             HAVING SUM(CASE WHEN av.is_active = 1 THEN 1 ELSE 0 END) != 1
+                OR COALESCE(MAX(CASE WHEN av.is_active = 1 THEN av.fact_id END), '')
+                   != COALESCE(MAX(al.active_head_id), '')
          )",
-        params![cutoff.as_deref()],
+        params![namespace],
         |row| row.get(0),
     )?;
     if inconsistent != 0 {
