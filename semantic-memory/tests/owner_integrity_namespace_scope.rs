@@ -100,16 +100,12 @@ async fn imported_namespace_reads_ignore_unrelated_legacy_graph_branch() {
 
     let facts = store.list_facts("tool-receipts", 10, 0).await.unwrap();
     assert_eq!(facts.len(), 2);
-    assert!(
-        facts
-            .iter()
-            .any(|fact| fact.content == "imported receipt fact")
-    );
-    assert!(
-        facts
-            .iter()
-            .any(|fact| fact.content == "lineage version two")
-    );
+    assert!(facts
+        .iter()
+        .any(|fact| fact.content == "imported receipt fact"));
+    assert!(facts
+        .iter()
+        .any(|fact| fact.content == "lineage version two"));
     // The projection has two candidate successors, but this does not falsify
     // canonical authority state: neither legacy graph edge owns a lineage.
     let ops = store.list_facts("ops", 10, 0).await.unwrap();
