@@ -358,3 +358,24 @@ fn snapshot_preserves_last_writer_content_link() {
         "claim-a"
     );
 }
+
+#[test]
+fn compaction_replay_preserves_confirmed_support_across_later_resolution_event() {
+    let mut entries = projected_entries();
+    append(
+        &mut entries,
+        LedgerEvent::ContradictionResolved {
+            contradiction_resolution_receipt_id: "resolution-2".into(),
+            contradiction_id: "contradiction-1".into(),
+            resolution: "rejected".into(),
+            affected_claim_refs: vec!["claim-1".into()],
+        },
+    );
+    let policy = |retain_tail_entries| CompactionPolicy {
+        retain_tail_entries,
+        unprojectable_events: UnprojectableEventPolicy::FailClosed,
+    };
+    let full = compact_ledger(&entries, &policy(0)).unwrap();
+    let replayed = compact_ledger_from_snapshot(Some(&full.snapshot), &[], &policy(0)).unwrap();
+    assert_eq!(full.snapshot.claim_support, replayed.snapshot.claim_support);
+}

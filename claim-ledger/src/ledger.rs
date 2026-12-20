@@ -814,20 +814,23 @@ impl SnapshotProjection {
             .cloned()
             .map(|item| (item.claim_id.clone(), item))
             .collect::<BTreeMap<_, _>>();
-        // Repair legacy v1 snapshots where an unresolved/rejected candidate
-        // alone wrote Contradicted. Do not replay confirmed contradictions
-        // over the stored state: v1 snapshots do not retain event order, so a
-        // later support judgment could otherwise be incorrectly overwritten.
-        let confirmed_claims = contradictions
+        // Repair legacy v1 snapshots where an unresolved candidate alone wrote
+        // Contradicted. v1 snapshots keep only the final resolution per
+        // contradiction, not event order, so a claim touched by ANY resolved
+        // contradiction (confirmed or rejected) may have been confirmed earlier
+        // and must keep its stored state. Repairing only claims that no resolved
+        // contradiction names is fail-closed: it never erases a possibly
+        // legitimate Contradicted state.
+        let resolved_claims = contradictions
             .values()
-            .filter(|state| state.resolution.as_deref() == Some("confirmed"))
+            .filter(|state| state.resolution.is_some())
             .flat_map(|state| state.affected_claim_refs.iter().cloned())
             .collect::<std::collections::BTreeSet<_>>();
         let poisoned = claim_support
             .iter()
             .filter_map(|(claim_id, support)| {
                 let is_candidate_only = support.support_state == SupportState::Contradicted
-                    && !confirmed_claims.contains(claim_id)
+                    && !resolved_claims.contains(claim_id)
                     && !judgments.get(claim_id).is_some_and(|judgment| {
                         judgment.support_state == SupportState::Contradicted
                     });
