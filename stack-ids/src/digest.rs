@@ -232,6 +232,149 @@ impl std::fmt::Display for DigestError {
 
 impl std::error::Error for DigestError {}
 
+// ---------------------------------------------------------------------------
+// RFC 8785 (JCS) serialization + duplicate-key rejection (Builder #2 fix).
+// ---------------------------------------------------------------------------
+
+/// Serialize an already key-sorted `Value` with RFC 8785 number formatting.
+fn canonical_json_string(value: &Value) -> String {
+    let mut out = String::new();
+    write_jcs(value, &mut out);
+    out
+}
+
+fn write_jcs(value: &Value, out: &mut String) {
+    match value {
+        Value::Number(n) => {
+            if n.is_f64() {
+                if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                    out.push_str(ryu_js::Buffer::new().format_finite(f));
+                    return;
+                }
+            }
+            out.push_str(&n.to_string());
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_jcs(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                write_jcs(v, out);
+            }
+            out.push('}');
+        }
+        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
+    }
+}
+
+/// The RFC 8785 canonical form of a JSON value (sorted keys, ES6 numbers).
+pub fn canonical_json(value: &Value) -> String {
+    canonical_json_string(&canonicalize_json_value(value.clone()))
+}
+
+impl ContentDigest {
+    /// Digest raw JSON text. Unlike `compute_json`, this inspects the source
+    /// bytes, so duplicate object keys (RFC 8785 requires rejecting them) are
+    /// detected instead of silently collapsing to the last occurrence, and
+    /// numbers are hashed in RFC 8785 form, matching boundary-compiler.
+    pub fn compute_json_str(input: &str) -> Result<Self, DigestError> {
+        let value = parse_json_reject_duplicates(input)?;
+        Ok(Self::compute_str(&canonical_json(&value)))
+    }
+}
+
+/// Parse JSON text, rejecting duplicate object keys at any depth.
+pub fn parse_json_reject_duplicates(input: &str) -> Result<Value, DigestError> {
+    use serde::de::DeserializeSeed;
+    let mut de = serde_json::Deserializer::from_str(input);
+    let v = NoDupSeed
+        .deserialize(&mut de)
+        .map_err(|e| DigestError::SerializationFailed {
+            reason: e.to_string(),
+        })?;
+    de.end().map_err(|e| DigestError::SerializationFailed {
+        reason: e.to_string(),
+    })?;
+    Ok(v)
+}
+
+struct NoDupSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for NoDupSeed {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(NoDupVisitor)
+    }
+}
+
+struct NoDupVisitor;
+
+impl<'de> serde::de::Visitor<'de> for NoDupVisitor {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(v) = seq.next_element_seed(NoDupSeed)? {
+            items.push(v);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut obj = serde_json::Map::new();
+        while let Some(k) = map.next_key::<String>()? {
+            let v = map.next_value_seed(NoDupSeed)?;
+            if obj.contains_key(&k) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate object key {k:?}"
+                )));
+            }
+            obj.insert(k, v);
+        }
+        Ok(Value::Object(obj))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,128 +503,5 @@ mod tests {
         let json = serde_json::to_string(&digest).unwrap();
         let back: ContentDigest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, digest);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// RFC 8785 (JCS) serialization + duplicate-key rejection (Builder #2 fix).
-// ---------------------------------------------------------------------------
-
-/// Serialize an already key-sorted `Value` with RFC 8785 number formatting.
-fn canonical_json_string(value: &Value) -> String {
-    let mut out = String::new();
-    write_jcs(value, &mut out);
-    out
-}
-
-fn write_jcs(value: &Value, out: &mut String) {
-    match value {
-        Value::Number(n) => {
-            if n.is_f64() {
-                if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
-                    out.push_str(ryu_js::Buffer::new().format_finite(f));
-                    return;
-                }
-            }
-            out.push_str(&n.to_string());
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_jcs(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            for (i, (k, v)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                out.push(':');
-                write_jcs(v, out);
-            }
-            out.push('}');
-        }
-        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
-    }
-}
-
-/// The RFC 8785 canonical form of a JSON value (sorted keys, ES6 numbers).
-pub fn canonical_json(value: &Value) -> String {
-    canonical_json_string(&canonicalize_json_value(value.clone()))
-}
-
-impl ContentDigest {
-    /// Digest raw JSON text. Unlike `compute_json`, this inspects the source
-    /// bytes, so duplicate object keys (RFC 8785 requires rejecting them) are
-    /// detected instead of silently collapsing to the last occurrence, and
-    /// numbers are hashed in RFC 8785 form, matching boundary-compiler.
-    pub fn compute_json_str(input: &str) -> Result<Self, DigestError> {
-        let value = parse_json_reject_duplicates(input)?;
-        Ok(Self::compute_str(&canonical_json(&value)))
-    }
-}
-
-/// Parse JSON text, rejecting duplicate object keys at any depth.
-pub fn parse_json_reject_duplicates(input: &str) -> Result<Value, DigestError> {
-    use serde::de::DeserializeSeed;
-    let mut de = serde_json::Deserializer::from_str(input);
-    let v = NoDupSeed
-        .deserialize(&mut de)
-        .map_err(|e| DigestError::SerializationFailed { reason: e.to_string() })?;
-    de.end().map_err(|e| DigestError::SerializationFailed { reason: e.to_string() })?;
-    Ok(v)
-}
-
-struct NoDupSeed;
-
-impl<'de> serde::de::DeserializeSeed<'de> for NoDupSeed {
-    type Value = Value;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(NoDupVisitor)
-    }
-}
-
-struct NoDupVisitor;
-
-impl<'de> serde::de::Visitor<'de> for NoDupVisitor {
-    type Value = Value;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("any JSON value")
-    }
-    fn visit_unit<E>(self) -> Result<Value, E> { Ok(Value::Null) }
-    fn visit_none<E>(self) -> Result<Value, E> { Ok(Value::Null) }
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> { Ok(Value::Bool(v)) }
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> { Ok(Value::Number(v.into())) }
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> { Ok(Value::Number(v.into())) }
-    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
-        serde_json::Number::from_f64(v)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom("non-finite JSON number"))
-    }
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> { Ok(Value::String(v.to_owned())) }
-    fn visit_string<E>(self, v: String) -> Result<Value, E> { Ok(Value::String(v)) }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(v) = seq.next_element_seed(NoDupSeed)? {
-            items.push(v);
-        }
-        Ok(Value::Array(items))
-    }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut obj = serde_json::Map::new();
-        while let Some(k) = map.next_key::<String>()? {
-            let v = map.next_value_seed(NoDupSeed)?;
-            if obj.contains_key(&k) {
-                return Err(serde::de::Error::custom(format!("duplicate object key {k:?}")));
-            }
-            obj.insert(k, v);
-        }
-        Ok(Value::Object(obj))
     }
 }
