@@ -29,6 +29,7 @@
 
 mod digest;
 mod ids;
+mod jcs;
 mod scope;
 mod status;
 mod trace;
