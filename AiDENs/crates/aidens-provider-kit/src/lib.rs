@@ -187,6 +187,31 @@ pub struct MockProvider {
 
 const MOCK_RESPONSE_DELIMITER: &str = "\n---aidens-next-response---\n";
 
+/// Opt-in directive for an explicit mock fixture whose scripted tool call must
+/// follow the operator's request instead of a baked-in target.
+///
+/// A mock response segment that contains this placeholder is only produced when
+/// the first user message matches the fixture's one documented grammar,
+/// `read <relative-path>`. The placeholder is replaced with the path as a JSON
+/// string literal (quotes and escapes included). Any other request gets
+/// [`MOCK_GRAMMAR_REFUSAL`] and no tool call. The fixture never opens the file:
+/// it only names it, and the registered tool and its sandbox decide the rest.
+pub const MOCK_REQUEST_PATH_JSON_PLACEHOLDER: &str = "{{request_path_json}}";
+
+/// What the fixture says when a request is outside its documented grammar.
+pub const MOCK_GRAMMAR_REFUSAL: &str =
+    "Mock fixture understands only: read <relative-path>. Request not understood; no tool was called.";
+
+/// The path from a request of the exact form `read <path>`, or `None`.
+fn mock_read_target(request: &AiDENsCompletionRequestV1) -> Option<String> {
+    let user = request
+        .messages
+        .iter()
+        .find(|message| message.role == "user")?;
+    let path = user.content.trim().strip_prefix("read ")?.trim();
+    (!path.is_empty()).then(|| path.to_string())
+}
+
 impl MockProvider {
     pub fn new(response: impl Into<String>, model: Option<String>) -> anyhow::Result<Self> {
         let response = response.into();
@@ -205,7 +230,20 @@ impl MockProvider {
             .tool_results
             .len()
             .min(segments.len().saturating_sub(1));
-        render_mock_response_template(segments[index], request)
+        let segment = segments[index];
+        if segment.contains(MOCK_REQUEST_PATH_JSON_PLACEHOLDER) {
+            return match mock_read_target(request) {
+                Some(path) => render_mock_response_template(
+                    &segment.replace(
+                        MOCK_REQUEST_PATH_JSON_PLACEHOLDER,
+                        &serde_json::Value::String(path).to_string(),
+                    ),
+                    request,
+                ),
+                None => MOCK_GRAMMAR_REFUSAL.to_string(),
+            };
+        }
+        render_mock_response_template(segment, request)
     }
 }
 
@@ -1072,6 +1110,52 @@ mod tests {
         assert_eq!(receipt.route_label, "mock");
         assert!(!receipt.native_tool_loop);
         assert!(!receipt.degraded);
+    }
+
+    #[tokio::test]
+    async fn request_path_directive_follows_the_documented_read_grammar_only() {
+        let template = format!(
+            "{}{}{}",
+            r#"{"tool_call":{"tool_id":"aidens:repo-read:1","input":{"path":{{request_path_json}}}}}"#,
+            MOCK_RESPONSE_DELIMITER,
+            "final {{last_tool_content}}"
+        );
+        let provider = MockProvider::new(template, None).unwrap();
+        let ask = |text: &str| AiDENsCompletionRequestV1::single_user(text);
+
+        for (prompt, expect) in [
+            ("read Cargo.toml", "Cargo.toml"),
+            ("  read   deep/dir/f.txt  ", "deep/dir/f.txt"),
+            ("read ../up", "../up"),
+            (r#"read we"ird\name"#, r#"we"ird\name"#),
+        ] {
+            let text = provider.complete(ask(prompt)).await.unwrap().text;
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["tool_call"]["input"]["path"], expect, "prompt {prompt:?}");
+            assert_eq!(v["tool_call"]["tool_id"], "aidens:repo-read:1");
+        }
+        for prompt in [
+            "",
+            "read",
+            "read ",
+            "summarise README.md",
+            "please read README.md",
+            "READ README.md",
+        ] {
+            let text = provider.complete(ask(prompt)).await.unwrap().text;
+            assert_eq!(text, MOCK_GRAMMAR_REFUSAL, "prompt {prompt:?}");
+            assert!(!text.contains("tool_call"), "prompt {prompt:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn templates_without_the_directive_are_unchanged() {
+        let provider = MockProvider::new("fixed answer", None).unwrap();
+        let out = provider
+            .complete(AiDENsCompletionRequestV1::single_user("read anything"))
+            .await
+            .unwrap();
+        assert_eq!(out.text, "fixed answer");
     }
 
     #[tokio::test]
