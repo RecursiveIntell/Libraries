@@ -363,7 +363,7 @@ pub fn mark_failed_with_retry_owned(
     let now = chrono::Utc::now();
     let now_str = now.to_rfc3339();
     let fc_str = failure_class.as_str();
-    let attempt_count = get_attempt_count(conn, job_id).unwrap_or(1);
+    let attempt_count = get_attempt_count(conn, job_id)?;
     let ownership_clause = if worker_id.is_some() {
         " AND worker_id = ?5"
     } else {
