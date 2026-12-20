@@ -178,7 +178,7 @@ This README documents the binding seam; it does not claim that Hermes wiring is 
 
 ## Status and roadmap
 
-**Status:** version `0.1.0` package metadata; the currently implemented surface is the single synchronous `compact` function exposed by the native module.
+**Status:** version `0.2.0` package metadata (tracks the wrapped `context-governor` 0.2.0); the currently implemented surface is the single synchronous `compact` function exposed by the native module.
 
 **Roadmap boundary:** Hermes adapter wiring, richer Python-native types, additional exposed Rust APIs, tokenizer-specific accounting, and expanded test coverage are not implemented or declared by the current source shown here. They may be considered separately, but are not capabilities of this release.
 
