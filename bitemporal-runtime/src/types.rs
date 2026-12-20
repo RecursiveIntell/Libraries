@@ -153,14 +153,13 @@ impl SupersessionReceipt {
         );
         format!("{:x}", Sha256::digest(content.as_bytes()))
     }
-
 }
 
 /// Canonical JSON of a value: object keys sorted recursively so that map
 /// iteration order cannot change the digest.
 fn canonical_value_json<T: Serialize>(value: &T) -> String {
-    fn sort(v: serde_json_digest::Value) -> serde_json_digest::Value {
-        use serde_json_digest::Value;
+    fn sort(v: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
         match v {
             Value::Object(m) => {
                 let mut entries: Vec<_> = m.into_iter().collect();
@@ -171,7 +170,7 @@ fn canonical_value_json<T: Serialize>(value: &T) -> String {
             other => other,
         }
     }
-    match serde_json_digest::to_value(value) {
+    match serde_json::to_value(value) {
         Ok(v) => sort(v).to_string(),
         Err(_) => String::from("<unserializable>"),
     }
