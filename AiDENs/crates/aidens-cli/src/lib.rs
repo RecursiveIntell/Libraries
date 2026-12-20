@@ -2060,6 +2060,13 @@ fn looks_like_json(input: &str) -> bool {
         .is_some_and(|ch| matches!(ch, '{' | '['))
 }
 
+/// Shared entry point for the `aidens-cli` and `aidens` binaries.
+pub fn cli_main() -> Result<()> {
+    let cli = <Cli as clap::Parser>::parse();
+    println!("{}", run(cli)?);
+    Ok(())
+}
+
 pub fn list_capabilities() -> Result<String> {
     let cfg = AiDENsConfigV1::safe_default("aidens-cli");
     let report = doctor_report_for_config("safe default", &cfg);

@@ -9,9 +9,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+# `aidens-cli` (src/main.rs, auto-discovered) stays the documented binary.
+# `aidens` is the short name for the same entry point.
 [[bin]]
 name = "aidens"
-path = "src/main.rs"
+path = "src/bin/aidens.rs"
 
 [dependencies]
 aidens-app-kit = { path = "../aidens-app-kit" }
