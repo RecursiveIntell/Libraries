@@ -37,9 +37,14 @@ impl AiDENsDoctorReportV1 {
         app_id: impl Into<String>,
         sections: BTreeMap<String, Vec<RuntimeCapabilityTruthV1>>,
     ) -> Self {
+        let app_id = app_id.into();
+        let report_id = RecordIdMaterial::new("doctor-report")
+            .part(&app_id)
+            .content(&sections)
+            .id();
         Self {
-            report_id: display_only_unstable_id("doctor-report"),
-            app_id: app_id.into(),
+            report_id,
+            app_id,
             sections,
         }
     }
@@ -73,8 +78,8 @@ impl ApiHonestyReportV1 {
         accepted_inputs: Vec<String>,
         honored_inputs: Vec<String>,
     ) -> Self {
-        Self {
-            receipt_id: display_only_unstable_id("api-honesty"),
+        let mut receipt = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::ApiHonesty,
             surface: surface.into(),
             accepted_inputs,
@@ -83,7 +88,21 @@ impl ApiHonestyReportV1 {
             outcome: ApiHonestyOutcomeV1::Honored,
             reason_codes: Vec::new(),
             checked_at: Utc::now(),
-        }
+        };
+        receipt.receipt_id = receipt.content_receipt_id();
+        receipt
+    }
+
+    /// Content-derived receipt ID over surface, inputs, outcome, and reasons.
+    pub fn content_receipt_id(&self) -> ArtifactId {
+        RecordIdMaterial::new("api-honesty")
+            .part(&self.surface)
+            .parts(&self.accepted_inputs)
+            .parts(&self.honored_inputs)
+            .parts(&self.rejected_inputs)
+            .debug(&self.outcome)
+            .parts(&self.reason_codes)
+            .id()
     }
 
     pub fn rejected(
@@ -92,8 +111,8 @@ impl ApiHonestyReportV1 {
         rejected_inputs: Vec<String>,
         reason: impl Into<String>,
     ) -> Self {
-        Self {
-            receipt_id: display_only_unstable_id("api-honesty"),
+        let mut receipt = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::ApiHonesty,
             surface: surface.into(),
             accepted_inputs,
@@ -102,7 +121,9 @@ impl ApiHonestyReportV1 {
             outcome: ApiHonestyOutcomeV1::Rejected,
             reason_codes: vec![reason.into()],
             checked_at: Utc::now(),
-        }
+        };
+        receipt.receipt_id = receipt.content_receipt_id();
+        receipt
     }
 
     pub fn blocked(
@@ -113,6 +134,7 @@ impl ApiHonestyReportV1 {
     ) -> Self {
         let mut receipt = Self::rejected(surface, accepted_inputs, rejected_inputs, reason);
         receipt.outcome = ApiHonestyOutcomeV1::Blocked;
+        receipt.receipt_id = receipt.content_receipt_id();
         receipt
     }
 
@@ -161,8 +183,20 @@ pub struct ConfigApplyReportDraftV1 {
 
 impl ConfigApplyReportV1 {
     pub fn new(draft: ConfigApplyReportDraftV1) -> Self {
+        let receipt_id = RecordIdMaterial::new("config-apply")
+            .part(&draft.app_id)
+            .part(&draft.config_source)
+            .content(&draft.provider_route)
+            .part(draft.tool_exposure.exposure_id.as_str())
+            .content(&draft.memory_mode)
+            .content(&draft.receipt_level)
+            .parts(&draft.enabled_tool_bundles)
+            .opt(draft.sandbox_root.as_deref())
+            .debug(&draft.applied)
+            .parts(&draft.reason_codes)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("config-apply"),
+            receipt_id,
             kind: ArtifactKindV1::ConfigApply,
             app_id: draft.app_id,
             config_source: draft.config_source,
@@ -247,10 +281,15 @@ impl PlanRuntimeParityReportV1 {
                 )
             })
             .collect();
+        let app_id = app_id.into();
+        let report_id = RecordIdMaterial::new("plan-runtime-parity")
+            .part(&app_id)
+            .content(&checks)
+            .id();
         Self {
-            report_id: display_only_unstable_id("plan-runtime-parity"),
+            report_id,
             kind: ArtifactKindV1::PlanRuntimeParity,
-            app_id: app_id.into(),
+            app_id,
             checks,
             mismatches,
             generated_at: Utc::now(),
@@ -297,8 +336,8 @@ pub struct SourceBasisLockV1 {
 
 impl SourceBasisLockV1 {
     pub fn current_20260426() -> Self {
-        Self {
-            lock_id: display_only_unstable_id("source-basis-lock"),
+        let mut lock = Self {
+            lock_id: unset_record_id(),
             snapshot_date: "2026-04-26".into(),
             source_archive: "libraries-source-clean-20260426.zip".into(),
             research_archive: "Full Provenance+ Research 4/24/26.zip".into(),
@@ -309,7 +348,19 @@ impl SourceBasisLockV1 {
             scaffold_only_files: 15,
             research_files: 52,
             locked_at: Utc::now(),
-        }
+        };
+        lock.lock_id = RecordIdMaterial::new("source-basis-lock")
+            .part(&lock.snapshot_date)
+            .part(&lock.source_archive)
+            .part(&lock.research_archive)
+            .part(&lock.extraction_root)
+            .part(lock.workspace_crates.to_string())
+            .part(lock.rust_files.to_string())
+            .part(lock.approximate_rust_loc.to_string())
+            .part(lock.scaffold_only_files.to_string())
+            .part(lock.research_files.to_string())
+            .id();
+        lock
     }
 }
 
@@ -353,8 +404,11 @@ pub struct ScaffoldSurfaceReportV1 {
 
 impl ScaffoldSurfaceReportV1 {
     pub fn new(crates: Vec<CrateSurfaceStatusV1>) -> Self {
+        let report_id = RecordIdMaterial::new("scaffold-surface-report")
+            .content(&crates)
+            .id();
         Self {
-            report_id: display_only_unstable_id("scaffold-surface-report"),
+            report_id,
             generated_at: Utc::now(),
             crates,
         }
@@ -392,11 +446,19 @@ impl FakeReadyFindingV1 {
         pattern: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
+        let surface = surface.into();
+        let pattern = pattern.into();
+        let reason = reason.into();
+        let finding_id = RecordIdMaterial::new("fake-ready-finding")
+            .part(&surface)
+            .part(&pattern)
+            .part(&reason)
+            .id();
         Self {
-            finding_id: display_only_unstable_id("fake-ready-finding"),
-            surface: surface.into(),
-            pattern: pattern.into(),
-            reason: reason.into(),
+            finding_id,
+            surface,
+            pattern,
+            reason,
             blocked: true,
             found_at: Utc::now(),
         }
@@ -436,9 +498,22 @@ impl SuperPassStatusV1 {
         fake_ready_findings: Vec<FakeReadyFindingV1>,
         blockers: Vec<String>,
     ) -> Self {
+        let current_pass = current_pass.into();
+        let status_id = RecordIdMaterial::new("super-pass-status")
+            .part(&current_pass)
+            .debug(&disposition)
+            .part(source_basis.lock_id.as_str())
+            .part(scaffold_report.report_id.as_str())
+            .ids(
+                fake_ready_findings
+                    .iter()
+                    .map(|finding| &finding.finding_id),
+            )
+            .parts(&blockers)
+            .id();
         Self {
-            status_id: display_only_unstable_id("super-pass-status"),
-            current_pass: current_pass.into(),
+            status_id,
+            current_pass,
             disposition,
             source_basis,
             scaffold_report,

@@ -6,18 +6,25 @@ This is intentionally conservative. It is not a replacement for tests; it is a t
 from __future__ import annotations
 import argparse, pathlib, re, sys, json
 
+# Tool-kit runtime code is split across these modules; hard patterns scan all of them.
+TOOL_KIT_RUNTIME_FILES = [
+    "crates/aidens-tool-kit/src/lib.rs",
+    "crates/aidens-tool-kit/src/executors.rs",
+    "crates/aidens-tool-kit/src/descriptors.rs",
+]
+
 HARD_PATTERNS = [
     ("PARSER_DROP_FILTER_MAP", r"filter_map\s*\(\s*\|\s*call", ["crates/aidens-runner/src/provider_tool.rs"]),
     ("TOOL_RESULT_EMPTY_ON_SERIALIZE", r"to_string\s*\(\s*&\s*request\.tool_results\s*\)\.unwrap_or_default\s*\(", ["crates/aidens-runner/src/provider_tool.rs"]),
     ("EXECUTABLE_PERMISSIVE_REPAIR", r"parse_json_boundary\([^\n]+permissive_degraded_repair\(", ["crates/aidens-runner/src/provider_tool.rs"]),
-    ("PATCH_READ_EMPTY_ON_ERROR", r"std::fs::read_to_string\s*\(\s*&\s*path\s*\)\.unwrap_or_default\s*\(", ["crates/aidens-tool-kit/src/lib.rs"]),
-    ("ROLLBACK_ERROR_IGNORED", r"let\s+_\s*=\s*write_file_atomically", ["crates/aidens-tool-kit/src/lib.rs"]),
+    ("PATCH_READ_EMPTY_ON_ERROR", r"std::fs::read_to_string\s*\(\s*&\s*path\s*\)\.unwrap_or_default\s*\(", TOOL_KIT_RUNTIME_FILES),
+    ("ROLLBACK_ERROR_IGNORED", r"let\s+_\s*=\s*write_file_atomically", TOOL_KIT_RUNTIME_FILES),
     ("PROCESS_LOCAL_ARTIFACT_COUNTER", r"static\s+GENERATED_ARTIFACT_COUNTER", ["crates/aidens-contracts/src/lib.rs"]),
     ("PUBLIC_GENERATED_ARTIFACT_ID", r"pub\s+fn\s+generated_artifact_id\s*\(", ["crates/aidens-contracts/src/lib.rs"]),
-    ("CONSTANT_TOOL_EXPOSURE_ID", r"ArtifactId::new\s*\(\s*\"tool-exposure\"\s*\)", ["crates/aidens-tool-kit/src/lib.rs"]),
+    ("CONSTANT_TOOL_EXPOSURE_ID", r"ArtifactId::new\s*\(\s*\"tool-exposure\"\s*\)", TOOL_KIT_RUNTIME_FILES),
     ("ADVISORY_MARKED_SUCCEEDED", r"VerificationAttemptState::Succeeded", ["crates/aidens-runner/src/lib.rs"]),
-    ("AMBIENT_PATH_REINJECTED", r"\.env\s*\(\s*\"PATH\"\s*,\s*std::env::var\s*\(\s*\"PATH\"\s*\)", ["crates/aidens-tool-kit/src/lib.rs"]),
-    ("DIRECT_CHILD_KILL_ONLY", r"child\.kill\s*\(\s*\)", ["crates/aidens-tool-kit/src/lib.rs"]),
+    ("AMBIENT_PATH_REINJECTED", r"\.env\s*\(\s*\"PATH\"\s*,\s*std::env::var\s*\(\s*\"PATH\"\s*\)", TOOL_KIT_RUNTIME_FILES),
+    ("DIRECT_CHILD_KILL_ONLY", r"child\.kill\s*\(\s*\)", TOOL_KIT_RUNTIME_FILES),
     ("STALE_SOURCE_BASIS_20260426", r"libraries-source-clean-20260426\.zip", ["crates/aidens-cli/src/package.rs"]),
 ]
 
