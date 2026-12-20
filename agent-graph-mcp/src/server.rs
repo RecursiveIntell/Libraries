@@ -821,8 +821,16 @@ impl AgentGraphServer {
             .ok()
             .map(|s| s.warnings())
             .unwrap_or_default();
-        let spec_parsed =
-            parse_and_validate(&raw).map_err(|e| invalid_params(format!("invalid spec: {e}")))?;
+        let spec_parsed = match parse_and_validate(&raw) {
+            Ok(spec) => spec,
+            Err(error) if error.contains("UNSUPPORTED_NODE_TYPE") => {
+                return Ok(error_output(
+                    format!("invalid spec: {error}"),
+                    "UNSUPPORTED_NODE_TYPE",
+                ));
+            }
+            Err(error) => return Err(invalid_params(format!("invalid spec: {error}"))),
+        };
         if let Some(node) = spec_parsed
             .nodes
             .iter()
@@ -2648,6 +2656,6 @@ impl AgentGraphServer {
     router = self.tool_router,
     name = "agent-graph-mcp",
     version = "0.2.0",
-    instructions = "Graph orchestration for bounded multi-step LLM workflows with parallel fan-out, conditional routing, state transforms, joins, cooperative cancellation, and optional enforced max_wall_clock_ms/max_nodes run budgets. max_llm_calls is rejected with INVALID_BUDGETS because no real invocation hook exists in this runtime path. Parallel unordered state writes require an explicit reducer. Cancellation can drop the local provider future on request, best effort; an underlying provider request may continue. Optional SQLite stores terminal projections plus explicit pre-execution checkpoints. Durable checkpoints, approvals, terminal receipts, and source witnesses require an external key file named by AGENT_GRAPH_INTEGRITY_KEY_PATH; without it their operations fail closed with INTEGRITY_KEY_REQUIRED. Deterministic local resume is limited to linear passthrough/state_transform chains and is never generic replay; uncheckpointed or ineligible runs remain interrupted_non_resumable after restart. SQLite-backed approvals can decide only an immutable deterministic-local checkpoint and resume that checkpoint; HumanApproval nodes and arbitrary external actions remain unsupported. Source witnesses are caller-supplied local captures: locators are never fetched, HMAC-authenticated witness integrity and bounded evidence spans are checked against SQLite, and source authority is not independently verified. Receipts provide integrity_only except a successfully resumed deterministic-local path, which reports deterministic_local_resume. Define graphs with graph_create, execute with graph_execute or graph_run_start, checkpoint with checkpoint:true, inspect with graph_run_get/wait/cancel/state/events/receipt/checkpoint, request or decide checkpoint approvals with graph_approval_request/decide, and resume with graph_run_resume."
+    instructions = "Graph orchestration for bounded multi-step LLM workflows with parallel fan-out, conditional routing, state transforms, joins, cooperative cancellation, and optional enforced max_wall_clock_ms/max_nodes run budgets. max_llm_calls is rejected with INVALID_BUDGETS because no real invocation hook exists in this runtime path. Parallel fan-out is expressed with explicit fork edges plus joins; the parallel and subgraph node types are rejected with UNSUPPORTED_NODE_TYPE because this runtime does not execute them. Parallel unordered state writes require an explicit reducer. Cancellation can drop the local provider future on request, best effort; an underlying provider request may continue. Optional SQLite stores terminal projections plus explicit pre-execution checkpoints. Durable checkpoints, approvals, terminal receipts, and source witnesses require an external key file named by AGENT_GRAPH_INTEGRITY_KEY_PATH; without it their operations fail closed with INTEGRITY_KEY_REQUIRED. Deterministic local resume is limited to linear passthrough/state_transform chains and is never generic replay; uncheckpointed or ineligible runs remain interrupted_non_resumable after restart. SQLite-backed approvals can decide only an immutable deterministic-local checkpoint and resume that checkpoint; HumanApproval nodes and arbitrary external actions remain unsupported. Source witnesses are caller-supplied local captures: locators are never fetched, HMAC-authenticated witness integrity and bounded evidence spans are checked against SQLite, and source authority is not independently verified. Receipts provide integrity_only except a successfully resumed deterministic-local path, which reports deterministic_local_resume. Define graphs with graph_create, execute with graph_execute or graph_run_start, checkpoint with checkpoint:true, inspect with graph_run_get/wait/cancel/state/events/receipt/checkpoint, request or decide checkpoint approvals with graph_approval_request/decide, and resume with graph_run_resume."
 )]
 impl ServerHandler for AgentGraphServer {}

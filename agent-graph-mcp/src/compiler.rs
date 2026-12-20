@@ -290,31 +290,13 @@ pub fn compile(spec: &GraphSpec, cx: CompileContext) -> Result<AgentGraph, Strin
                     mode => return Err(format!("unsupported join mode '{mode}'")),
                 }
             }
-            NodeType::Parallel => {
-                // Parallel node: compile branches as passthrough nodes that fan out.
-                // The engine handles parallel execution when multiple nodes are targets
-                // from the same source in a superstep. We create a passthrough here
-                // and rely on edge routing to fan out to individual branch entries.
-                let _branches = node
-                    .config
-                    .get("branches")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.len())
-                    .unwrap_or(0);
-                // Write branch metadata to state for introspection
-                Box::new(PassthroughNode { ctx: run.clone() })
-            }
-            NodeType::Subgraph => {
-                // Subgraph: the referenced graph must be registered separately.
-                // We create a passthrough that records the intent; actual subgraph
-                // embedding requires cross-graph lookup at execution time.
-                let _graph_name = node
-                    .config
-                    .get("graph_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                Box::new(PassthroughNode { ctx: run.clone() })
+            NodeType::Parallel | NodeType::Subgraph => {
+                // Rejected earlier by `executable_node_type`; kept as an explicit error so
+                // neither type can silently compile to a passthrough.
+                return Err(format!(
+                    "node '{}' is not executable by this local runtime",
+                    node.id
+                ));
             }
             NodeType::HumanApproval => {
                 // Human approval: emit interrupt signal to state.
