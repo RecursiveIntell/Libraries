@@ -1,12 +1,12 @@
 {
   "decision": "Accept",
-  "raw_digest": "sha256:<hex>",
-  "canonical_digest": "sha256:<hex>",
+  "raw_digest": "<blake3-hex>",
+  "canonical_digest": "<blake3-hex>",
   "parse_receipt": {
     "receipt_id": "parse:<id>",
-    "raw_digest": "sha256:<hex>",
-    "parsed_digest": "sha256:<hex>",
-    "canonical_digest": "sha256:<hex>",
+    "raw_digest": "<blake3-hex>",
+    "parsed_digest": "<blake3-hex>",
+    "canonical_digest": "<blake3-hex>",
     "parser": "strict-json-boundary-v1",
     "dialect": "json-rfc8259",
     "status": "Accepted",
