@@ -812,6 +812,39 @@ impl MemoryAuthority {
     ) -> Result<AuthorityReceiptV1, MemoryError> {
         validate_authority_request(&permit, &caller_idempotency_key, mutation.kind())?;
 
+        // Exact historical append acknowledgement: no new effect and no
+        // embedding dependency. Writer still checks again after a read miss.
+        if let Mutation::Append { namespace, .. } = &mutation {
+            let origin = append_origin_label(&permit, namespace)?;
+            let origin_digest = label_digest(&origin).map_err(MemoryError::DigestError)?;
+            let digest = payload_digest(&mutation, &origin_digest)?;
+            let key = caller_idempotency_key.clone();
+            let principal = permit.principal.clone();
+            let caller = permit.caller_id.clone();
+            let prior = self
+                .store
+                .with_read_conn(move |conn| {
+                    replay_bound_receipt(
+                        conn,
+                        &key,
+                        &digest,
+                        &principal,
+                        &caller,
+                        AuthorityOperationKind::Append.as_str(),
+                    )
+                })
+                .await;
+            match prior {
+                Ok(Some(receipt)) => return Ok(receipt),
+                // Only authenticated matches bypass the old transaction.
+                // A mismatched or busy read reveals no new recovery status.
+                Ok(None)
+                | Err(MemoryError::AuthorityIdempotencyConflict { .. })
+                | Err(MemoryError::PoolTimeout { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
         let prepared = match mutation.content_for_embedding() {
             Some(content) => {
                 let (embedding, sparse, sparse_representation) = self
@@ -1291,22 +1324,14 @@ fn execute_mutation_tx(
     let payload_digest = payload_digest(&mutation, &origin_label_digest)?;
     let operation = kind.as_str().to_string();
 
-    if let Some(existing) = existing_operation(tx, key)? {
-        if existing.payload_digest != payload_digest
-            || existing.principal != permit.principal
-            || existing.caller_id != permit.caller_id
-            || existing.operation_kind != operation
-        {
-            return Err(MemoryError::AuthorityIdempotencyConflict {
-                key: key.to_string(),
-            });
-        }
-        let receipt: AuthorityReceiptV1 =
-            serde_json::from_str(&existing.receipt_json).map_err(|e| MemoryError::CorruptData {
-                table: "authority_receipts",
-                row_id: key.to_string(),
-                detail: format!("invalid stored receipt: {e}"),
-            })?;
+    if let Some(receipt) = replay_bound_receipt(
+        tx,
+        key,
+        &payload_digest,
+        &permit.principal,
+        &permit.caller_id,
+        &operation,
+    )? {
         return Ok(receipt);
     }
 
@@ -1980,32 +2005,40 @@ fn payload_digest(mutation: &Mutation, origin_label_digest: &str) -> Result<Stri
     })
 }
 
+fn proposed_origin_label(permit: &AuthorityPermit) -> Result<OriginAuthorityLabelV1, MemoryError> {
+    permit
+        .origin_authority
+        .clone()
+        .ok_or_else(|| MemoryError::OriginAuthorityRejected {
+            principal: permit.principal.clone(),
+            reason: "canonical write has no origin label".into(),
+        })
+}
+
+fn append_origin_label(
+    permit: &AuthorityPermit,
+    namespace: &str,
+) -> Result<OriginAuthorityLabelV1, MemoryError> {
+    proposed_origin_label(permit)?
+        .bind_resource_scope(crate::NamespaceScopeV1::exact(namespace))
+        .map_err(|reason| MemoryError::OriginAuthorityRejected {
+            principal: permit.principal.clone(),
+            reason,
+        })
+}
+
 fn effective_origin_label(
     tx: &Transaction<'_>,
     permit: &AuthorityPermit,
     mutation: &Mutation,
 ) -> Result<OriginAuthorityLabelV1, MemoryError> {
-    let proposed =
-        permit
-            .origin_authority
-            .clone()
-            .ok_or_else(|| MemoryError::OriginAuthorityRejected {
-                principal: permit.principal.clone(),
-                reason: "canonical write has no origin label".into(),
-            })?;
     let target_id = match mutation {
-        Mutation::Append { namespace, .. } => {
-            return proposed
-                .bind_resource_scope(crate::NamespaceScopeV1::exact(namespace))
-                .map_err(|reason| MemoryError::OriginAuthorityRejected {
-                    principal: permit.principal.clone(),
-                    reason,
-                })
-        }
+        Mutation::Append { namespace, .. } => return append_origin_label(permit, namespace),
         Mutation::Supersede { target_fact_id, .. } | Mutation::Redact { target_fact_id, .. } => {
             target_fact_id
         }
     };
+    let proposed = proposed_origin_label(permit)?;
     let target =
         load_origin_record(tx, target_id)?.ok_or_else(|| MemoryError::OriginAuthorityRejected {
             principal: permit.principal.clone(),
@@ -2150,8 +2183,37 @@ struct ExistingOperation {
     receipt_json: String,
 }
 
+fn replay_bound_receipt(
+    conn: &Connection,
+    key: &str,
+    payload_digest: &str,
+    principal: &str,
+    caller_id: &str,
+    operation: &str,
+) -> Result<Option<AuthorityReceiptV1>, MemoryError> {
+    let Some(existing) = existing_operation(conn, key)? else {
+        return Ok(None);
+    };
+    if existing.payload_digest != payload_digest
+        || existing.principal != principal
+        || existing.caller_id != caller_id
+        || existing.operation_kind != operation
+    {
+        return Err(MemoryError::AuthorityIdempotencyConflict {
+            key: key.to_string(),
+        });
+    }
+    serde_json::from_str(&existing.receipt_json)
+        .map(Some)
+        .map_err(|e| MemoryError::CorruptData {
+            table: "authority_receipts",
+            row_id: key.to_string(),
+            detail: format!("invalid stored receipt: {e}"),
+        })
+}
+
 fn existing_operation(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     key: &str,
 ) -> Result<Option<ExistingOperation>, MemoryError> {
     tx.query_row(
