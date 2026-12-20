@@ -40,7 +40,8 @@ where
 
     // Create supersession receipts for each prior version
     for prior in prior_versions {
-        let receipt = SupersessionReceipt::new_with_values(&prior, &new_record);
+        let receipt = SupersessionReceipt::new_with_values(&prior, &new_record)
+            .map_err(|e| BitemporalError::Canonicalization(e.to_string()))?;
         receipts.push(receipt);
     }
 

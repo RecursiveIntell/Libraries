@@ -5,6 +5,11 @@ use thiserror::Error;
 /// Errors produced by bitemporal-runtime operations.
 #[derive(Debug, Error)]
 pub enum BitemporalError {
+    /// A record value could not be serialized for digesting. The receipt is
+    /// refused rather than emitted with a sentinel digest (M-02).
+    #[error("record value could not be canonicalized for digest: {0}")]
+    Canonicalization(String),
+
     /// No record found for the given ID.
     #[error("record not found: {0}")]
     RecordNotFound(String),

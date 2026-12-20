@@ -102,21 +102,15 @@ pub struct SupersessionReceipt {
 
 impl SupersessionReceipt {
     /// Create a new supersession receipt from superseded and superseding records.
+    ///
+    /// The value type is `()`, whose serialization is infallible, so this
+    /// constructor cannot fail. Generic values must use
+    /// [`SupersessionReceipt::new_with_values`], which returns the error.
     pub fn new(superseded: BitemporalRecord, superseding: BitemporalRecord) -> Self {
-        Self::new_with_values(&superseded, &superseding)
-    }
-
-    /// Create a supersession receipt that also binds the domain values of both
-    /// records. `new` only accepts `BitemporalRecord<()>` and hashes id +
-    /// timestamps, so value changes were invisible to the receipt; this
-    /// constructor includes a canonical JSON digest of each value.
-    pub fn new_with_values<T: Serialize>(
-        superseded: &BitemporalRecord<T>,
-        superseding: &BitemporalRecord<T>,
-    ) -> Self {
-        let superseded_digest = Self::digest_record_with_value(superseded);
-        let superseding_digest = Self::digest_record_with_value(superseding);
-
+        // `()` serializes to JSON `null` unconditionally, so this is the same
+        // canonical digest as `new_with_values` without an error path.
+        let superseded_digest = Self::digest_unit_record(&superseded);
+        let superseding_digest = Self::digest_unit_record(&superseding);
         let receipt_content = format!(
             "supersession:v1:{}:{}:{}:{}:{}:{}",
             superseding.id,
@@ -127,7 +121,6 @@ impl SupersessionReceipt {
             superseded_digest
         );
         let receipt_digest = format!("{:x}", Sha256::digest(receipt_content.as_bytes()));
-
         Self {
             superseding_id: superseding.id.clone(),
             superseding_recorded_time: superseding.recorded_time,
@@ -141,8 +134,57 @@ impl SupersessionReceipt {
         }
     }
 
-    fn digest_record_with_value<T: Serialize>(record: &BitemporalRecord<T>) -> String {
-        let value = canonical_value_json(&record.value);
+    fn digest_unit_record(record: &BitemporalRecord) -> String {
+        let content = format!(
+            "record:v2:{}:{}:{}:{}:{}",
+            record.id,
+            record.valid_time.timestamp(),
+            record.recorded_time.timestamp(),
+            "null".len(),
+            "null"
+        );
+        format!("{:x}", Sha256::digest(content.as_bytes()))
+    }
+
+    /// Create a supersession receipt that also binds the domain values of both
+    /// records. `new` only accepts `BitemporalRecord<()>` and hashes id +
+    /// timestamps, so value changes were invisible to the receipt; this
+    /// constructor includes a canonical JSON digest of each value.
+    pub fn new_with_values<T: Serialize>(
+        superseded: &BitemporalRecord<T>,
+        superseding: &BitemporalRecord<T>,
+    ) -> Result<Self, serde_json::Error> {
+        let superseded_digest = Self::digest_record_with_value(superseded)?;
+        let superseding_digest = Self::digest_record_with_value(superseding)?;
+
+        let receipt_content = format!(
+            "supersession:v1:{}:{}:{}:{}:{}:{}",
+            superseding.id,
+            superseding.recorded_time.timestamp(),
+            superseded.id,
+            superseded.recorded_time.timestamp(),
+            superseding_digest,
+            superseded_digest
+        );
+        let receipt_digest = format!("{:x}", Sha256::digest(receipt_content.as_bytes()));
+
+        Ok(Self {
+            superseding_id: superseding.id.clone(),
+            superseding_recorded_time: superseding.recorded_time,
+            superseded: SupersessionTarget {
+                superseded_id: superseded.id.clone(),
+                superseded_recorded_time: superseded.recorded_time,
+            },
+            superseding_digest,
+            superseded_digest,
+            receipt_digest,
+        })
+    }
+
+    fn digest_record_with_value<T: Serialize>(
+        record: &BitemporalRecord<T>,
+    ) -> Result<String, serde_json::Error> {
+        let value = canonical_value_json(&record.value)?;
         let content = format!(
             "record:v2:{}:{}:{}:{}:{}",
             record.id,
@@ -151,13 +193,17 @@ impl SupersessionReceipt {
             value.len(),
             value
         );
-        format!("{:x}", Sha256::digest(content.as_bytes()))
+        Ok(format!("{:x}", Sha256::digest(content.as_bytes())))
     }
 }
 
 /// Canonical JSON of a value: object keys sorted recursively so that map
 /// iteration order cannot change the digest.
-fn canonical_value_json<T: Serialize>(value: &T) -> String {
+///
+/// Fails closed: a value that cannot be serialized is an error, never a
+/// sentinel string. A sentinel would let two different unserializable values
+/// hash identically and make a failure look like valid data (M-02).
+fn canonical_value_json<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
     fn sort(v: serde_json::Value) -> serde_json::Value {
         use serde_json::Value;
         match v {
@@ -170,10 +216,7 @@ fn canonical_value_json<T: Serialize>(value: &T) -> String {
             other => other,
         }
     }
-    match serde_json::to_value(value) {
-        Ok(v) => sort(v).to_string(),
-        Err(_) => String::from("<unserializable>"),
-    }
+    serde_json::to_value(value).map(|v| sort(v).to_string())
 }
 
 #[cfg(test)]
@@ -213,5 +256,67 @@ mod tests {
         assert!(!receipt.receipt_digest.is_empty());
         assert_eq!(receipt.superseded.superseded_id, "v1");
         assert_eq!(receipt.superseding_id, "v2");
+    }
+
+    /// A value whose serialization always fails.
+    struct Unserializable(&'static str);
+
+    impl Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom(self.0))
+        }
+    }
+
+    fn record_with<T: Serialize>(value: T) -> BitemporalRecord<T> {
+        let now = Utc::now();
+        BitemporalRecord {
+            id: "rec-1".to_string(),
+            valid_time: now,
+            recorded_time: now,
+            value,
+        }
+    }
+
+    #[test]
+    fn unserializable_value_refuses_the_receipt_instead_of_hashing_a_sentinel() {
+        let superseded = record_with(Unserializable("first"));
+        let superseding = record_with(Unserializable("second"));
+        let result = SupersessionReceipt::new_with_values(&superseded, &superseding);
+        assert!(
+            result.is_err(),
+            "an unserializable value must not produce a receipt"
+        );
+    }
+
+    #[test]
+    fn distinct_unserializable_values_do_not_collapse_to_one_digest() {
+        // Before the fix both values hashed to the same "<unserializable>"
+        // sentinel. Now both are refused; neither yields a digest at all.
+        let a = canonical_value_json(&Unserializable("alpha"));
+        let b = canonical_value_json(&Unserializable("beta"));
+        assert!(a.is_err() && b.is_err());
+        assert_ne!(a.unwrap_err().to_string(), b.unwrap_err().to_string());
+    }
+
+    #[test]
+    fn unit_constructor_digest_matches_generic_path() {
+        let now = Utc::now();
+        let superseded = BitemporalRecord::<()> {
+            id: "rec-1".to_string(),
+            valid_time: now,
+            recorded_time: now,
+            value: (),
+        };
+        let superseding = BitemporalRecord::<()> {
+            id: "rec-1".to_string(),
+            valid_time: now,
+            recorded_time: now,
+            value: (),
+        };
+        let direct = SupersessionReceipt::new(superseded.clone(), superseding.clone());
+        let generic = SupersessionReceipt::new_with_values(&superseded, &superseding).unwrap();
+        assert_eq!(direct.receipt_digest, generic.receipt_digest);
+        assert_eq!(direct.superseding_digest, generic.superseding_digest);
+        assert_eq!(direct.superseded_digest, generic.superseded_digest);
     }
 }
