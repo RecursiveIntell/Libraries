@@ -508,6 +508,23 @@ pub enum CodingCommand {
         #[arg(long)]
         permit_json: String,
     },
+    /// Validate a patch through the verdict-revalidation owner. Default
+    /// `--execution refuse` runs nothing. `--execution container` needs a
+    /// usable container runtime and otherwise fails closed.
+    PatchVerify {
+        #[arg(long, default_value = ".")]
+        sandbox_root: String,
+        /// Path to a file containing the raw patch JSON.
+        #[arg(long)]
+        patch_file: String,
+        #[arg(long, default_value = "refuse")]
+        execution: String,
+        /// Container image for `--execution container`. Required there; never defaulted.
+        #[arg(long, default_value = "")]
+        container_image: String,
+        #[arg(long)]
+        permit_json: String,
+    },
     SandboxTruth {
         #[arg(long, default_value = ".")]
         sandbox_root: String,
@@ -1679,6 +1696,19 @@ pub fn coding_command(command: CodingCommand) -> Result<String> {
                 serde_json::json!({ "command": command }),
             )
         }
+        CodingCommand::PatchVerify {
+            sandbox_root,
+            patch_file,
+            execution,
+            container_image,
+            permit_json,
+        } => {
+            let permit = permit_policy_from_json(&permit_json)?;
+            let raw_patch = std::fs::read_to_string(&patch_file)
+                .with_context(|| format!("reading patch file {patch_file}"))?;
+            let verifier = patch_verifier_from_execution(&execution, &container_image)?;
+            invoke_patch_verify(&sandbox_root, permit, verifier, &raw_patch)
+        }
         CodingCommand::SandboxTruth { sandbox_root } => Ok(serde_json::to_string_pretty(
             &SandboxCapabilityTruthV1::coding_default(sandbox_root),
         )?),
@@ -1917,6 +1947,55 @@ fn invoke_coding_tool(
     let dispatcher = ToolDispatcher::new(registry).with_permit_policy(permit_policy);
     let runtime = tokio::runtime::Runtime::new()?;
     let output = runtime.block_on(async { dispatcher.invoke(tool_id, input).await })?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "output": output.output,
+        "tool_invocation_receipt": output.receipt,
+        "permit_use_receipt": output.permit_use_receipt,
+    }))?)
+}
+
+/// Map the operator's `--execution` choice to a verifier. Only `refuse` and
+/// `container` are accepted. There is no host option in the public CLI.
+fn patch_verifier_from_execution(
+    execution: &str,
+    container_image: &str,
+) -> Result<aidens_tool_kit::PatchVerifier> {
+    match execution {
+        "refuse" => Ok(aidens_tool_kit::PatchVerifier::refusing()),
+        "container" => Ok(aidens_tool_kit::PatchVerifier::container(
+            check_runner::BackendConfig {
+                mode: "sealed_local".into(),
+                execution_backend_preference: "container".into(),
+                container_runtime_preference: "podman".into(),
+                sealed_allow_host_backend: false,
+                rust_image: container_image.to_string(),
+                command_timeout_secs: 20,
+                memory_limit: "512m".into(),
+                cpu_limit: "1".into(),
+            },
+        )),
+        other => bail!("--execution must be 'refuse' or 'container', got '{other}'"),
+    }
+}
+
+fn invoke_patch_verify(
+    sandbox_root: &str,
+    permit_policy: PermitPolicyV1,
+    verifier: aidens_tool_kit::PatchVerifier,
+    raw_patch: &str,
+) -> Result<String> {
+    let mut registry = ToolRegistryV1::default();
+    registry.register_patch_verify(sandbox_root, verifier)?;
+    let dispatcher = ToolDispatcher::new(registry).with_permit_policy(permit_policy);
+    let runtime = tokio::runtime::Runtime::new()?;
+    let output = runtime.block_on(async {
+        dispatcher
+            .invoke(
+                "aidens:patch-verify:1",
+                serde_json::json!({ "raw_patch": raw_patch }),
+            )
+            .await
+    })?;
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "output": output.output,
         "tool_invocation_receipt": output.receipt,

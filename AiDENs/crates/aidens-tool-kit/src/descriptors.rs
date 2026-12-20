@@ -259,6 +259,45 @@ pub fn patch_apply_descriptor() -> ToolDescriptorV1 {
     }
 }
 
+/// `aidens:patch-verify:1`. Admin-class because a verification may execute
+/// model-authored check code, so it is permit-gated like `run-checks`.
+pub fn patch_verify_descriptor() -> ToolDescriptorV1 {
+    ToolDescriptorV1 {
+        namespace: "aidens".into(),
+        name: "patch-verify".into(),
+        version: "1".into(),
+        description: "Validate a proposed patch against the patch policy and check, through the verdict-revalidation owner. Defaults to refusing execution.".into(),
+        risk_class: CanonicalToolSideEffectClass::Admin,
+        read_only: false,
+        hidden: false,
+        requires_native_tool_loop: false,
+        schema: ToolSchemaV1 {
+            input_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["raw_patch"],
+                "properties": {
+                    "raw_patch": { "type": "string" }
+                }
+            }),
+            output_schema: serde_json::json!({
+                "type": "object",
+                "required": ["tool_id", "outcome", "requested_basis", "mutates_files"],
+                "properties": {
+                    "tool_id": { "type": "string" },
+                    "outcome": { "type": "string" },
+                    "from_cache": { "type": "boolean" },
+                    "requested_basis": { "type": "string" },
+                    "containment_evidence": { "type": "string" },
+                    "mutates_files": { "type": "boolean" }
+                }
+            }),
+            parser_fallback_hint:
+                "Call aidens:patch-verify:1 with JSON {\"raw_patch\":\"<patch JSON>\"}; requires a scoped admin permit.".into(),
+        },
+    }
+}
+
 pub fn run_checks_descriptor() -> ToolDescriptorV1 {
     ToolDescriptorV1 {
         namespace: "aidens".into(),

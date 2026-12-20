@@ -3,7 +3,7 @@
 //! claim-ledger.
 //! Capability: a *content-addressed, receipted verdict cache* for model patches.
 //! - Patch identity = RFC 8785 v2 digest of the edits only (patch_id, summary
-//!   and notes are model noise), bound to a digest of the project files.
+//!   and notes are model noise), bound to the project and evaluation basis.
 //! - A patch the model re-emits with a new uuid, a different summary or different
 //!   formatting is answered from the cache with no sandbox or check run.
 //! - Every verdict (pass, fail with effect-signature hashes, or policy
@@ -26,7 +26,8 @@ pub enum Outcome {
     Rejected(String),
 }
 
-/// Identity of a verdict: the full project digest plus the full patch digest.
+/// Identity of a verdict: the project/evaluation-basis digest plus the patch digest.
+/// Legacy keys contain only the project digest and remain readable as history.
 ///
 /// Both halves are fixed-length lowercase hex (blake3 / RFC 8785 v2 digest), so
 /// the rendered form `"<project>:<patch>"` can be parsed back without slicing at
@@ -250,9 +251,49 @@ impl VerdictLedger {
         })
     }
 
-    /// The cache key for (project state, patch edits).
+    /// Legacy unscoped identity, for historical lookup only.
+    /// Never use this key to authorize reuse in an evaluation.
     pub fn key_for(project: &Path, raw: &str) -> Result<VerdictKey, String> {
         VerdictKey::new(project_digest(project)?, patch_digest(raw)?)
+    }
+
+    /// Versioned evaluation identity. Domain separation prevents old unscoped
+    /// verdicts from matching a new evaluation. The project half binds the
+    /// requested policy and execution configuration; the patch half remains
+    /// the canonical edit digest. Existing ledger entries are not rewritten.
+    ///
+    /// This covers requested configuration, not the resolved runtime/image or
+    /// undeclared external inputs. A cache hit is not a containment receipt.
+    pub fn key_for_evaluation(
+        project: &Path,
+        raw: &str,
+        policy: &PatchPolicy,
+        config: &LoopConfig,
+    ) -> Result<VerdictKey, String> {
+        if matches!(&config.execution, llm_patch_loop::Execution::Refuse) {
+            return Err("no execution backend configured; refusing evaluation".into());
+        }
+        let PatchPolicy {
+            forbidden_paths,
+            allow_test_modifications,
+            max_files_changed,
+            max_total_lines_changed,
+            max_lines_changed_per_file,
+        } = policy;
+        let basis = serde_json::json!({
+            "schema": "patch-verdict-evaluation/v1",
+            "project_digest": project_digest(project)?,
+            "policy": {
+                "forbidden_paths": forbidden_paths,
+                "allow_test_modifications": allow_test_modifications,
+                "max_files_changed": max_files_changed,
+                "max_total_lines_changed": max_total_lines_changed,
+                "max_lines_changed_per_file": max_lines_changed_per_file,
+            },
+            "execution": config.evaluation_basis(),
+        });
+        let digest = hex_of(&VersionedDigestV2::compute(&basis).map_err(|e| e.to_string())?);
+        VerdictKey::new(digest, patch_digest(raw)?)
     }
 
     /// A cached verdict, if any (no check run).
@@ -328,8 +369,8 @@ impl VerdictLedger {
     /// Append-only: the earlier judgment stays in the chain as history and the
     /// **last** judgment for a claim wins, both here and when the cache is
     /// rebuilt with [`VerdictLedger::from_entries`]. Only `Passed` and `Failed`
-    /// can be re-judged; a policy `Rejected` verdict depends on the patch text
-    /// alone and never on anything that can go stale.
+    /// can be re-judged; a policy `Rejected` verdict is specific to its policy
+    /// basis. A changed policy requires a new evaluation key.
     pub fn rejudge(&mut self, key: &VerdictKey, outcome: Outcome) -> Result<Verdict, String> {
         if !self.cache.contains_key(key) {
             return Err("cannot re-judge a key with no recorded verdict".into());
@@ -378,7 +419,7 @@ impl VerdictLedger {
         policy: &PatchPolicy,
         config: &LoopConfig,
     ) -> Result<Verdict, String> {
-        let key = Self::key_for(project, raw)?;
+        let key = Self::key_for_evaluation(project, raw, policy, config)?;
         if let Some(o) = self.cache.get(&key) {
             return Ok(Verdict {
                 key,

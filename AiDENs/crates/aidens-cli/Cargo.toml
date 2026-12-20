@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 aidens-app-kit = { path = "../aidens-app-kit" }
+check-runner = { path = "../../../Primitives/check-runner" }
 aidens-budget-kit = { path = "../aidens-budget-kit" }
 aidens-boundary-kit = { path = "../aidens-boundary-kit" }
 aidens-capability-kit = { path = "../aidens-capability-kit" }

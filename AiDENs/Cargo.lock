@@ -3,6 +3,24 @@
 version = 3
 
 [[package]]
+name = "agent-graph"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "stack-ids",
+ "stack-observation",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -26,7 +44,7 @@ dependencies = [
  "aidens-profile-research",
  "aidens-runner",
  "serde",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -58,7 +76,7 @@ dependencies = [
  "aidens-tool-kit",
  "anyhow",
  "serde",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
 ]
 
@@ -80,7 +98,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -93,7 +111,7 @@ version = "0.1.0"
 dependencies = [
  "aidens-contracts",
  "serde",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -116,6 +134,7 @@ dependencies = [
  "aidens-tool-kit",
  "anyhow",
  "async-trait",
+ "check-runner",
  "chrono",
  "clap",
  "contract-schema-gen",
@@ -135,7 +154,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
- "thiserror",
+ "thiserror 2.0.18",
  "toml",
 ]
 
@@ -174,7 +193,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -184,7 +203,7 @@ dependencies = [
  "authority-delegation",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -292,7 +311,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
 ]
 
@@ -305,7 +324,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -313,7 +332,7 @@ name = "aidens-plan-kit"
 version = "0.1.0"
 dependencies = [
  "aidens-contracts",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -322,7 +341,7 @@ version = "0.1.0"
 dependencies = [
  "aidens-contracts",
  "serde",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -365,7 +384,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
 ]
 
@@ -377,7 +396,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -392,7 +411,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
  "uuid",
  "verification-control",
 ]
@@ -425,7 +444,7 @@ dependencies = [
  "boundary-compiler-core",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
 ]
 
@@ -438,7 +457,7 @@ dependencies = [
  "chrono-tz",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -446,7 +465,7 @@ name = "aidens-security-kit"
 version = "0.1.0"
 dependencies = [
  "llm-tool-runtime",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -457,13 +476,14 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "aidens-tool-kit"
 version = "0.1.0"
 dependencies = [
+ "agent-graph",
  "aidens-boundary-kit",
  "aidens-contracts",
  "aidens-permit-kit",
@@ -471,12 +491,17 @@ dependencies = [
  "aidens-testkit",
  "anyhow",
  "async-trait",
+ "check-runner",
+ "llm-patch-loop",
  "llm-tool-runtime",
+ "patch-verdict-ledger",
  "reqwest",
  "serde",
  "serde_json",
- "thiserror",
+ "tempfile",
+ "thiserror 2.0.18",
  "tokio",
+ "verdict-revalidation",
 ]
 
 [[package]]
@@ -486,7 +511,7 @@ dependencies = [
  "aidens-contracts",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -572,7 +597,7 @@ version = "0.1.0"
 dependencies = [
  "schemars",
  "serde",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -599,7 +624,7 @@ dependencies = [
  "schemars",
  "serde",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -608,7 +633,7 @@ version = "0.1.0"
 dependencies = [
  "schemars",
  "serde",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -688,7 +713,7 @@ dependencies = [
  "chrono",
  "serde",
  "sha2",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -729,7 +754,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -795,7 +820,7 @@ dependencies = [
  "petgraph",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
  "typed-patch",
 ]
 
@@ -817,7 +842,7 @@ dependencies = [
  "cea-core",
  "check-runner",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -843,7 +868,7 @@ dependencies = [
  "libc",
  "sandbox-workspace",
  "serde",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
 ]
@@ -889,7 +914,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
+ "thiserror 2.0.18",
  "ulid",
 ]
 
@@ -963,7 +988,7 @@ dependencies = [
  "schemars",
  "serde",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -986,7 +1011,7 @@ version = "0.1.0"
 dependencies = [
  "schemars",
  "serde",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -1168,7 +1193,7 @@ dependencies = [
  "schemars",
  "serde",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -1280,7 +1305,7 @@ dependencies = [
  "stabilizer-core",
  "stack-ids",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "typed-patch",
@@ -1298,7 +1323,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
  "uuid",
 ]
 
@@ -1330,7 +1355,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "uuid",
@@ -1347,7 +1372,7 @@ dependencies = [
  "glob",
  "rusqlite",
  "serde",
- "thiserror",
+ "thiserror 2.0.18",
  "tracing",
 ]
 
@@ -1361,12 +1386,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "futures"
+version = "0.3.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b147ee9d1f6d097cef9ce628cd2ee62288d963e16fb287bd9286455b241382d"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-util",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07bbe89c50d7a535e539b8c17bc0b49bdb77747034daa8087407d655f3f7cc1d"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -1374,6 +1415,40 @@ name = "futures-core"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e3450815272ef58cec6d564423f6e755e25379b217b0bc688e295ba24df6b1d"
+
+[[package]]
+name = "futures-executor"
+version = "0.3.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baf29c38818342a3b26b5b923639e7b1f4a61fc5e76102d4b1981c6dc7a7579d"
+dependencies = [
+ "futures-core",
+ "futures-task",
+ "futures-util",
+]
+
+[[package]]
+name = "futures-io"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
+
+[[package]]
+name = "futures-macro"
+version = "0.3.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e835b70203e41293343137df5c0664546da5745f82ec9b84d40be8336958447b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "futures-sink"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
 
 [[package]]
 name = "futures-task"
@@ -1387,8 +1462,13 @@ version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6"
 dependencies = [
+ "futures-channel",
  "futures-core",
+ "futures-io",
+ "futures-macro",
+ "futures-sink",
  "futures-task",
+ "memchr",
  "pin-project-lite",
  "slab",
 ]
@@ -1857,7 +1937,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
  "tracing",
  "uuid",
 ]
@@ -1907,6 +1987,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92daf443525c4cce67b150400bc2316076100ce0b3686209eb8cf3c31612e6f0"
 
 [[package]]
+name = "llm-output-parser"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "llm-patch-loop"
+version = "0.1.0"
+dependencies = [
+ "check-runner",
+ "effect-signature",
+ "llm-output-parser",
+ "sandbox-workspace",
+ "serde_json",
+ "tokio",
+ "typed-patch",
+]
+
+[[package]]
 name = "llm-tool-runtime"
 version = "0.1.0"
 dependencies = [
@@ -1918,10 +2020,19 @@ dependencies = [
  "serde",
  "serde_json",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.4.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
 ]
 
 [[package]]
@@ -1958,7 +2069,7 @@ dependencies = [
  "schemars",
  "serde",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -1980,7 +2091,7 @@ dependencies = [
  "blake3",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2014,6 +2125,42 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "parking_lot"
+version = "0.12.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
+dependencies = [
+ "lock_api",
+ "parking_lot_core",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "redox_syscall",
+ "smallvec",
+ "windows-link",
+]
+
+[[package]]
+name = "patch-verdict-ledger"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "boundary-compiler",
+ "claim-ledger",
+ "llm-patch-loop",
+ "serde_json",
+ "tokio",
+ "typed-patch",
+]
 
 [[package]]
 name = "percent-encoding"
@@ -2121,7 +2268,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
  "tracing",
  "verification-policy",
 ]
@@ -2140,7 +2287,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "web-time",
@@ -2161,7 +2308,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror",
+ "thiserror 2.0.18",
  "tinyvec",
  "tracing",
  "web-time",
@@ -2238,6 +2385,15 @@ dependencies = [
  "schemars",
  "serde",
  "stack-ids",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.5.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
 ]
 
 [[package]]
@@ -2338,7 +2494,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
 dependencies = [
  "hashbrown 0.16.1",
- "thiserror",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2443,7 +2599,7 @@ version = "0.1.0"
 dependencies = [
  "forge-policy",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.18",
  "walkdir",
 ]
 
@@ -2474,6 +2630,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "scopeguard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
 name = "scratch"
 version = "1.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2501,7 +2663,7 @@ dependencies = [
  "sha2",
  "stack-ids",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "usearch",
@@ -2517,7 +2679,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stack-ids",
- "thiserror",
+ "thiserror 2.0.18",
  "tracing",
  "uuid",
 ]
@@ -2715,7 +2877,7 @@ dependencies = [
 name = "stabilizer-core"
 version = "0.1.0"
 dependencies = [
- "thiserror",
+ "thiserror 2.0.18",
  "typed-patch",
 ]
 
@@ -2734,6 +2896,17 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "stack-observation"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
  "uuid",
 ]
 
@@ -2815,11 +2988,31 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
 version = "2.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4288b5bcbc7920c07a1149a35cf9590a2aa808e0bc1eafaade0b80947865fbc4"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 2.0.18",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -2867,6 +3060,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -3026,7 +3220,7 @@ dependencies = [
  "sandbox-workspace",
  "serde",
  "similar",
- "thiserror",
+ "thiserror 2.0.18",
  "tokio",
  "uuid",
  "walkdir",
@@ -3129,6 +3323,21 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "verdict-revalidation"
+version = "0.1.0"
+dependencies = [
+ "agent-graph",
+ "blake3",
+ "claim-ledger",
+ "llm-patch-loop",
+ "patch-verdict-ledger",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+]
 
 [[package]]
 name = "verification-adjudication"

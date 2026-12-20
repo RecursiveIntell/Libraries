@@ -14,6 +14,12 @@ aidens-boundary-kit = { path = "../aidens-boundary-kit" }
 aidens-contracts = { path = "../aidens-contracts" }
 aidens-permit-kit = { path = "../aidens-permit-kit" }
 aidens-security-kit = { path = "../aidens-security-kit" }
+# Owner crates for aidens:patch-verify:1 (wired, not copied).
+agent-graph = { path = "../../../agent-graph", features = ["checkpointing"] }
+check-runner = { path = "../../../Primitives/check-runner" }
+llm-patch-loop = { path = "../../../llm-patch-loop" }
+patch-verdict-ledger = { path = "../../../patch-verdict-ledger" }
+verdict-revalidation = { path = "../../../verdict-revalidation" }
 anyhow.workspace = true
 async-trait.workspace = true
 llm-tool-runtime.workspace = true
@@ -21,7 +27,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 aidens-testkit = { path = "../aidens-testkit" }
-tokio.workspace = true
+tempfile = "3"
