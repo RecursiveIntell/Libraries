@@ -779,7 +779,9 @@ fn scoped_grant_for(
 #[tokio::test]
 async fn p26_plan_act_verify_loop_canonical_memory_grounding_collects_evidence() {
     let spec = p26_loop_spec(true, AgentMemoryModeV1::CanonicalSeam, false);
-    let loopv = PlanActVerifyLoopV1::new(spec).provider_mock_response("final");
+    let loopv = PlanActVerifyLoopV1::new(spec)
+        .fixture_grounding_for_tests()
+        .provider_mock_response("final");
     let output = loopv
         .execute("agent memory grounding fixture content")
         .await
@@ -860,9 +862,91 @@ async fn p26_plan_act_verify_loop_provider_config_must_be_present() {
 }
 
 #[tokio::test]
-async fn p26_plan_act_verify_loop_canonical_memory_no_results_abstains() {
+async fn durable_grounding_without_store_root_abstains_and_never_uses_fixture() {
+    // Fail-closed: CanonicalSeam with no operator root must NOT silently fall
+    // back to the temp-dir fixture. It must abstain with a typed reason.
     let spec = p26_loop_spec(true, AgentMemoryModeV1::CanonicalSeam, false);
     let loopv = PlanActVerifyLoopV1::new(spec).provider_mock_response("final");
+    let output = loopv
+        .execute("agent memory grounding fixture content")
+        .await
+        .expect("loop returns abstention output, not a process error");
+    assert!(
+        matches!(output.outcome, PlanActVerifyOutcomeV1::Abstained),
+        "no durable root must abstain, got {:?}",
+        output.outcome
+    );
+    assert!(
+        output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r.contains("durable-memory-store-root-not-configured")),
+        "typed not-configured reason expected: {:?}",
+        output.memory_grounding_receipts
+    );
+    assert!(
+        !output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r.contains("aidens-p26-memory-")),
+        "fixture temp-dir must not appear: {:?}",
+        output.memory_grounding_receipts
+    );
+}
+
+#[tokio::test]
+async fn durable_grounding_with_root_queries_root_and_records_injection_receipts() {
+    // Run-path injection: a configured durable root is queried; the receipts
+    // name the root and record the injected/none outcome; no fixture import.
+    let root = std::env::temp_dir().join(format!(
+        "aidens-run-durable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let spec = p26_loop_spec(true, AgentMemoryModeV1::CanonicalSeam, false);
+    let loopv = PlanActVerifyLoopV1::new(spec)
+        .memory_store_root(&root)
+        .provider_mock_response("final");
+    let output = loopv
+        .execute("durable run injection probe")
+        .await
+        .expect("loop executes");
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r.starts_with("memory-grounding:durable-root:")),
+        "durable root must be receipted: {:?}",
+        output.memory_grounding_receipts
+    );
+    assert!(
+        output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r == "memory-grounding:durable-injected:none"),
+        "empty durable store must receipt zero injections: {:?}",
+        output.memory_grounding_receipts
+    );
+    assert!(
+        !output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r.contains("aidens-p26-memory-")),
+        "durable path must not touch the temp fixture: {:?}",
+        output.memory_grounding_receipts
+    );
+}
+
+#[tokio::test]
+async fn p26_plan_act_verify_loop_canonical_memory_no_results_abstains() {
+    let spec = p26_loop_spec(true, AgentMemoryModeV1::CanonicalSeam, false);
+    let loopv = PlanActVerifyLoopV1::new(spec)
+        .fixture_grounding_for_tests()
+        .provider_mock_response("final");
     let output = loopv
         .execute("non-existent-memory-seam-query-phrase")
         .await

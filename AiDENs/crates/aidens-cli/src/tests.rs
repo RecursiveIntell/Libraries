@@ -1663,6 +1663,7 @@ fn agent_run_persists_v3_bundle_in_receipt_store_and_inspects_after_restart() {
         Some(agent_dir.join("sandbox").display().to_string()),
         None,
         None,
+        None,
     )
     .unwrap();
 

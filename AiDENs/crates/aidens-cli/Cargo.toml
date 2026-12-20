@@ -9,6 +9,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "aidens"
+path = "src/main.rs"
+
 [dependencies]
 aidens-app-kit = { path = "../aidens-app-kit" }
 aidens-budget-kit = { path = "../aidens-budget-kit" }

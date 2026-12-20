@@ -54,7 +54,43 @@ pub(super) fn build_p26_memory_fixture_envelope(
     Ok(envelope.enrich_to_v3()?)
 }
 
-pub(super) async fn run_canonical_memory_grounding(
+/// Durable grounding: query the operator's configured durable root (owner
+/// `semantic-memory` via `DurableMemoryStore`). Does NOT import fixture data
+/// and does NOT use a temp dir or mock embedder. Typed receipts record the
+/// injected/refused outcome.
+pub(super) async fn run_durable_memory_grounding(
+    spec: &AgentSpecV1,
+    query: &str,
+    store_root: &std::path::Path,
+    embedder: aidens_memory_kit::durable::EmbedderChoiceV1,
+) -> anyhow::Result<Vec<String>> {
+    let namespace = format!("p26-memory:{}", spec.agent_id.replace(':', "_"));
+    let store = aidens_memory_kit::durable::DurableMemoryStore::open(store_root, embedder.clone())
+        .map_err(|error| anyhow!("durable-memory-refused-or-open-failed:{error}"))?;
+    let hits = store
+        .search(&namespace, query, 5)
+        .await
+        .map_err(|error| anyhow!("durable-memory-search-failed:{error}"))?;
+    let mut receipts = vec![
+        format!("memory-grounding:durable-root:{}", store.root().display()),
+        format!("memory-grounding:durable-embedder:{}", embedder.label()),
+        format!("memory-grounding:durable-namespace:{namespace}"),
+        format!("memory-grounding:durable-hit-count:{}", hits.len()),
+        "memory-grounding:durable-authority:non-authoritative-add-fact".into(),
+    ];
+    if hits.is_empty() {
+        receipts.push("memory-grounding:durable-injected:none".into());
+    } else {
+        for hit in &hits {
+            receipts.push(format!("memory-grounding:durable-injected:{}", hit.fact_id));
+        }
+    }
+    Ok(receipts)
+}
+
+/// Fixture grounding (temp dir + mock embedder + fixture envelope). Test-only:
+/// reachable only through the explicit fixture flag on the loop.
+pub(super) async fn run_canonical_memory_grounding_fixture(
     spec: &AgentSpecV1,
     query: &str,
 ) -> anyhow::Result<Vec<String>> {

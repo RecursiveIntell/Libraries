@@ -64,6 +64,12 @@ pub struct PlanActVerifyLoopV1 {
     receipt_level: ReportLevelV1,
     agency_policy: AgencyPolicyEngineV1,
     agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    /// Operator-owned durable memory root. When set, canonical-seam grounding
+    /// queries this root instead of any per-run store.
+    memory_store_root: Option<std::path::PathBuf>,
+    /// Test-only: route grounding through the temp-dir fixture path. Never set
+    /// by the CLI or app builder.
+    fixture_grounding_for_tests: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +99,8 @@ impl PlanActVerifyLoopV1 {
             receipt_level: ReportLevelV1::Full,
             agency_policy: AgencyPolicyEngineV1::default(),
             agency_nudges: Arc::new(Mutex::new(NudgeLedgerV1::default())),
+            memory_store_root: None,
+            fixture_grounding_for_tests: false,
         }
     }
 
@@ -113,6 +121,18 @@ impl PlanActVerifyLoopV1 {
 
     pub fn provider_mock_response(mut self, response: impl Into<String>) -> Self {
         self.provider_mock_response = Some(response.into());
+        self
+    }
+
+    /// Operator-owned durable memory root for canonical-seam grounding.
+    pub fn memory_store_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.memory_store_root = Some(root.into());
+        self
+    }
+
+    /// Test-only: opt into the temp-dir fixture grounding path.
+    pub fn fixture_grounding_for_tests(mut self) -> Self {
+        self.fixture_grounding_for_tests = true;
         self
     }
 
@@ -165,7 +185,22 @@ impl PlanActVerifyLoopV1 {
         if self.spec.memory_policy.enabled
             && self.spec.memory_policy.mode == AgentMemoryModeV1::CanonicalSeam
         {
-            match run_canonical_memory_grounding(&self.spec, &prompt).await {
+            let grounding = match &self.memory_store_root {
+                Some(root) => {
+                    run_durable_memory_grounding(
+                        &self.spec,
+                        &prompt,
+                        root,
+                        aidens_memory_kit::durable::EmbedderChoiceV1::ollama_nomic_default(),
+                    )
+                    .await
+                }
+                None if self.fixture_grounding_for_tests => {
+                    run_canonical_memory_grounding_fixture(&self.spec, &prompt).await
+                }
+                None => Err(anyhow::anyhow!("durable-memory-store-root-not-configured")),
+            };
+            match grounding {
                 Ok(receipts) => {
                     memory_grounding_receipts = receipts;
                 }

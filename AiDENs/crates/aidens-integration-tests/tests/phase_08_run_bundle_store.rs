@@ -17,6 +17,7 @@ fn phase_08_run_bundle_store_survives_cli_reopen() -> Result<(), Box<dyn std::er
         Some(agent_dir.join("sandbox").display().to_string()),
         None,
         None,
+        None,
     )?;
 
     assert!(summary.contains("run_bundle_store:"));

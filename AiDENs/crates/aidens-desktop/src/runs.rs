@@ -94,6 +94,7 @@ pub fn start_run_blocking(
         None,
         permit_json,
         None,
+        None,
     )?;
     Ok(StartedRunV1 {
         run_dir_name,

@@ -162,6 +162,7 @@ pub fn agent_run_command(
     sandbox_root: Option<String>,
     permit_json: Option<String>,
     mock_response: Option<String>,
+    memory_store_root: Option<String>,
 ) -> Result<String> {
     let started_at = Utc::now();
     let (spec_path, spec_value, agent_spec) = load_agent_spec_file(spec)?;
@@ -202,14 +203,16 @@ pub fn agent_run_command(
     });
     let runtime = tokio::runtime::Runtime::new()?;
     let loop_output = runtime.block_on(async {
-        PlanActVerifyLoopV1::new(agent_spec.clone())
+        let mut loop_builder = PlanActVerifyLoopV1::new(agent_spec.clone())
             .app_id(receipt_store_segment(&agent_spec.agent_id))
             .tools(registry)
             .permit_policy(permit_policy)
             .provider_mock_response(mock_response)
-            .canonical_receipt_log_config(CanonicalEventLogConfig::for_root(&receipt_root))
-            .execute(task_text.clone())
-            .await
+            .canonical_receipt_log_config(CanonicalEventLogConfig::for_root(&receipt_root));
+        if let Some(root) = memory_store_root.as_deref() {
+            loop_builder = loop_builder.memory_store_root(root);
+        }
+        loop_builder.execute(task_text.clone()).await
     })?;
     write_agent_loop_artifacts(&out_dir, &event_log_path, &loop_output)?;
 

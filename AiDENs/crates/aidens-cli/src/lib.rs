@@ -305,6 +305,63 @@ pub enum MemoryCommand {
         #[arg(long)]
         out: Option<String>,
     },
+    /// Durable, operator-owned memory root. Non-authoritative `add_fact`.
+    Add {
+        #[arg(long)]
+        root: String,
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        embedder: MemoryEmbedderArg,
+        #[arg(long)]
+        ns: String,
+        content: String,
+    },
+    /// Namespace-scoped search over the durable root.
+    Search {
+        #[arg(long)]
+        root: String,
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        embedder: MemoryEmbedderArg,
+        #[arg(long)]
+        ns: String,
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+        query: String,
+    },
+    /// Valid-time query. Plain add_fact rows are returned but disclosed as
+    /// degraded (temporal-downgrade); they are never presented as exact.
+    AsOf {
+        #[arg(long)]
+        root: String,
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        embedder: MemoryEmbedderArg,
+        #[arg(long)]
+        ns: String,
+        #[arg(long = "valid-at")]
+        valid_at: String,
+        #[arg(long = "recorded-before")]
+        recorded_before: String,
+        query: String,
+    },
+    /// Governed supersede. Refused: AiDENs cannot mint an owner permit.
+    Supersede {
+        #[arg(long)]
+        root: String,
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        embedder: MemoryEmbedderArg,
+        #[arg(long)]
+        ns: String,
+        #[arg(long = "fact-id")]
+        fact_id: String,
+        content: String,
+    },
+}
+
+/// Explicit embedder choice. Default is production Ollama nomic-embed-text;
+/// `mock` is identity/count-only and must be named explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MemoryEmbedderArg {
+    Ollama,
+    Mock,
 }
 
 #[derive(Debug, Subcommand)]
@@ -486,6 +543,9 @@ pub enum AgentCommand {
         permit_json: Option<String>,
         #[arg(long)]
         mock_response: Option<String>,
+        /// Operator-owned durable memory root for canonical-seam grounding.
+        #[arg(long)]
+        memory_store_root: Option<String>,
     },
     Inspect {
         #[arg(long)]
@@ -1086,7 +1146,158 @@ pub fn memory_command(command: MemoryCommand) -> Result<String> {
             }))?)
         }
         MemoryCommand::SeamFixture { out } => memory_seam_fixture_command(out),
+        MemoryCommand::Add {
+            root,
+            embedder,
+            ns,
+            content,
+        } => memory_durable_add_command(&root, embedder, &ns, &content),
+        MemoryCommand::Search {
+            root,
+            embedder,
+            ns,
+            top_k,
+            query,
+        } => memory_durable_search_command(&root, embedder, &ns, top_k, &query),
+        MemoryCommand::Supersede {
+            root,
+            embedder,
+            ns,
+            fact_id,
+            content,
+        } => memory_durable_supersede_command(&root, embedder, &ns, &fact_id, &content),
+        MemoryCommand::AsOf {
+            root,
+            embedder,
+            ns,
+            valid_at,
+            recorded_before,
+            query,
+        } => {
+            memory_durable_as_of_command(&root, embedder, &ns, &valid_at, &recorded_before, &query)
+        }
     }
+}
+
+fn memory_durable_as_of_command(
+    root: &str,
+    embedder: MemoryEmbedderArg,
+    ns: &str,
+    valid_at: &str,
+    recorded_before: &str,
+    query: &str,
+) -> Result<String> {
+    let store = aidens_memory_kit::durable::DurableMemoryStore::open(
+        Path::new(root),
+        durable_embedder(embedder),
+    )
+    .map_err(durable_error)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let out = runtime
+        .block_on(async { store.as_of(ns, query, valid_at, recorded_before).await })
+        .map_err(durable_error)?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "kind": "memory-as-of",
+        "namespace": ns,
+        "query": query,
+        "store_root": store.root().display().to_string(),
+        "embedder": store.embedder().label(),
+        "valid_at": out.valid_at,
+        "recorded_at_or_before": out.recorded_at_or_before,
+        "result_count": out.result_count,
+        "results": out.results,
+        "degraded": out.degraded,
+        "degradation": out.degradation,
+        "local_truth_store": false,
+    }))?)
+}
+
+fn durable_embedder(embedder: MemoryEmbedderArg) -> aidens_memory_kit::durable::EmbedderChoiceV1 {
+    match embedder {
+        MemoryEmbedderArg::Ollama => {
+            aidens_memory_kit::durable::EmbedderChoiceV1::ollama_nomic_default()
+        }
+        MemoryEmbedderArg::Mock => {
+            aidens_memory_kit::durable::EmbedderChoiceV1::MockDeterministicNotSemantic {
+                dimensions: 768,
+            }
+        }
+    }
+}
+
+fn durable_error(error: aidens_memory_kit::durable::DurableMemoryError) -> anyhow::Error {
+    anyhow!("{error}")
+}
+
+fn memory_durable_add_command(
+    root: &str,
+    embedder: MemoryEmbedderArg,
+    ns: &str,
+    content: &str,
+) -> Result<String> {
+    let store = aidens_memory_kit::durable::DurableMemoryStore::open(
+        Path::new(root),
+        durable_embedder(embedder),
+    )
+    .map_err(durable_error)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let fact_id = runtime
+        .block_on(async { store.add_fact(ns, content, Some("aidens-cli")).await })
+        .map_err(durable_error)?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "kind": "memory-add",
+        "fact_id": fact_id,
+        "namespace": ns,
+        "store_root": store.root().display().to_string(),
+        "embedder": store.embedder().label(),
+        "authority": "non-authoritative-add-fact",
+        "local_truth_store": false,
+    }))?)
+}
+
+fn memory_durable_search_command(
+    root: &str,
+    embedder: MemoryEmbedderArg,
+    ns: &str,
+    top_k: usize,
+    query: &str,
+) -> Result<String> {
+    let store = aidens_memory_kit::durable::DurableMemoryStore::open(
+        Path::new(root),
+        durable_embedder(embedder),
+    )
+    .map_err(durable_error)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let hits = runtime
+        .block_on(async { store.search(ns, query, top_k).await })
+        .map_err(durable_error)?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "kind": "memory-search",
+        "namespace": ns,
+        "query": query,
+        "store_root": store.root().display().to_string(),
+        "embedder": store.embedder().label(),
+        "hit_count": hits.len(),
+        "hits": hits,
+        "local_truth_store": false,
+    }))?)
+}
+
+fn memory_durable_supersede_command(
+    root: &str,
+    embedder: MemoryEmbedderArg,
+    ns: &str,
+    fact_id: &str,
+    content: &str,
+) -> Result<String> {
+    let store = aidens_memory_kit::durable::DurableMemoryStore::open(
+        Path::new(root),
+        durable_embedder(embedder),
+    )
+    .map_err(durable_error)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(async { store.supersede(ns, fact_id, content).await });
+    result.map_err(durable_error)
 }
 
 pub fn memory_seam_fixture_command(out: Option<String>) -> Result<String> {
@@ -1427,7 +1638,16 @@ pub fn agent_command(command: AgentCommand) -> Result<String> {
             sandbox_root,
             permit_json,
             mock_response,
-        } => agent_run_command(&spec, &task, &out, sandbox_root, permit_json, mock_response),
+            memory_store_root,
+        } => agent_run_command(
+            &spec,
+            &task,
+            &out,
+            sandbox_root,
+            permit_json,
+            mock_response,
+            memory_store_root,
+        ),
         AgentCommand::Inspect { run } => inspect_run_bundle_command(&run),
         AgentCommand::New { template, out } => agent_new_command(&template, &out),
     }

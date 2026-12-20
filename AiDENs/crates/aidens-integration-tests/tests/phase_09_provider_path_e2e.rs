@@ -23,6 +23,7 @@ fn phase_09_mock_plan_act_verify_e2e_stores_exact_supported_local_receipt(
         Some(agent_dir.join("sandbox").display().to_string()),
         None,
         None,
+        None,
     )?;
 
     assert!(summary.contains("outcome: Success"));
