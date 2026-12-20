@@ -112,7 +112,14 @@ PolyKV can opt into the `fibquant-adapter` feature and select `FibQuantValueCode
 
 ## Use this workspace source
 
-The local manifest still declares `0.1.0-alpha.1`, which is yanked on crates.io. The registry has a separate non-yanked `0.1.0-beta.4` release (checked September 30, 2026); its source and API must be reviewed separately. For the source documented here, depend on this checkout:
+Libraries targets the unpublished `0.2.0-alpha.1` research line. Keep
+`0.1.0-beta.4` for existing native/GPU integrations. The older compact
+FB1 and unflagged FB2 envelopes can be imported through
+`FibQuantizer::decode_compact` with a trusted encoded digest and matching
+profile, rotation and codebook. Keep the original reader if any of these
+are unavailable. This check covers the wire format only.
+
+For the development API use this checkout.
 
 ```toml
 [dependencies]

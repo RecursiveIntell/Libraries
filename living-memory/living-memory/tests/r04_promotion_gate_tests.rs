@@ -180,7 +180,9 @@ fn store_row_receipt(key: &str) -> ReceiptRef {
             table: "tool_receipts".into(),
             key: key.into(),
         },
-        content_hash: "0".repeat(64),
+        content_hash: blake3::hash(tool_receipt_row(key).raw_payload_json.as_bytes())
+            .to_hex()
+            .to_string(),
         trace_id: None,
         replay_handle: None,
     }
@@ -383,6 +385,57 @@ fn store_row_receipt_in_unresolvable_table_is_refused() {
     // different table, so that row is not its raw artifact.
     store.insert_tool_receipt(&tool_receipt_row("k")).unwrap();
     assert_eq!(criterion(&store), "raw_artifact");
+}
+
+#[test]
+fn raw_artifact_store_row_payload_must_match_the_retained_blake3_digest() {
+    let mut bundle = verified_bundle();
+    bundle.verification_trials[0].receipts = vec!["raw-stdout".into()];
+    bundle.receipts = vec![store_row_receipt("raw-row")];
+    let (_dir, store) = store_with_stored_bundle(&bundle);
+    let mut substituted = tool_receipt_row("raw-row");
+    // Keep the key, output refs, and every other column. Even a semantically
+    // equivalent JSON serialization is not the exact retained raw payload.
+    substituted.raw_payload_json = "{ }".into();
+    store.insert_tool_receipt(&substituted).unwrap();
+    assert_eq!(criterion(&store), "raw_artifact");
+    assert_eq!(store.count_promotions().unwrap(), 0);
+}
+
+#[test]
+fn raw_artifact_inline_bytes_must_match_the_retained_blake3_digest() {
+    let mut bundle = verified_bundle();
+    bundle.verification_trials[0].receipts = vec!["raw-stdout".into()];
+    let mut receipt = store_row_receipt("not-used");
+    let expected = "évidence\r\n";
+    receipt.storage = ReceiptStorage::Inline(expected.into());
+    receipt.content_hash = blake3::hash(expected.as_bytes()).to_hex().to_string();
+    bundle.receipts = vec![receipt.clone()];
+    assert!(promotion_outcome(&bundle), "exact retained bytes must pass");
+
+    receipt.storage = ReceiptStorage::Inline("évidence\n".into());
+    bundle.receipts = vec![receipt];
+    let (_dir, store) = store_with_stored_bundle(&bundle);
+    assert_eq!(criterion(&store), "raw_artifact");
+    assert_eq!(store.count_promotions().unwrap(), 0);
+}
+
+#[test]
+fn raw_artifact_paths_require_a_custodian_even_with_a_matching_file() {
+    let external = TempDir::new().unwrap();
+    let existing = external.path().join("raw-log");
+    std::fs::write(&existing, b"raw bytes").unwrap();
+    for path in [existing, external.path().join("missing")] {
+        let mut bundle = verified_bundle();
+        bundle.verification_trials[0].receipts = vec!["raw-stdout".into()];
+        let mut receipt = store_row_receipt("not-used");
+        receipt.storage = ReceiptStorage::ArtifactPath(path.to_str().unwrap().into());
+        receipt.content_hash = blake3::hash(b"raw bytes").to_hex().to_string();
+        bundle.receipts = vec![receipt];
+        let (_dir, store) = store_with_stored_bundle(&bundle);
+        assert_eq!(criterion(&store), "raw_artifact");
+        assert_eq!(store.count_promotions().unwrap(), 0);
+    }
 }
 
 /// R04-N6 (dangling): a trial naming a receipt that the bundle does not carry.

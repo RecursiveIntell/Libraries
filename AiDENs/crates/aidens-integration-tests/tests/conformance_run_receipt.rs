@@ -38,8 +38,15 @@ fn base_profile() -> boundary_compiler_core::BoundaryCompilerProfileV1 {
     profile
 }
 
-fn digest_to_display(opt: Option<String>) -> Option<DisplayDigestV1> {
-    opt.map(DisplayDigestV1::from_hex)
+fn digest_to_display(
+    opt: Option<boundary_compiler_core::ContentDigest>,
+) -> Option<DisplayDigestV1> {
+    opt.map(|digest| {
+        DisplayDigestV1::from_stack_content_digest_for_display(
+            digest,
+            "boundary-compiler-stable-sorted-json",
+        )
+    })
 }
 
 #[test]

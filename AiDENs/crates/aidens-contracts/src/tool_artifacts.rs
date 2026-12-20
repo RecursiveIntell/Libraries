@@ -28,15 +28,27 @@ impl RepoReadReportV1 {
         bytes: u64,
         content: &str,
     ) -> Self {
+        let sandbox_root = sandbox_root.into();
+        let requested_path = requested_path.into();
+        let resolved_path = resolved_path.into();
+        let content_digest = DisplayDigestV1::for_text(content);
+        let receipt_id = RecordIdMaterial::new("repo-read")
+            .part("allowed")
+            .part(&sandbox_root)
+            .part(&requested_path)
+            .part(&resolved_path)
+            .part(bytes.to_string())
+            .part(&content_digest.digest)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("repo-read"),
+            receipt_id,
             kind: ArtifactKindV1::RepoRead,
             tool_id: "aidens:repo-read:1".into(),
-            sandbox_root: sandbox_root.into(),
-            requested_path: requested_path.into(),
-            resolved_path: resolved_path.into(),
+            sandbox_root,
+            requested_path,
+            resolved_path,
             bytes,
-            content_digest: DisplayDigestV1::for_text(content),
+            content_digest,
             allowed: true,
             reason_codes: vec!["sandbox-read-allowed".into()],
             read_at: Utc::now(),
@@ -49,12 +61,20 @@ impl RepoReadReportV1 {
         reason: impl Into<String>,
     ) -> Self {
         let reason = reason.into();
+        let sandbox_root = sandbox_root.into();
+        let requested_path = requested_path.into();
+        let receipt_id = RecordIdMaterial::new("repo-read")
+            .part("denied")
+            .part(&sandbox_root)
+            .part(&requested_path)
+            .part(&reason)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("repo-read"),
+            receipt_id,
             kind: ArtifactKindV1::RepoRead,
             tool_id: "aidens:repo-read:1".into(),
-            sandbox_root: sandbox_root.into(),
-            requested_path: requested_path.into(),
+            sandbox_root,
+            requested_path,
             resolved_path: String::new(),
             bytes: 0,
             content_digest: DisplayDigestV1::for_text(""),
@@ -122,14 +142,31 @@ impl RepoListReportV1 {
         let listing = serde_json::to_value(&entries).unwrap_or(serde_json::Value::Null);
         let returned_entries = entries.len();
         let truncated = returned_entries < total_entries;
+        let sandbox_root = sandbox_root.into();
+        let requested_path = requested_path.into();
+        let listing_digest = DisplayDigestV1::for_json_value(&listing);
+        let receipt_id = RecordIdMaterial::new("repo-list")
+            .part("allowed")
+            .part(&sandbox_root)
+            .part(&requested_path)
+            .parts(entries.iter().map(|entry| {
+                format!(
+                    "{}\u{1f}{}\u{1f}{:?}",
+                    entry.path, entry.entry_kind, entry.bytes
+                )
+            }))
+            .part(&listing_digest.digest)
+            .part(total_entries.to_string())
+            .part(&full_listing_digest.digest)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("repo-list"),
+            receipt_id,
             kind: ArtifactKindV1::RepoList,
             tool_id: "aidens:repo-list:1".into(),
-            sandbox_root: sandbox_root.into(),
-            requested_path: requested_path.into(),
+            sandbox_root,
+            requested_path,
             entries,
-            listing_digest: DisplayDigestV1::for_json_value(&listing),
+            listing_digest,
             total_entries,
             returned_entries,
             truncated,
@@ -152,12 +189,21 @@ impl RepoListReportV1 {
         requested_path: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
+        let sandbox_root = sandbox_root.into();
+        let requested_path = requested_path.into();
+        let reason = reason.into();
+        let receipt_id = RecordIdMaterial::new("repo-list")
+            .part("denied")
+            .part(&sandbox_root)
+            .part(&requested_path)
+            .part(&reason)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("repo-list"),
+            receipt_id,
             kind: ArtifactKindV1::RepoList,
             tool_id: "aidens:repo-list:1".into(),
-            sandbox_root: sandbox_root.into(),
-            requested_path: requested_path.into(),
+            sandbox_root,
+            requested_path,
             entries: Vec::new(),
             listing_digest: DisplayDigestV1::for_json_value(&serde_json::json!([])),
             total_entries: 0,
@@ -165,7 +211,7 @@ impl RepoListReportV1 {
             truncated: false,
             full_listing_digest: Some(DisplayDigestV1::for_json_value(&serde_json::json!([]))),
             allowed: false,
-            reason_codes: vec![reason.into()],
+            reason_codes: vec![reason],
             listed_at: Utc::now(),
         }
     }
@@ -192,13 +238,21 @@ impl PatchProposalV1 {
         touched_paths: Vec<String>,
     ) -> Self {
         let unified_diff = unified_diff.into();
+        let summary = summary.into();
+        let diff_digest = DisplayDigestV1::for_text(&unified_diff);
+        let touched_paths = sorted_unique_strings(touched_paths);
+        let proposal_id = RecordIdMaterial::new("patch-proposal")
+            .part(&summary)
+            .part(&diff_digest.digest)
+            .parts(&touched_paths)
+            .id();
         Self {
-            proposal_id: display_only_unstable_id("patch-proposal"),
+            proposal_id,
             kind: ArtifactKindV1::PatchProposal,
-            summary: summary.into(),
-            diff_digest: DisplayDigestV1::for_text(&unified_diff),
+            summary,
+            diff_digest,
             unified_diff,
-            touched_paths: sorted_unique_strings(touched_paths),
+            touched_paths,
             mutates_files: false,
             reason_codes: vec!["proposal-only-no-file-mutation".into()],
             proposed_at: Utc::now(),
@@ -235,6 +289,39 @@ pub struct PatchApplyReportV1 {
     pub applied_at: DateTime<Utc>,
 }
 
+fn digest_map_parts(digests: &BTreeMap<String, DisplayDigestV1>) -> Vec<String> {
+    digests
+        .iter()
+        .map(|(path, digest)| format!("{path}\u{1f}{}", digest.digest))
+        .collect()
+}
+
+struct PatchApplyIdInput<'a> {
+    mode: &'a str,
+    sandbox_root: &'a str,
+    input_digest: &'a DisplayDigestV1,
+    touched_paths: &'a [String],
+    before_digests: &'a BTreeMap<String, DisplayDigestV1>,
+    after_digests: &'a BTreeMap<String, DisplayDigestV1>,
+    permit_grant_id: Option<&'a ArtifactId>,
+    permit_use_receipt_id: Option<&'a ArtifactId>,
+    outcome: &'a [&'a str],
+}
+
+fn patch_apply_receipt_id(input: PatchApplyIdInput<'_>) -> ArtifactId {
+    RecordIdMaterial::new("patch-apply")
+        .part(input.mode)
+        .part(input.sandbox_root)
+        .part(&input.input_digest.digest)
+        .parts(input.touched_paths)
+        .parts(digest_map_parts(input.before_digests))
+        .parts(digest_map_parts(input.after_digests))
+        .opt(input.permit_grant_id.map(ArtifactId::as_str))
+        .opt(input.permit_use_receipt_id.map(ArtifactId::as_str))
+        .parts(input.outcome)
+        .id()
+}
+
 impl PatchApplyReportV1 {
     pub fn new(
         sandbox_root: impl Into<String>,
@@ -245,16 +332,30 @@ impl PatchApplyReportV1 {
         permit_grant_id: Option<ArtifactId>,
         permit_use_receipt_id: Option<ArtifactId>,
     ) -> Self {
+        let sandbox_root = sandbox_root.into();
+        let input_digest = DisplayDigestV1::for_json_value(input);
+        let sorted_touched_paths = sorted_unique_strings(touched_paths.clone());
+        let receipt_id = patch_apply_receipt_id(PatchApplyIdInput {
+            mode: "applied",
+            sandbox_root: &sandbox_root,
+            input_digest: &input_digest,
+            touched_paths: &sorted_touched_paths,
+            before_digests: &before_digests,
+            after_digests: &after_digests,
+            permit_grant_id: permit_grant_id.as_ref(),
+            permit_use_receipt_id: permit_use_receipt_id.as_ref(),
+            outcome: &["patch-applied-with-explicit-permit"],
+        });
         Self {
-            receipt_id: display_only_unstable_id("patch-apply"),
+            receipt_id,
             kind: ArtifactKindV1::PatchApply,
             tool_id: "aidens:patch-apply:1".into(),
-            sandbox_root: sandbox_root.into(),
+            sandbox_root,
             proposal_id: None,
             permit_grant_id,
             permit_use_receipt_id,
-            touched_paths: sorted_unique_strings(touched_paths.clone()),
-            input_digest: DisplayDigestV1::for_json_value(input),
+            touched_paths: sorted_touched_paths,
+            input_digest,
             before_digests,
             after_digests,
             applied: true,
@@ -280,16 +381,30 @@ impl PatchApplyReportV1 {
         permit_grant_id: Option<ArtifactId>,
         permit_use_receipt_id: Option<ArtifactId>,
     ) -> Self {
+        let sandbox_root = sandbox_root.into();
+        let input_digest = DisplayDigestV1::for_json_value(input);
+        let sorted_touched_paths = sorted_unique_strings(touched_paths.clone());
+        let receipt_id = patch_apply_receipt_id(PatchApplyIdInput {
+            mode: "checked",
+            sandbox_root: &sandbox_root,
+            input_digest: &input_digest,
+            touched_paths: &sorted_touched_paths,
+            before_digests: &before_digests,
+            after_digests: &after_digests,
+            permit_grant_id: permit_grant_id.as_ref(),
+            permit_use_receipt_id: permit_use_receipt_id.as_ref(),
+            outcome: &["patch-validated-without-application"],
+        });
         Self {
-            receipt_id: display_only_unstable_id("patch-apply"),
+            receipt_id,
             kind: ArtifactKindV1::PatchApply,
             tool_id: "aidens:patch-apply:1".into(),
-            sandbox_root: sandbox_root.into(),
+            sandbox_root,
             proposal_id: None,
             permit_grant_id,
             permit_use_receipt_id,
-            touched_paths: sorted_unique_strings(touched_paths.clone()),
-            input_digest: DisplayDigestV1::for_json_value(input),
+            touched_paths: sorted_touched_paths,
+            input_digest,
             before_digests,
             after_digests,
             applied: false,
@@ -330,28 +445,44 @@ impl PatchApplyReportV1 {
         permit_grant_id: Option<ArtifactId>,
         permit_use_receipt_id: Option<ArtifactId>,
     ) -> Self {
+        let sandbox_root = sandbox_root.into();
+        let input_digest = DisplayDigestV1::for_json_value(input);
+        let sorted_touched_paths = sorted_unique_strings(touched_paths.clone());
+        let reason = reason.into();
+        let failure_kind = failure_kind.into();
+        let receipt_id = patch_apply_receipt_id(PatchApplyIdInput {
+            mode: "denied",
+            sandbox_root: &sandbox_root,
+            input_digest: &input_digest,
+            touched_paths: &sorted_touched_paths,
+            before_digests: &BTreeMap::new(),
+            after_digests: &BTreeMap::new(),
+            permit_grant_id: permit_grant_id.as_ref(),
+            permit_use_receipt_id: permit_use_receipt_id.as_ref(),
+            outcome: &[&failure_kind, &reason],
+        });
         Self {
-            receipt_id: display_only_unstable_id("patch-apply"),
+            receipt_id,
             kind: ArtifactKindV1::PatchApply,
             tool_id: "aidens:patch-apply:1".into(),
-            sandbox_root: sandbox_root.into(),
+            sandbox_root,
             proposal_id: None,
             permit_grant_id,
             permit_use_receipt_id,
-            touched_paths: sorted_unique_strings(touched_paths.clone()),
-            input_digest: DisplayDigestV1::for_json_value(input),
+            touched_paths: sorted_touched_paths,
+            input_digest,
             before_digests: BTreeMap::new(),
             after_digests: BTreeMap::new(),
             applied: false,
             changed_files: sorted_unique_strings(touched_paths),
             dry_run_checked: true,
             semantic_status: "failed_exact_check".into(),
-            failure_kind: Some(failure_kind.into()),
+            failure_kind: Some(failure_kind),
             rollback_advice: vec![
                 "No files were written by this failed-closed patch attempt.".into(),
                 "Regenerate a single-file unified diff with unique removal context before retrying.".into(),
             ],
-            reason_codes: vec![reason.into()],
+            reason_codes: vec![reason],
             applied_at: Utc::now(),
         }
     }
@@ -391,18 +522,31 @@ impl CommandRunReportV1 {
         stderr: &str,
     ) -> Self {
         let succeeded = exit_code == Some(0);
+        let sandbox_root = sandbox_root.into();
+        let stdout_digest = DisplayDigestV1::for_text(stdout);
+        let stderr_digest = DisplayDigestV1::for_text(stderr);
+        let receipt_id = RecordIdMaterial::new("command-run")
+            .part("completed")
+            .part(&sandbox_root)
+            .parts(&command)
+            .opt(permit_grant_id.as_ref().map(ArtifactId::as_str))
+            .opt(permit_use_receipt_id.as_ref().map(ArtifactId::as_str))
+            .debug(&exit_code)
+            .part(&stdout_digest.digest)
+            .part(&stderr_digest.digest)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("command-run"),
+            receipt_id,
             kind: ArtifactKindV1::CommandRun,
             tool_id: "aidens:run-checks:1".into(),
-            sandbox_root: sandbox_root.into(),
+            sandbox_root,
             command,
             permit_grant_id,
             permit_use_receipt_id,
             allowed_by_policy: true,
             exit_code,
-            stdout_digest: DisplayDigestV1::for_text(stdout),
-            stderr_digest: DisplayDigestV1::for_text(stderr),
+            stdout_digest,
+            stderr_digest,
             stdout_bytes: stdout.len(),
             stderr_bytes: stderr.len(),
             timed_out: false,
@@ -423,11 +567,19 @@ impl CommandRunReportV1 {
         reason: impl Into<String>,
     ) -> Self {
         let now = Utc::now();
+        let sandbox_root = sandbox_root.into();
+        let reason = reason.into();
+        let receipt_id = RecordIdMaterial::new("command-run")
+            .part("blocked")
+            .part(&sandbox_root)
+            .parts(&command)
+            .part(&reason)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("command-run"),
+            receipt_id,
             kind: ArtifactKindV1::CommandRun,
             tool_id: "aidens:run-checks:1".into(),
-            sandbox_root: sandbox_root.into(),
+            sandbox_root,
             command,
             permit_grant_id: None,
             permit_use_receipt_id: None,
@@ -439,7 +591,7 @@ impl CommandRunReportV1 {
             stderr_bytes: 0,
             timed_out: false,
             succeeded: false,
-            reason_codes: vec![reason.into()],
+            reason_codes: vec![reason],
             started_at: now,
             completed_at: now,
         }
@@ -465,10 +617,15 @@ pub struct SandboxCapabilityTruthV1 {
 
 impl SandboxCapabilityTruthV1 {
     pub fn coding_default(sandbox_root: impl Into<String>) -> Self {
+        let sandbox_root = sandbox_root.into();
+        let truth_id = RecordIdMaterial::new("sandbox-truth")
+            .part("coding-default")
+            .part(&sandbox_root)
+            .id();
         Self {
-            truth_id: display_only_unstable_id("sandbox-truth"),
+            truth_id,
             kind: ArtifactKindV1::SandboxTruth,
-            sandbox_root: sandbox_root.into(),
+            sandbox_root,
             denied_prefixes: vec![
                 ".ssh".into(),
                 ".gnupg".into(),
@@ -523,15 +680,28 @@ pub struct CodexPacketInputV1 {
 
 impl CodexPacketV1 {
     pub fn new(input: CodexPacketInputV1) -> Self {
+        let source_map = sorted_unique_strings(input.source_map);
+        let changed_files = sorted_unique_strings(input.changed_files);
+        let packet_id = RecordIdMaterial::new("codex-packet")
+            .part(&input.current_pass)
+            .part(&input.next_pass)
+            .part(&input.issue)
+            .parts(&source_map)
+            .parts(&changed_files)
+            .ids(input.commands_run.iter().map(|command| &command.receipt_id))
+            .ids(&input.receipt_ids)
+            .parts(&input.blockers)
+            .parts(&input.notes)
+            .id();
         Self {
-            packet_id: display_only_unstable_id("codex-packet"),
+            packet_id,
             kind: ArtifactKindV1::CodexPacket,
             current_pass: input.current_pass,
             next_pass: input.next_pass,
             source_basis: "SOURCE_BASIS.md".into(),
             issue: input.issue,
-            source_map: sorted_unique_strings(input.source_map),
-            changed_files: sorted_unique_strings(input.changed_files),
+            source_map,
+            changed_files,
             commands_run: input.commands_run,
             receipt_ids: input.receipt_ids,
             blockers: input.blockers,

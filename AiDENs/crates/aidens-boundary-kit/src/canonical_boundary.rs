@@ -6,16 +6,26 @@
 //! `aidens-contracts` types.
 
 use aidens_contracts::{
-    display_only_unstable_id, ArtifactId, ArtifactKindV1, BoundaryCompileOutcomeV1,
+    unset_record_id, ArtifactId, ArtifactKindV1, BoundaryCompileOutcomeV1,
     BoundaryCompileRequestV1, CanonicalBackpointerV1, DisplayDigestV1, DuplicateKeyFindingV1,
-    JsonBoundaryRepairDisplayReportV1,
+    JsonBoundaryRepairDisplayReportV1, RecordIdMaterial,
 };
 use boundary_compiler_core as bcc;
 
-/// Convert a bcc `DigestHex` (plain SHA-256 hex string) into the canonical
-/// `DisplayDigestV1` used by `aidens-contracts` receipts.
-fn digest_to_display(opt: Option<String>) -> Option<DisplayDigestV1> {
-    opt.map(DisplayDigestV1::from_hex)
+/// Canonicalization label for digests the boundary compiler produces.
+const BOUNDARY_COMPILER_CANONICALIZATION: &str = "boundary-compiler-stable-sorted-json";
+
+/// Convert a bcc `ContentDigest` (the stack's BLAKE3 content digest) into the
+/// display-only `DisplayDigestV1` used by `aidens-contracts` receipts.
+fn digest_to_display(opt: Option<bcc::ContentDigest>) -> Option<DisplayDigestV1> {
+    opt.map(to_display_digest)
+}
+
+fn to_display_digest(digest: bcc::ContentDigest) -> DisplayDigestV1 {
+    DisplayDigestV1::from_stack_content_digest_for_display(
+        digest,
+        BOUNDARY_COMPILER_CANONICALIZATION,
+    )
 }
 
 /// Build a bcc profile from a canonical request.
@@ -55,28 +65,30 @@ fn result_to_outcome(
         .errors
         .iter()
         .filter(|e| matches!(e.kind, bcc::BoundaryErrorKind::DuplicateKey))
-        .map(|e| {
+        .enumerate()
+        .map(|(index, e)| {
             DuplicateKeyFindingV1::new(
                 e.path.clone().unwrap_or_default(),
                 e.message.clone(),
                 None,
                 None,
             )
+            .with_occurrence_index(index)
         })
         .collect();
 
     let repair_receipt = result
         .repair_receipt
         .map(|rr| JsonBoundaryRepairDisplayReportV1 {
-            receipt_id: display_only_unstable_id("json-repair"),
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::BoundaryRepair,
             changed: true,
             repair_kind: rr.repair_operator,
             degraded: true,
-            before_raw_digest: Some(rr.before_digest.clone()),
-            after_raw_digest: Some(rr.after_digest.clone()),
-            before_display_digest: Some(DisplayDigestV1::from_hex(rr.before_digest)),
-            after_display_digest: Some(DisplayDigestV1::from_hex(rr.after_digest)),
+            before_raw_digest: Some(rr.before_digest.hex().to_string()),
+            after_raw_digest: Some(rr.after_digest.hex().to_string()),
+            before_display_digest: Some(to_display_digest(rr.before_digest)),
+            after_display_digest: Some(to_display_digest(rr.after_digest)),
             treatment_critical_fields: rr.changed_paths.clone(),
             treatment_integrity_warnings: Vec::new(),
             hard_failed: false,
@@ -88,10 +100,33 @@ fn result_to_outcome(
                 "BoundaryRepairRecord",
                 "canonical-boundary-repair-owner",
             )],
+        })
+        .map(|mut receipt| {
+            receipt.receipt_id = receipt.content_receipt_id();
+            receipt
         });
 
+    let outcome_id = RecordIdMaterial::new("boundary-compile-outcome")
+        .part("canonical-compile")
+        .part(request_id.as_str())
+        .debug(&accepted)
+        .debug(&degraded)
+        .opt(display_digest.as_ref().map(|digest| digest.digest.as_str()))
+        .ids(
+            duplicate_key_findings
+                .iter()
+                .map(|finding| &finding.finding_id),
+        )
+        .opt(
+            repair_receipt
+                .as_ref()
+                .map(|receipt| receipt.receipt_id.as_str()),
+        )
+        .parts(&reason_codes)
+        .id();
+
     BoundaryCompileOutcomeV1 {
-        outcome_id: display_only_unstable_id("boundary-compile-outcome"),
+        outcome_id,
         request_id,
         accepted,
         degraded,

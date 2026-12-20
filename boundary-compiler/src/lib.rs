@@ -44,6 +44,7 @@ pub use canonical_v2::{
 pub mod digest;
 pub mod error;
 pub mod profile;
+pub mod registry_v1;
 pub mod schema;
 
 pub use canonicalizer::{

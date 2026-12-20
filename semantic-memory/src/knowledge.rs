@@ -816,18 +816,31 @@ pub fn list_facts_with_view(
         }
         _ => None,
     };
+    // Ambiguous visibility fails closed for the affected namespace. For
+    // historical reads, use the graph cutoff rather than today's head.
     let inconsistent: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM (
-             SELECT target FROM graph_edges
-             WHERE is_invalidated = 0
-               AND COALESCE(
-                   json_extract(edge_type, '$.relation'),
-                   json_extract(edge_type, '$.entity.relation')
-               ) IN ('supersedes', 'redacts')
-               AND (?1 IS NULL OR COALESCE(recorded_time, recorded_at) <= ?1)
-             GROUP BY target HAVING COUNT(DISTINCT source) > 1
+        "SELECT EXISTS (
+             SELECT ge.target
+             FROM graph_edges ge
+             JOIN facts target_fact ON ge.target = 'fact:' || target_fact.id
+             WHERE target_fact.namespace = ?1
+               AND ge.is_invalidated = 0
+               AND COALESCE(json_extract(ge.edge_type, '$.relation'),
+                            json_extract(ge.edge_type, '$.entity.relation')) IN ('supersedes', 'redacts')
+               AND (?2 IS NULL OR COALESCE(ge.recorded_time, ge.recorded_at) <= ?2)
+             GROUP BY ge.target HAVING COUNT(DISTINCT ge.source) > 1
+         ) OR EXISTS (
+             SELECT av.lineage_id
+             FROM authority_versions av
+             JOIN facts version_fact ON version_fact.id = av.fact_id
+             LEFT JOIN authority_lineages al ON al.lineage_id = av.lineage_id
+             WHERE version_fact.namespace = ?1 AND ?2 IS NULL
+             GROUP BY av.lineage_id
+             HAVING SUM(CASE WHEN av.is_active = 1 THEN 1 ELSE 0 END) != 1
+                OR COALESCE(MAX(CASE WHEN av.is_active = 1 THEN av.fact_id END), '')
+                   != COALESCE(MAX(al.active_head_id), '')
          )",
-        params![cutoff.as_deref()],
+        params![namespace, cutoff.as_deref()],
         |row| row.get(0),
     )?;
     if inconsistent != 0 {
