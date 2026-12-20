@@ -21,8 +21,12 @@ pub struct OracleSliceSelectionPolicy {
     pub max_exact_nodes: usize,
 }
 
+// Frozen compatibility shape for the original OracleAssessment wire schema.
+// This is only for legacy schema generation and decoding; current producers
+// use OracleAssessment and never synthesize the old support fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct OracleAssessment {
+#[schemars(title = "OracleAssessment")]
+pub struct OracleAssessmentV1 {
     pub slice_id: OracleSliceId,
     pub mode: OracleMode,
     pub supported: bool,
@@ -31,13 +35,42 @@ pub struct OracleAssessment {
     pub selection_policy: OracleSliceSelectionPolicy,
 }
 
+/// Slice-assessment metadata. `eligible_for_bounded_assessment` says the
+/// selected slice fits the bounded envelope and has no compile degradation.
+/// `supported` stays unevaluated until an actual support evaluator runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(title = "OracleAssessmentV2")]
+pub struct OracleAssessment {
+    pub slice_id: OracleSliceId,
+    pub mode: OracleMode,
+    /// `Some(true/false)` only after a support evaluator has run; `None` means
+    /// support was not evaluated on this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported: Option<bool>,
+    /// Whether the selected slice qualifies for the bounded assessment path.
+    #[serde(default)]
+    pub eligible_for_bounded_assessment: bool,
+    /// `None` until a constraint evaluator actually checks satisfaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub satisfied_constraint_count: Option<usize>,
+    pub selected_region_ids: Vec<RegionId>,
+    pub selection_policy: OracleSliceSelectionPolicy,
+}
+
+/// Local parity result for recomputed beliefs over the selected node focus.
+/// This certifies equality between the two in-process execution paths only; it
+/// is not evidence of real-world truth or general oracle correctness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OracleParityCertificate {
     pub slice_id: OracleSliceId,
     pub region_ids: Vec<RegionId>,
+    /// Exact equality of the two in-process outputs over the reported focus.
     pub parity_match: bool,
 }
 
+/// Bounded delta-vs-baseline comparison metadata. `parity_match` is equality
+/// on the reported recomputed focus, not a proof about uncomputed nodes or
+/// external system behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DeltaParityAssessment {
     pub changed_node_ids: Vec<String>,
@@ -69,18 +102,33 @@ pub enum RefutationMode {
     MinimalPerturbation,
 }
 
+/// Result of a bounded structural hyperedge-membership perturbation search.
+/// A `FlipWitness` changes this local predicate only; `NoFlipFound` means only
+/// that no witness was found within the reported finite search budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum OracleRefutationOutcome {
-    FlipWitness { removed_node_ids: Vec<String> },
-    NoFlipFound { searched_budget: usize },
-    NotApplicable { reason: String },
+    /// A finite set of removed nodes changed the local structural predicate.
+    FlipWitness {
+        removed_node_ids: Vec<String>,
+    },
+    /// No witness was found within the reported finite search budget.
+    NoFlipFound {
+        searched_budget: usize,
+    },
+    NotApplicable {
+        reason: String,
+    },
 }
 
+/// Bounded structural refutation metadata. `baseline_supported` refers to the
+/// local hyperedge-membership predicate used by this search, not semantic or
+/// real-world support.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OracleRefutationResult {
     pub mode: RefutationMode,
     pub target_node_id: String,
+    /// Whether the local hyperedge-membership predicate holds before search.
     pub baseline_supported: bool,
     pub searched_budget: usize,
     pub outcome: OracleRefutationOutcome,
@@ -89,8 +137,14 @@ pub struct OracleRefutationResult {
 const MAX_REMOVAL_SET_SIZE: usize = 4;
 const MAX_REMOVAL_COMBINATION_BUDGET: usize = 256;
 
-/// Returns an exact bounded-oracle assessment when the compiled graph supports one.
+/// Returns an exact bounded-oracle assessment when a candidate slice exists.
+///
+/// `supported` remains unevaluated (`None`) until a support evaluator runs.
+/// `eligible_for_bounded_assessment` records whether the slice is non-empty,
+/// within the exact bound, and free of compile degradation. No constraint
+/// satisfaction is evaluated on this path, so the count remains unevaluated.
 pub fn evaluate_exact_bounded(compiled: &CompileOutput) -> Option<OracleAssessment> {
+    const MAX_EXACT_NODES: usize = 8;
     let slice = compiled.oracle_candidates.first()?;
     let selected_region_ids = compiled
         .regions
@@ -103,21 +157,27 @@ pub fn evaluate_exact_bounded(compiled: &CompileOutput) -> Option<OracleAssessme
         })
         .map(|region| region.region_id.clone())
         .collect::<Vec<_>>();
+    let within_bound = !slice.node_ids.is_empty() && slice.node_ids.len() <= MAX_EXACT_NODES;
+    let eligible_for_bounded_assessment = within_bound && compiled.degradations.is_empty();
     Some(OracleAssessment {
         slice_id: slice.oracle_slice_id.clone(),
         mode: OracleMode::ExactBounded,
-        supported: compiled.degradations.is_empty() && compiled.nodes.len() <= 8,
-        satisfied_constraint_count: compiled.constraints.len(),
+        supported: None,
+        eligible_for_bounded_assessment,
+        satisfied_constraint_count: None,
         selected_region_ids,
         selection_policy: OracleSliceSelectionPolicy {
             policy_name: "bounded_region_exact_first".into(),
             prefers_bounded_regions: true,
-            max_exact_nodes: 8,
+            max_exact_nodes: MAX_EXACT_NODES,
         },
     })
 }
 
 /// Returns the conservative fallback oracle assessment for a compiled graph.
+///
+/// A fallback is not evaluated for support and is not eligible for the bounded
+/// assessment path. Support and constraint satisfaction remain unevaluated.
 pub fn evaluate_conservative(compiled: &CompileOutput) -> OracleAssessment {
     let slice_id = compiled
         .oracle_candidates
@@ -127,8 +187,9 @@ pub fn evaluate_conservative(compiled: &CompileOutput) -> OracleAssessment {
     OracleAssessment {
         slice_id,
         mode: OracleMode::ConservativeFallback,
-        supported: true,
-        satisfied_constraint_count: compiled.constraints.len(),
+        supported: None,
+        eligible_for_bounded_assessment: false,
+        satisfied_constraint_count: None,
         selected_region_ids: compiled
             .regions
             .iter()
@@ -142,7 +203,9 @@ pub fn evaluate_conservative(compiled: &CompileOutput) -> OracleAssessment {
     }
 }
 
-/// Compares delta recomputation against a full bounded rerun over the affected focus set.
+/// Compares delta recomputation against a full message-passing baseline over
+/// the affected focus set. This is an in-process parity check, not a claim of
+/// correctness against an external or ground-truth oracle.
 pub fn evaluate_delta_parity(
     compiled: &CompileOutput,
     changed_node_ids: &[String],
@@ -235,7 +298,9 @@ pub fn evaluate_temporal_replay(
     })
 }
 
-/// Searches for a causal refutation witness that flips support for the target node.
+/// Searches for a bounded structural hyperedge-membership witness that flips
+/// the target node's local support predicate. This is a diagnostic heuristic,
+/// not a causal or semantic proof.
 pub fn evaluate_causal_refuter(
     compiled: &CompileOutput,
     target_node_id: &str,
@@ -249,7 +314,9 @@ pub fn evaluate_causal_refuter(
     )
 }
 
-/// Searches for the smallest perturbation witness that flips support for the target node.
+/// Searches for the smallest bounded structural hyperedge-membership
+/// perturbation that flips the target's local support predicate. The witness
+/// does not establish causal or semantic support.
 pub fn minimal_perturbation_witness(
     compiled: &CompileOutput,
     target_node_id: &str,
@@ -263,7 +330,8 @@ pub fn minimal_perturbation_witness(
     )
 }
 
-/// Evaluates the minimal-perturbation refuter mode for a target node.
+/// Runs the bounded structural perturbation diagnostic for a target node.
+/// This does not evaluate causal or semantic support.
 pub fn evaluate_minimal_perturbation(
     compiled: &CompileOutput,
     target_node_id: &str,
@@ -371,6 +439,9 @@ fn parsed_utc_timestamp(value: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(value).ok()
 }
 
+/// Local structural predicate used by the bounded refuter: a target is
+/// considered supported when it shares a hyperedge with a non-nuisance peer.
+/// It is not a semantic or causal support evaluator.
 fn node_is_supported(compiled: &CompileOutput, target_node_id: &str, removed: &[String]) -> bool {
     compiled.hyperedges.iter().any(|edge| {
         if !edge
@@ -794,16 +865,65 @@ mod tests {
     }
 
     #[test]
-    fn exact_bounded_path_exists_for_small_supported_slice() {
+    fn conservative_fallback_is_never_reported_as_supported() {
+        let compiled = compiled_fixture();
+        let conservative = evaluate_conservative(&compiled);
+        assert_eq!(
+            conservative.supported, None,
+            "fallback support is unevaluated"
+        );
+        assert!(!conservative.eligible_for_bounded_assessment);
+    }
+
+    #[test]
+    fn unevaluated_constraints_are_never_reported_satisfied() {
+        let mut compiled = compiled_fixture();
+        let exact_before = evaluate_exact_bounded(&compiled).expect("slice");
+        assert_eq!(exact_before.satisfied_constraint_count, None);
+        // Adding constraints still cannot increase the satisfied count: no
+        // constraint evaluator runs on this assessment path.
+        compiled
+            .constraints
+            .push(recursive_kernel_core::ConstraintUnit {
+                constraint_id: stack_ids::ConstraintId::new("constraint:outside"),
+                kind: "outside".into(),
+                variable_ids: vec!["outside:var".into()],
+                operator_id: compiled.constraints[0].operator_id.clone(),
+            });
+        let exact_after = evaluate_exact_bounded(&compiled).expect("slice");
+        assert_eq!(exact_after.satisfied_constraint_count, None);
+    }
+
+    #[test]
+    fn exact_bounded_is_unsupported_when_slice_exceeds_bound() {
+        let mut compiled = compiled_fixture();
+        // The bound is inclusive: exactly eight selected nodes are eligible,
+        // while a ninth node must make the slice ineligible.
+        compiled.oracle_candidates[0].node_ids =
+            (0..8).map(|i| format!("slice-node-{i}")).collect();
+        let at_bound = evaluate_exact_bounded(&compiled).expect("slice");
+        assert_eq!(at_bound.supported, None);
+        assert!(at_bound.eligible_for_bounded_assessment);
+        assert_eq!(at_bound.satisfied_constraint_count, None);
+
+        compiled.oracle_candidates[0]
+            .node_ids
+            .push("slice-node-8".into());
+        let over_bound = evaluate_exact_bounded(&compiled).expect("slice");
+        assert_eq!(over_bound.supported, None);
+        assert!(!over_bound.eligible_for_bounded_assessment);
+        assert_eq!(over_bound.satisfied_constraint_count, None);
+    }
+
+    #[test]
+    fn exact_bounded_path_is_eligible_for_small_clean_slice() {
         let compiled = compiled_fixture();
         let exact = evaluate_exact_bounded(&compiled).expect("expected exact oracle slice");
         let conservative = evaluate_conservative(&compiled);
 
-        assert!(exact.supported);
-        assert_eq!(
-            exact.satisfied_constraint_count,
-            conservative.satisfied_constraint_count
-        );
+        assert_eq!(exact.supported, None);
+        assert!(exact.eligible_for_bounded_assessment);
+        assert_eq!(exact.satisfied_constraint_count, None);
         assert!(!compiled.oracle_candidates[0]
             .node_ids
             .iter()
@@ -811,6 +931,27 @@ mod tests {
         assert!(exact.selection_policy.prefers_bounded_regions);
         assert!(!exact.selected_region_ids.is_empty());
         assert_eq!(exact.selected_region_ids, conservative.selected_region_ids);
+    }
+
+    #[test]
+    fn exact_assessment_eligibility_requires_clean_nonempty_bounded_slice() {
+        let mut compiled = compiled_fixture();
+        let exact = evaluate_exact_bounded(&compiled).expect("candidate slice");
+        assert!(exact.eligible_for_bounded_assessment);
+        assert_eq!(exact.supported, None);
+
+        compiled
+            .degradations
+            .push(constraint_compiler::ConstraintDegradation::ThinExport);
+        let degraded = evaluate_exact_bounded(&compiled).expect("candidate slice");
+        assert!(!degraded.eligible_for_bounded_assessment);
+        assert_eq!(degraded.supported, None);
+
+        compiled.degradations.clear();
+        compiled.oracle_candidates[0].node_ids.clear();
+        let empty = evaluate_exact_bounded(&compiled).expect("candidate slice");
+        assert!(!empty.eligible_for_bounded_assessment);
+        assert_eq!(empty.supported, None);
     }
 
     #[test]

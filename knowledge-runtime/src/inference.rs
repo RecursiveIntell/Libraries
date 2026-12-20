@@ -15,9 +15,11 @@ use schemars::JsonSchema;
 use semantic_memory::ProjectionImportLogEntry;
 use serde::{Deserialize, Serialize};
 
+/// Frozen compatibility representation for the V1 inference-advisory wire
+/// schema. New runtime output uses `InferenceAdvisory` / V2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(title = "InferenceAdvisoryV1")]
-pub struct InferenceAdvisory {
+pub struct InferenceAdvisoryV1 {
     pub batch_id: String,
     pub source_envelope_id: String,
     pub graph_hash: String,
@@ -33,9 +35,11 @@ pub struct InferenceAdvisory {
     pub degraded_reason: Option<String>,
 }
 
+/// Frozen compatibility representation for the V1 inference-explanation wire
+/// schema. New runtime output uses `InferenceExplanation` / V2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(title = "InferenceExplanationV1")]
-pub struct InferenceExplanation {
+pub struct InferenceExplanationV1 {
     pub batch_id: String,
     pub source_envelope_id: String,
     pub graph_hash: String,
@@ -56,6 +60,64 @@ pub struct InferenceExplanation {
     pub minimal_perturbation_outcome: String,
     pub oracle_mode: String,
     pub oracle_supported: bool,
+    pub advisory_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(title = "InferenceAdvisoryV2")]
+pub struct InferenceAdvisory {
+    pub batch_id: String,
+    pub source_envelope_id: String,
+    pub graph_hash: String,
+    pub execution_mode: String,
+    pub iteration_count: u32,
+    pub message_count: usize,
+    pub degradation_markers: Vec<String>,
+    pub oracle_mode: String,
+    /// `None` means no oracle support evaluator has run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_supported: Option<bool>,
+    /// Slice-only eligibility; this is not evidence of support or satisfaction.
+    #[serde(default)]
+    pub oracle_assessment_eligible: bool,
+    /// `None` until a constraint evaluator actually evaluates satisfaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub satisfied_constraint_count: Option<usize>,
+    pub advisory_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(title = "InferenceExplanationV2")]
+pub struct InferenceExplanation {
+    pub batch_id: String,
+    pub source_envelope_id: String,
+    pub graph_hash: String,
+    pub execution_mode: String,
+    pub stop_reason: String,
+    pub stage_kinds: Vec<String>,
+    pub degradation_markers: Vec<String>,
+    pub witness_count: usize,
+    pub witness_node_ids: Vec<String>,
+    pub certificate_count: usize,
+    pub certificate_node_ids: Vec<String>,
+    pub residual_count: usize,
+    pub residual_micros: Vec<u64>,
+    pub syndrome_signatures: Vec<String>,
+    pub calibration_caveats: Vec<String>,
+    pub refutation_outcome: String,
+    pub causal_refutation_outcome: String,
+    pub minimal_perturbation_outcome: String,
+    pub oracle_mode: String,
+    /// `None` means no oracle support evaluator has run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_supported: Option<bool>,
+    /// Slice-only eligibility; this is not evidence of support or satisfaction.
+    #[serde(default)]
+    pub oracle_assessment_eligible: bool,
     pub advisory_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
@@ -214,6 +276,7 @@ impl KnowledgeRuntime {
                 .collect(),
             oracle_mode: oracle_mode_name(&context.oracle).to_string(),
             oracle_supported: context.oracle.supported,
+            oracle_assessment_eligible: context.oracle.eligible_for_bounded_assessment,
             satisfied_constraint_count: context.oracle.satisfied_constraint_count,
             advisory_only: context.scheduled.execution.advisory_only,
             degraded_reason: context.scheduled.degraded_reason.clone(),
@@ -306,6 +369,7 @@ impl KnowledgeRuntime {
             .to_string(),
             oracle_mode: oracle_mode_name(&context.oracle).to_string(),
             oracle_supported: context.oracle.supported,
+            oracle_assessment_eligible: context.oracle.eligible_for_bounded_assessment,
             advisory_only: context.scheduled.execution.advisory_only,
             degraded_reason: context.scheduled.degraded_reason.clone(),
         }))
@@ -321,7 +385,7 @@ impl KnowledgeRuntime {
             return Ok(None);
         };
         let mut reasons = Vec::new();
-        if !context.oracle.supported {
+        if context.oracle.supported != Some(true) {
             reasons.push("oracle_not_supported".to_string());
         }
         if !context.compiled.degradations.is_empty() {

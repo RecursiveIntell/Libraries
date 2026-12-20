@@ -130,7 +130,7 @@ impl OracleExecution {
     pub fn outcome_summary(&self) -> Option<String> {
         if let Some(assessment) = &self.assessment {
             return Some(format!(
-                "oracle mode {:?} supported={} satisfied_constraints={}",
+                "oracle mode {:?} supported={:?} satisfied_constraints={:?}",
                 assessment.mode, assessment.supported, assessment.satisfied_constraint_count
             ));
         }
@@ -278,8 +278,8 @@ async fn execute_oracle_plan(
         PlanKind::OracleExactBounded { oracle_slice_id } => {
             let assessment =
                 evaluate_exact_bounded(compiled).ok_or(PilotError::ExecutionBindingMismatch)?;
-            // The oracle owner selects the supported slice. A caller-selected
-            // ID cannot silently relabel that result as a different slice.
+            // The oracle owner selects the assessment slice. A caller-selected
+            // ID cannot silently relabel the result as a different slice.
             if assessment.slice_id != *oracle_slice_id {
                 return Err(PilotError::ExecutionBindingMismatch);
             }

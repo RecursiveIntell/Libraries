@@ -401,7 +401,9 @@ mod tests {
         assert!(compiled.oracle_candidates.is_empty());
         assert!(evaluate_exact_bounded(&compiled).is_none());
         let conservative = evaluate_conservative(&compiled);
-        assert!(conservative.supported);
+        // A ThinExport fallback is not a proof: it must not report supported.
+        assert_eq!(conservative.supported, None);
+        assert_eq!(conservative.satisfied_constraint_count, None);
         assert_eq!(
             conservative.mode,
             kernel_oracles::OracleMode::ConservativeFallback
@@ -519,14 +521,17 @@ mod tests {
     }
 
     #[test]
-    fn cf_o1_oracle_parity_on_supported_slice() {
+    fn cf_o1_oracle_parity_on_eligible_slice() {
         let compiled = compile_fixture("cf-o1", &["claim-a", "claim-b"], false, false);
         let exact = evaluate_exact_bounded(&compiled).expect("exact oracle slice expected");
         let conservative = evaluate_conservative(&compiled);
-        assert_eq!(
-            exact.satisfied_constraint_count,
-            conservative.satisfied_constraint_count
-        );
+        // No support or constraint evaluator runs here, so neither path may
+        // claim support or a satisfied-constraint count.
+        assert_eq!(exact.supported, None);
+        assert!(exact.eligible_for_bounded_assessment);
+        assert_eq!(exact.satisfied_constraint_count, None);
+        assert_eq!(conservative.supported, None);
+        assert_eq!(conservative.satisfied_constraint_count, None);
     }
 
     #[test]

@@ -154,11 +154,10 @@ fn kernel_exact_small_slice() {
     let conservative = adapter.evaluate_conservative(&compiled);
 
     assert_eq!(exact.mode, OracleMode::ExactBounded);
-    assert!(exact.supported);
-    assert_eq!(
-        exact.satisfied_constraint_count,
-        conservative.satisfied_constraint_count
-    );
+    assert_eq!(exact.supported, None);
+    assert!(exact.eligible_for_bounded_assessment);
+    assert_eq!(exact.satisfied_constraint_count, None);
+    assert_eq!(conservative.satisfied_constraint_count, None);
     assert!(!exact.selected_region_ids.is_empty());
     assert!(
         adapter.conformance_gate_ids().contains(&"CF-O1"),

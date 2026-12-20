@@ -88,7 +88,7 @@ fn main() {
 
     if let Some(exact) = evaluate_exact_bounded(&compiled) {
         println!(
-            "ORACLE exact: supported={} constraints={} regions={}",
+            "ORACLE exact: supported={:?} constraints={:?} regions={}",
             exact.supported,
             exact.satisfied_constraint_count,
             exact.selected_region_ids.len()
@@ -96,7 +96,7 @@ fn main() {
     }
     let cons = evaluate_conservative(&compiled);
     println!(
-        "ORACLE conservative: supported={} regions={}",
+        "ORACLE conservative: supported={:?} regions={}",
         cons.supported,
         cons.selected_region_ids.len()
     );

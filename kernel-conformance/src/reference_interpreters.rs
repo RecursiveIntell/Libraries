@@ -95,7 +95,8 @@ pub fn interpret_bitemporal_replay(
 pub struct BoundedKernelSliceInterpretation {
     pub compiled: CompileOutput,
     pub scheduled: ScheduledExecution,
-    pub exact_supported: bool,
+    pub exact_supported: Option<bool>,
+    pub exact_assessment_eligible: bool,
 }
 
 /// Interprets a batch through compilation, oracle support, and scheduler selection.
@@ -105,12 +106,17 @@ pub fn interpret_bounded_kernel_slice(
     budget: &ExecutionBudget,
 ) -> BoundedKernelSliceInterpretation {
     let compiled = compile_batch(batch, policy);
-    let exact_supported = evaluate_exact_bounded(&compiled).is_some();
+    let exact = evaluate_exact_bounded(&compiled);
+    let exact_supported = exact.as_ref().and_then(|assessment| assessment.supported);
+    let exact_assessment_eligible = exact
+        .as_ref()
+        .is_some_and(|assessment| assessment.eligible_for_bounded_assessment);
     let scheduled = schedule_execution(&compiled, budget);
     BoundedKernelSliceInterpretation {
         compiled,
         scheduled,
         exact_supported,
+        exact_assessment_eligible,
     }
 }
 
@@ -273,8 +279,9 @@ pub fn interpret_generated_surface_governance(
 #[derive(Debug, Clone)]
 pub struct CausalWorkflowInterpretation {
     pub compiled: CompileOutput,
-    pub exact_supported: bool,
-    pub conservative_supported: bool,
+    pub exact_supported: Option<bool>,
+    pub exact_assessment_eligible: bool,
+    pub conservative_supported: Option<bool>,
     pub causal_refutation: OracleRefutationResult,
     pub minimal_perturbation: OracleRefutationResult,
 }
@@ -287,7 +294,11 @@ pub fn interpret_causal_workflow(
     search_budget: usize,
 ) -> CausalWorkflowInterpretation {
     let compiled = compile_batch(batch, policy);
-    let exact_supported = evaluate_exact_bounded(&compiled).is_some();
+    let exact = evaluate_exact_bounded(&compiled);
+    let exact_supported = exact.as_ref().and_then(|assessment| assessment.supported);
+    let exact_assessment_eligible = exact
+        .as_ref()
+        .is_some_and(|assessment| assessment.eligible_for_bounded_assessment);
     let conservative_supported = evaluate_conservative(&compiled).supported;
     let causal_refutation = evaluate_causal_refuter(&compiled, target_node_id, search_budget);
     let minimal_perturbation =
@@ -295,6 +306,7 @@ pub fn interpret_causal_workflow(
     CausalWorkflowInterpretation {
         compiled,
         exact_supported,
+        exact_assessment_eligible,
         conservative_supported,
         causal_refutation,
         minimal_perturbation,
@@ -478,6 +490,9 @@ mod tests {
         let a = interpret_bounded_kernel_slice(&batch, &policy, &ExecutionBudget::default());
         let b = interpret_bounded_kernel_slice(&batch, &policy, &ExecutionBudget::default());
         assert_eq!(a.compiled.graph_hash, b.compiled.graph_hash);
+        assert_eq!(a.exact_supported, None);
+        assert!(a.exact_assessment_eligible);
+        assert_eq!(a.exact_assessment_eligible, b.exact_assessment_eligible);
         assert_eq!(
             a.scheduled.execution.execution_mode,
             b.scheduled.execution.execution_mode
@@ -607,7 +622,8 @@ mod tests {
             include_hyperedges: true,
         };
         let interpretation = interpret_causal_workflow(&batch, &policy, "claim-v1", 1);
-        assert!(interpretation.conservative_supported);
+        // The advisory interpreter reports the fallback honestly: not supported.
+        assert_eq!(interpretation.conservative_supported, None);
         assert_eq!(interpretation.causal_refutation.target_node_id, "claim-v1");
     }
 }
