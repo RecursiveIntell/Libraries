@@ -30,7 +30,8 @@ Agent runtimes need a consistent vocabulary for questions such as:
 - `ControlPlane`: a trait for initialization, readiness checks, evaluation, enforcement, and shutdown.
 - `Subject`: a named agent/process identity with optional PID and cgroup path.
 - `Action` and `ActionType`: a typed description of a requested operation and resource.
-- `SecurityDecision`: a serializable decision containing subject, action, outcome, reason, timestamp, and mechanisms.
+- `SecurityDecision`: a serializable decision containing subject, action, outcome, reason, timestamp, and verified mechanisms (empty when no kernel backend is installed).
+- `WorkspacePolicyControlPlane` (`agent_guard::workspace_plane`): concrete policy decision plane over a typed `WorkspaceGuardPolicy`.
 - `SecurityMechanism`: typed references to BPF LSM, cgroup v2, Landlock, seccomp, and eBPF mechanisms.
 - `Error` / `Result`: explicit error categories for unavailable mechanisms, invalid configuration, initialization state, security operations, and MCP broker failures.
 
@@ -40,11 +41,12 @@ This crate currently provides the public API and data model described above. It 
 
 In particular:
 
-- The current `AgentGuard::initialize` implementation on Linux marks the instance initialized; its source contains a placeholder comment stating that Linux-specific setup would go there.
-- The current source does not contain a concrete `ControlPlane` implementation. `ControlPlane` is an integration trait.
-- The current source does not expose public methods on `AgentGuard` for evaluating or enforcing actions.
-- The source does not demonstrate loading BPF LSM, cgroup v2, Landlock, seccomp, or eBPF programs.
-- A `SecurityDecision` is a typed record; constructing one is not itself proof that a kernel mechanism enforced it.
+- `AgentGuard::initialize` on Linux only marks the readiness flag; it installs no kernel mechanism.
+- `WorkspacePolicyControlPlane` is a concrete `ControlPlane` **policy decision plane**: it evaluates symlink-safe path confinement inside an initialized workspace root, sensitive-path denial, allowlisted binaries, loopback-only networking, and default-deny privileged actions.
+- It does **not** install Landlock, seccomp, cgroup v2, BPF LSM or eBPF programs, and the decisions it issues carry an empty `mechanisms` list. No OS containment is claimed or provided by the crate.
+- `AgentGuard::evaluate_with` and `AgentGuard::enforce_with` expose policy evaluation/enforcement over an injected `ControlPlane`. `enforce` checks decision custody: the decision must be the exact record this plane issued, must be fresh (300 s TTL), and may be applied only once; fabricated, altered, stale or replayed decisions are rejected.
+- Path decisions reject symlink components. The check is performed at decision time and does not bind the opened object identity against a concurrent swap; callers must re-validate at open time.
+- A `SecurityDecision` is a typed authorization record; constructing one is not proof that a kernel mechanism enforced it.
 - No benchmark, compliance, isolation-strength, or production-readiness claim is made here.
 - The crate is Linux-only in intent. On non-Linux targets, `initialize` returns an `InvalidConfig` error stating that AgentGuard is only available on Linux. The manifest/source combination should be validated on each supported build target before relying on cross-compilation behavior.
 
@@ -235,9 +237,11 @@ These values are serializable with Serde because the receipt types derive `Seria
 |---|---|---|---|
 | `AgentGuard::new()` | Constructor | Creates an uninitialized guard | Does not install a kernel policy |
 | `AgentGuard::default()` | `Default` | Same initial state as `new()` | Starts uninitialized |
-| `AgentGuard::initialize()` | Method | Initializes the guard control-plane entry point | Linux currently sets an atomic flag; non-Linux returns `InvalidConfig` |
+| `AgentGuard::initialize()` | Method | Marks the guard ready | Sets a readiness flag; installs no kernel mechanism |
+| `AgentGuard::evaluate_with()` / `enforce_with()` | Methods | Evaluate (and enforce) an action through an injected plane | Policy decisions with custody/TTL/one-shot checks; no OS enforcement |
 | `AgentGuard::is_initialized()` | Method | Reads initialization state | Reports the crate's atomic state |
-| `ControlPlane` | Trait | Integration contract for initialize/evaluate/enforce/shutdown | No implementation is included in the current source |
+| `ControlPlane` | Trait | Integration contract for initialize/evaluate/enforce/shutdown | Implemented by `WorkspacePolicyControlPlane` |
+| `WorkspacePolicyControlPlane` | Struct | Concrete workspace policy decision plane | Symlink-safe path decisions; records no uninstalled mechanisms |
 | `Subject` | Struct | PID/name/cgroup identity | Fields are public and serializable |
 | `Action` | Struct | Action type/resource/metadata | Metadata is optional `serde_json::Value` |
 | `ActionType` | Enum | Eight supported action categories | See the action list above |
@@ -287,7 +291,7 @@ impl ControlPlane for LocalPolicy {
 }
 ```
 
-The example intentionally leaves policy evaluation and enforcement unimplemented: the current crate declares the trait but does not provide a concrete implementation. An integrating runtime should:
+The example intentionally leaves policy evaluation and enforcement unimplemented to illustrate the trait contract; the crate's own implementation is `WorkspacePolicyControlPlane`. An integrating runtime should:
 
 1. construct a subject from its process/agent context;
 2. describe the attempted operation as an `Action`;
@@ -338,7 +342,7 @@ Important edge cases grounded in the current implementation:
 - On non-Linux targets, `initialize` returns `Error::InvalidConfig("AgentGuard is only available on Linux")`.
 - The public API does not currently expose a reset method on `AgentGuard`.
 - `ControlPlane` methods are fallible, so integrations must propagate or classify failures.
-- `SecurityDecision::mechanisms` may be empty; the source does not require a mechanism entry.
+- `SecurityDecision::mechanisms` is empty for `WorkspacePolicyControlPlane` decisions because no kernel mechanism is installed; the source does not require a mechanism entry.
 - `Action::metadata` may be absent or any JSON value; callers should define and validate their own metadata contract.
 
 ## Verification
@@ -357,9 +361,9 @@ For a local verification receipt, record the command, target platform, Rust/Carg
 
 ## Status and roadmap
 
-### Current status: API/data-model foundation
+### Current status: policy decision plane (no OS enforcement)
 
-The current `0.1.0` source provides the public types, `AgentGuard` lifecycle flag, error taxonomy, and `ControlPlane` trait. The Linux `initialize` path is currently a placeholder control-plane state transition rather than a mechanism installer.
+The current `0.1.0` source provides the public types, `AgentGuard` lifecycle flag, error taxonomy, `ControlPlane` trait, and `WorkspacePolicyControlPlane`. Its Linux `initialize` path is a readiness transition, not a mechanism installer, and emitted decisions carry an empty mechanism list. Kernel enforcement remains roadmap work.
 
 ### Roadmap direction
 
