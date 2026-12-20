@@ -23,6 +23,8 @@ pub enum StoreError {
     Observation(#[from] stack_observation::ObservationError),
     #[error("unsupported activity store schema version {0}")]
     UnsupportedSchema(i64),
+    #[error("producer sequence {0} exceeds the SQLite INTEGER range")]
+    SequenceOutOfRange(u64),
 }
 
 /// Structured filter for normalized observation queries.
@@ -233,8 +235,10 @@ impl ActivityStore {
                 event.source_crate,
                 event.adapter_id,
                 serde_json::to_string(&event.provenance)?,
-                // rusqlite 0.41: u64 ToSql removed; bind via i64.
-                event.producer_sequence as i64,
+                // SQLite INTEGER is signed 64-bit. Refuse out-of-range sequences
+                // instead of wrapping them into a negative, reordered value.
+                i64::try_from(event.producer_sequence)
+                    .map_err(|_| StoreError::SequenceOutOfRange(event.producer_sequence))?,
                 serde_json::to_string(&event.kind)?,
                 serde_json::to_string(&event.status)?,
                 serde_json::to_string(&event.privacy.tier)?,
@@ -676,6 +680,23 @@ mod tests {
             .unwrap();
         let result = ActivityStore::open(&path);
         assert!(matches!(result, Err(StoreError::UnsupportedSchema(999))));
+    }
+
+    #[test]
+    fn producer_sequence_beyond_sqlite_integer_range_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ActivityStore::open(directory.path().join("activity.db")).unwrap();
+
+        let mut too_large = observation();
+        too_large.producer_sequence = u64::try_from(i64::MAX).unwrap() + 1;
+        assert!(matches!(
+            store.record_observation(&too_large),
+            Err(StoreError::SequenceOutOfRange(_))
+        ));
+
+        let mut largest_valid = observation();
+        largest_valid.producer_sequence = u64::try_from(i64::MAX).unwrap();
+        assert!(store.record_observation(&largest_valid).is_ok());
     }
 
     #[test]
