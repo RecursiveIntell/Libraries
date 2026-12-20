@@ -501,10 +501,18 @@ const SCHEMA_SPECS: &[SchemaSpec] = &[
     },
     SchemaSpec {
         name: "inference-advisory-v1.schema.json",
+        writer: write_schema::<knowledge_runtime::InferenceAdvisoryV1>,
+    },
+    SchemaSpec {
+        name: "inference-advisory-v2.schema.json",
         writer: write_schema::<knowledge_runtime::InferenceAdvisory>,
     },
     SchemaSpec {
         name: "inference-explanation-v1.schema.json",
+        writer: write_schema::<knowledge_runtime::InferenceExplanationV1>,
+    },
+    SchemaSpec {
+        name: "inference-explanation-v2.schema.json",
         writer: write_schema::<knowledge_runtime::InferenceExplanation>,
     },
     SchemaSpec {

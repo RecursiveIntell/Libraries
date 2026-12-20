@@ -112,7 +112,10 @@ pub mod views;
 pub use config::RuntimeConfig;
 pub use error::RuntimeError;
 pub use ids::{EntityId, ProjectionId, ProjectionKind, Scope, ScopeKey};
-pub use inference::{InferenceAdvisory, InferenceExplanation, RiskGateDecision};
+pub use inference::{
+    InferenceAdvisory, InferenceAdvisoryV1, InferenceExplanation, InferenceExplanationV1,
+    RiskGateDecision,
+};
 pub use runtime::{
     EntityCacheHandle, KnowledgeRuntime, ProjectedPromotionState, ProjectedVerificationLifecycle,
     ProjectedVerificationSummary,

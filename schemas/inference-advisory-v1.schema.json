@@ -1,5 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Frozen compatibility representation for the V1 inference-advisory wire schema. New runtime output uses `InferenceAdvisory` / V2.",
   "properties": {
     "advisory_only": {
       "type": "boolean"
@@ -35,29 +36,16 @@
       "minimum": 0.0,
       "type": "integer"
     },
-    "oracle_assessment_eligible": {
-      "default": false,
-      "description": "Slice-only eligibility; this is not evidence of support or satisfaction.",
-      "type": "boolean"
-    },
     "oracle_mode": {
       "type": "string"
     },
     "oracle_supported": {
-      "description": "`None` means no oracle support evaluator has run.",
-      "type": [
-        "boolean",
-        "null"
-      ]
+      "type": "boolean"
     },
     "satisfied_constraint_count": {
-      "description": "`None` until a constraint evaluator actually evaluates satisfaction.",
       "format": "uint",
       "minimum": 0.0,
-      "type": [
-        "integer",
-        "null"
-      ]
+      "type": "integer"
     },
     "source_envelope_id": {
       "type": "string"
@@ -72,6 +60,8 @@
     "iteration_count",
     "message_count",
     "oracle_mode",
+    "oracle_supported",
+    "satisfied_constraint_count",
     "source_envelope_id"
   ],
   "title": "InferenceAdvisoryV1",

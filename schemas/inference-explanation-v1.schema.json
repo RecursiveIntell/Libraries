@@ -1,5 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Frozen compatibility representation for the V1 inference-explanation wire schema. New runtime output uses `InferenceExplanation` / V2.",
   "properties": {
     "advisory_only": {
       "type": "boolean"
@@ -48,20 +49,11 @@
     "minimal_perturbation_outcome": {
       "type": "string"
     },
-    "oracle_assessment_eligible": {
-      "default": false,
-      "description": "Slice-only eligibility; this is not evidence of support or satisfaction.",
-      "type": "boolean"
-    },
     "oracle_mode": {
       "type": "string"
     },
     "oracle_supported": {
-      "description": "`None` means no oracle support evaluator has run.",
-      "type": [
-        "boolean",
-        "null"
-      ]
+      "type": "boolean"
     },
     "refutation_outcome": {
       "type": "string"
@@ -121,6 +113,7 @@
     "graph_hash",
     "minimal_perturbation_outcome",
     "oracle_mode",
+    "oracle_supported",
     "refutation_outcome",
     "residual_count",
     "residual_micros",
