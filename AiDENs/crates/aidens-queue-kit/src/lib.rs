@@ -1625,9 +1625,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // ---- G6: effect-outcome ledger, OutcomeUnknown quarantine, attempt cap ----
+    // ---- effect-outcome ledger, OutcomeUnknown quarantine, attempt cap ----
 
-    fn g6_job(ns: &DaemonNamespaceV1, key: &str, risk: CanonicalToolSideEffectClass) -> JobV1 {
+    fn effect_job(ns: &DaemonNamespaceV1, key: &str, risk: CanonicalToolSideEffectClass) -> JobV1 {
         JobV1::new(
             ns.namespace_id.clone(),
             key,
@@ -1640,14 +1640,14 @@ mod tests {
     }
 
     #[test]
-    fn g6_expired_lease_after_effect_start_is_outcome_unknown_and_never_releases() {
+    fn expired_lease_after_effect_start_is_outcome_unknown_and_never_releases() {
         let root = temp_root("g6-outcome-unknown");
         let ns = namespace(&root);
         let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
         let job = queue
-            .enqueue_job(g6_job(
+            .enqueue_job(effect_job(
                 &ns,
-                "g6:unknown",
+                "job:unknown",
                 CanonicalToolSideEffectClass::Write,
             ))
             .unwrap()
@@ -1680,14 +1680,14 @@ mod tests {
     }
 
     #[test]
-    fn g6_expired_lease_before_effect_start_releases_exactly_once() {
+    fn expired_lease_before_effect_start_releases_exactly_once() {
         let root = temp_root("g6-release-before-start");
         let ns = namespace(&root);
         let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
         queue
-            .enqueue_job(g6_job(
+            .enqueue_job(effect_job(
                 &ns,
-                "g6:before-start",
+                "job:before-start",
                 CanonicalToolSideEffectClass::ReadOnly,
             ))
             .unwrap();
@@ -1712,14 +1712,14 @@ mod tests {
     }
 
     #[test]
-    fn g6_attempt_cap_poisons_instead_of_leasing_again() {
+    fn attempt_cap_poisons_instead_of_leasing_again() {
         let root = temp_root("g6-attempt-cap");
         let ns = namespace(&root);
         let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
         let job = queue
-            .enqueue_job(g6_job(
+            .enqueue_job(effect_job(
                 &ns,
-                "g6:cap",
+                "job:cap",
                 CanonicalToolSideEffectClass::ReadOnly,
             ))
             .unwrap()
@@ -1747,14 +1747,14 @@ mod tests {
     }
 
     #[test]
-    fn g6_completion_after_effect_start_requires_recorded_success_outcome() {
+    fn completion_after_effect_start_requires_recorded_success_outcome() {
         let root = temp_root("g6-complete-needs-outcome");
         let ns = namespace(&root);
         let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
         queue
-            .enqueue_job(g6_job(
+            .enqueue_job(effect_job(
                 &ns,
-                "g6:complete",
+                "job:complete",
                 CanonicalToolSideEffectClass::ReadOnly,
             ))
             .unwrap();
@@ -1788,14 +1788,14 @@ mod tests {
     }
 
     #[test]
-    fn g6_failed_outcome_is_retrying_and_releasable_as_next_attempt() {
+    fn failed_outcome_is_retrying_and_releasable_as_next_attempt() {
         let root = temp_root("g6-failed-outcome");
         let ns = namespace(&root);
         let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
         let job = queue
-            .enqueue_job(g6_job(
+            .enqueue_job(effect_job(
                 &ns,
-                "g6:failed",
+                "job:failed",
                 CanonicalToolSideEffectClass::ReadOnly,
             ))
             .unwrap()
@@ -1831,14 +1831,14 @@ mod tests {
     }
 
     #[test]
-    fn g6_success_outcome_then_lease_expiry_completes_without_rerunning_effect() {
+    fn success_outcome_then_lease_expiry_completes_without_rerunning_effect() {
         let root = temp_root("g6-success-then-expiry");
         let ns = namespace(&root);
         let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
         let job = queue
-            .enqueue_job(g6_job(
+            .enqueue_job(effect_job(
                 &ns,
-                "g6:success-expiry",
+                "job:success-expiry",
                 CanonicalToolSideEffectClass::ReadOnly,
             ))
             .unwrap()
@@ -1874,14 +1874,14 @@ mod tests {
     }
 
     #[test]
-    fn g6_effect_cannot_start_under_expired_lease() {
+    fn effect_cannot_start_under_expired_lease() {
         let root = temp_root("g6-start-expired");
         let ns = namespace(&root);
         let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
         queue
-            .enqueue_job(g6_job(
+            .enqueue_job(effect_job(
                 &ns,
-                "g6:start-expired",
+                "job:start-expired",
                 CanonicalToolSideEffectClass::ReadOnly,
             ))
             .unwrap();
@@ -1902,23 +1902,23 @@ mod tests {
     }
 
     #[test]
-    fn g6_admission_refusal_skips_job_without_consuming_an_attempt() {
+    fn admission_refusal_skips_job_without_consuming_an_attempt() {
         let root = temp_root("g6-admission");
         let ns = namespace(&root);
         let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
         let write = queue
-            .enqueue_job(g6_job(
+            .enqueue_job(effect_job(
                 &ns,
-                "g6:admit-write",
+                "job:admit-write",
                 CanonicalToolSideEffectClass::Write,
             ))
             .unwrap()
             .job
             .unwrap();
         queue
-            .enqueue_job(g6_job(
+            .enqueue_job(effect_job(
                 &ns,
-                "g6:admit-read",
+                "job:admit-read",
                 CanonicalToolSideEffectClass::ReadOnly,
             ))
             .unwrap();

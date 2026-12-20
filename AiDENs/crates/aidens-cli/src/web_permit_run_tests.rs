@@ -1,4 +1,4 @@
-//! CLI-level witnesses for `aidens run --permit-json` (W-G4, D-G4).
+//! CLI-level witnesses for `aidens run --permit-json`.
 //!
 //! These drive the real `run_once_command` path with a MOCK web transport.
 //! No live Keenable call is made. The canary is generated at test time.
@@ -148,7 +148,7 @@ fn run_with_exact_scope_permit_makes_one_request_and_marks_output() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let canary = format!("CANARY-W-G4-{nanos}");
+    let canary = format!("CANARY-WEB-{nanos}");
     let root = temp_root();
     std::fs::create_dir_all(&root).unwrap();
     let config = research_config(&root, &root);
@@ -237,7 +237,7 @@ fn permit_approve_grants_a_bounded_default_expiry() {
     assert_eq!(
         expires_at - grant.granted_at,
         chrono::Duration::minutes(15),
-        "default TTL is 15 minutes (D-G4)"
+        "default TTL is 15 minutes"
     );
 }
 

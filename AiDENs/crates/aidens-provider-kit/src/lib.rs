@@ -1856,7 +1856,7 @@ mod tests {
         assert_eq!(response.text, "configured");
     }
 
-    // ---- G2: native Ollama tool calling (RED-first witnesses) ----
+    // ---- native Ollama tool calling (RED-first witnesses) ----
 
     fn test_canary() -> String {
         let nanos = std::time::SystemTime::now()

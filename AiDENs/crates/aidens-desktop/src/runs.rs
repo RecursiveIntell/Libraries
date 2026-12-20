@@ -2,7 +2,7 @@
 //! run` uses, so a desktop run writes the same run directory, run bundle and
 //! receipts as a command-line run. There is no desktop-only provider route:
 //! the Ollama route, the probe receipt and the durable memory root are passed
-//! through the CLI's `agent_run_with_options` (D-G2, D-G3, D-G5).
+//! through the CLI's `agent_run_with_options`.
 
 use crate::approvals::{approved_decisions, load_revocations};
 use crate::workspace::DesktopWorkspaceV1;

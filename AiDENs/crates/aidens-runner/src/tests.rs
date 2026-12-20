@@ -827,7 +827,7 @@ async fn p26_plan_act_verify_loop_memory_disabled_skips_grounding_evidence() {
 
 #[tokio::test]
 async fn phase06_mock_policy_fixture_is_receipt_disclosed() {
-    // D-G2: Local never executes the mock. The explicit mock fixture is now
+    // Local never executes the mock. The explicit mock fixture is now
     // disclosed only under AgentProviderModeV1::Mock policy.
     let spec = p26_loop_spec(false, AgentMemoryModeV1::Fixture, false);
     let spec = AgentSpecV1 {
@@ -1549,9 +1549,9 @@ async fn plan_act_verify_receipt_ids_are_content_derived_and_repeatable() {
     assert_ne!(abstention_id(&first), abstention_id(&other));
 }
 
-// ---- G2: runner-level canary through the real turn loop (RED-first witness) ----
+// ---- runner-level canary through the real turn loop (RED-first witness) ----
 
-fn g2_canary() -> String {
+fn tool_role_canary() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1681,7 +1681,7 @@ fn g2_sandbox_with_readme(canary: &str) -> std::path::PathBuf {
 
 #[tokio::test]
 async fn ollama_repo_read_canary_reaches_model_via_tool_role() {
-    let canary = g2_canary();
+    let canary = tool_role_canary();
     let sandbox = g2_sandbox_with_readme(&canary);
     let receipts = std::env::temp_dir().join(format!("aidens-g2-receipts-{canary}"));
     let (base_url, bodies, server) = g2_spawn_model(2);
@@ -1728,7 +1728,7 @@ async fn ollama_repo_read_canary_reaches_model_via_tool_role() {
 
 #[tokio::test]
 async fn ollama_repo_read_canary_absent_when_tools_not_exposed() {
-    let canary = g2_canary();
+    let canary = tool_role_canary();
     let sandbox = g2_sandbox_with_readme(&canary);
     let receipts = std::env::temp_dir().join(format!("aidens-g2-noexpose-{canary}"));
     let (base_url, bodies, server) = g2_spawn_model(1);
@@ -1756,10 +1756,10 @@ async fn ollama_repo_read_canary_absent_when_tools_not_exposed() {
     let _ = std::fs::remove_dir_all(&receipts);
 }
 
-// ---- G2: Local policy must not silently substitute the mock (RED-first) ----
+// ---- Local policy must not silently substitute the mock (RED-first) ----
 
 #[tokio::test]
-async fn g2_local_policy_without_ollama_config_is_typed_unavailable_not_mock() {
+async fn local_policy_without_ollama_config_is_typed_unavailable_not_mock() {
     // Local with a mock fixture response present must NOT execute the mock.
     let spec = p26_loop_spec(false, AgentMemoryModeV1::Fixture, false);
     let spec = AgentSpecV1 {
@@ -1787,8 +1787,8 @@ async fn g2_local_policy_without_ollama_config_is_typed_unavailable_not_mock() {
 }
 
 #[tokio::test]
-async fn g2_local_policy_with_ollama_config_routes_to_real_ollama() {
-    let canary = g2_canary();
+async fn local_policy_with_ollama_config_routes_to_real_ollama() {
+    let canary = tool_role_canary();
     let sandbox = g2_sandbox_with_readme(&canary);
     let (base_url, bodies, server) = g2_spawn_model(1);
     let spec = p26_loop_spec(false, AgentMemoryModeV1::Fixture, false);

@@ -279,7 +279,7 @@ pub fn approval_table(rows: &[ApprovalRowV1], with_run: bool) -> String {
 /// The review screen. Approve and deny are separate forms that post only the
 /// run, the request ID and the session's form token; the server reads the
 /// request again from the run before deciding. An approved permit shows its
-/// expiry and a revoke form (D-G4/D-G5).
+/// expiry and a revoke form.
 pub fn approval_review(
     row: &ApprovalRowV1,
     form_token: &str,

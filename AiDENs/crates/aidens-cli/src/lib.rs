@@ -203,12 +203,12 @@ pub enum Command {
         memory_embedder: MemoryEmbedderArg,
         /// Permit grants (PermitGrantV1 or approved ApprovalDecisionV1 JSON).
         /// Same semantics as `agent run --permit-json`. Without it, side-effect
-        /// and network tools stay blocked (D-G4).
+        /// and network tools stay blocked.
         #[arg(long)]
         permit_json: Option<String>,
         /// Append-only revocation records (PermitRevocationV1 JSON array), as
         /// produced by `permit revoke`. A revoked grant is refused even if it
-        /// is still inside its expiry (D-G4).
+        /// is still inside its expiry.
         #[arg(long)]
         revocation_json: Option<String>,
         prompt: Vec<String>,
@@ -613,7 +613,7 @@ pub struct AgentRunArgsV1 {
     /// Operator-owned durable memory root for canonical-seam grounding.
     #[arg(long)]
     pub memory_store_root: Option<String>,
-    /// Explicit local Ollama model for a `provider = local` spec (G5, D-G2).
+    /// Explicit local Ollama model for a `provider = local` spec.
     /// Requires --ollama-base-url. Never guessed; no mock substitution.
     #[arg(long, requires = "ollama_base_url")]
     pub ollama_model: Option<String>,
@@ -1164,7 +1164,7 @@ pub fn permit_command(command: PermitCommand) -> Result<String> {
             let risk = parse_risk_class(&risk)?;
             // Build the request with the owner, then approve it through the
             // owner's approve_request so the grant gets the bounded default
-            // expiry (D-G4). The request ID must match its content, so it is
+            // expiry. The request ID must match its content, so it is
             // re-derived rather than trusted from the operator.
             let request = ApprovalRequestV1::scoped(
                 tool_id,
@@ -2191,8 +2191,8 @@ pub fn list_capabilities() -> Result<String> {
 }
 
 /// Everything `aidens run` can be given beyond the config file and prompt.
-/// One options struct so provider probe (G2) and permit/revocation/web seams
-/// (G4) share a single execution path instead of parallel entry points.
+/// One options struct so provider probe and permit/revocation/web seams
+/// share a single execution path instead of parallel entry points.
 #[derive(Default)]
 pub struct RunOnceOptions {
     pub permit_json: Option<String>,
@@ -2220,7 +2220,7 @@ pub fn run_once_command(
 }
 
 /// `aidens run [--permit-json]`: the permit is parsed with the same strict
-/// parser as `agent run` and handed to the runner's dispatcher (D-G4).
+/// parser as `agent run` and handed to the runner's dispatcher.
 pub fn run_once_command_with_permit(
     config: Option<String>,
     prompt: Vec<String>,
@@ -2255,7 +2255,7 @@ pub fn run_once_command_full(
     )
 }
 
-/// `aidens run` with optional revocation records (D-G4).
+/// `aidens run` with optional revocation records.
 pub fn run_once_command_with_revocations(
     config: Option<String>,
     prompt: Vec<String>,

@@ -59,13 +59,13 @@ with `cargo build --locked`. There are two dependency sources:
   path. The app needs that checkout to remain in place.
 - `Git`: set `AIDENS_GIT_URL` to an explicit remote and `AIDENS_GIT_REV` to the exact
   commit that is the checkout's `HEAD`. The checkout must be clean (no uncommitted
-  tracked changes) or generation is refused. The app then builds from the pinned
-  commit and does not read the checkout after generation. No URL is guessed.
+  tracked changes) or generation is refused. The app then depends on the pinned
+  commit, not on the checkout's path. No URL is guessed.
 
-The W-G1 witness (a generated app built from a `file://` remote with the source
-checkout moved away and an empty `CARGO_HOME`) covers the `Git` source only. It is
-not a distribution artifact, so `package install-smoke` and `package readiness`
-remain non-passing.
+This has been demonstrated against a local `file://` remote holding the same tree,
+with the checkout moved away. It has not been demonstrated against the hosted
+repository history, and it is not a distribution artifact: `package install-smoke`
+and `package readiness` remain non-passing.
 
 ## Example Truth
 

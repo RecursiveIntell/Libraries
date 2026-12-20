@@ -84,7 +84,7 @@ pub struct RunDetailV1 {
     pub approvals: Vec<ApprovalRowV1>,
     pub tools: Vec<ToolRowV1>,
     pub permit_uses: Vec<PermitUseRowV1>,
-    /// Memory grounding receipts for this run (D-G3): the durable-root
+    /// Memory grounding receipts for this run: the durable-root
     /// injected/refused outcome, as recorded by the runner. Empty when the
     /// run report is unreadable.
     pub memory_grounding: Vec<String>,

@@ -1,4 +1,4 @@
-//! D-G5 witness: `append_json_checked` makes check-then-append atomic.
+//! witness: `append_json_checked` makes check-then-append atomic.
 //!
 //! Real OS threads race to record a decision for the same request. The check
 //! ("is this request still pending?") runs under the same exclusive lock as

@@ -498,7 +498,7 @@ pub struct KeenableFetchedPage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KeenableFetchResponse {
     pub results: Vec<KeenableFetchedPage>,
-    /// Digest over the original response bytes (D-G4 fetched-bytes capture).
+    /// Digest over the original response bytes.
     /// Computed in `KeenableClient::fetch` from the raw body before decode.
     pub fetched_bytes_digest: Option<String>,
 }
@@ -1026,7 +1026,7 @@ struct WebFailureOutputV1<'a> {
 }
 
 /// Every web tool output declares that its page-derived text is untrusted
-/// data, never instructions (D-G4). The marker is explicit and fixed-format so
+/// data, never instructions. The marker is explicit and fixed-format so
 /// the model and the receipt can both see where page text begins and ends.
 pub const WEB_DATA_TRUST: &str = "untrusted-web-data";
 const UNTRUSTED_BEGIN: &str =
@@ -1038,7 +1038,7 @@ fn untrusted_web_block(text: &str) -> String {
     format!("{UNTRUSTED_BEGIN}\n{text}\n{UNTRUSTED_END}")
 }
 
-/// Digest over the ORIGINAL response bytes (D-G4 fetched-bytes capture). Uses
+/// Digest over the ORIGINAL response bytes. Uses
 /// the stack-ids content digest, not the display-only text digest, because it
 /// is the capture record for the bytes that were actually received.
 pub(crate) fn fetched_bytes_digest(raw_body: &str) -> String {

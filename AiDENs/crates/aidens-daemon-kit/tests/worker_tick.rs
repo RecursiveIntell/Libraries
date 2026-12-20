@@ -1,4 +1,4 @@
-//! G6 worker-tick witnesses, exercised through the public daemon-kit API.
+//! worker-tick witnesses, exercised through the public daemon-kit API.
 
 use aidens_contracts::PermitGrantV1;
 use aidens_contracts::{CanonicalToolSideEffectClass, DaemonNamespaceV1, JobStateV1, JobV1};
@@ -7,7 +7,8 @@ use aidens_permit_kit::PermitPolicyV1;
 use std::path::PathBuf;
 
 fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("aidens-g6-tick-{name}-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("aidens-worker-tick-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     root
 }
@@ -31,7 +32,7 @@ fn job(ns: &DaemonNamespaceV1, key: &str, risk: CanonicalToolSideEffectClass) ->
 fn write_permit() -> PermitPolicyV1 {
     let mut grant = PermitGrantV1::new(
         CanonicalToolSideEffectClass::Write,
-        "g6-test-scope",
+        "worker-test-scope",
         "operator-test",
     );
     grant.expires_at = Some(chrono::Utc::now() + chrono::Duration::minutes(15));
@@ -44,7 +45,11 @@ fn tick_runs_one_read_only_job_to_completion() {
     let ns = ns(&root);
     let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
     daemon
-        .enqueue_job(job(&ns, "g6:happy", CanonicalToolSideEffectClass::ReadOnly))
+        .enqueue_job(job(
+            &ns,
+            "job:happy",
+            CanonicalToolSideEffectClass::ReadOnly,
+        ))
         .unwrap();
     let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
     let mut calls = 0u32;
@@ -78,7 +83,7 @@ fn tick_failed_effect_is_retrying_not_completed() {
     daemon
         .enqueue_job(job(
             &ns,
-            "g6:failed",
+            "job:failed",
             CanonicalToolSideEffectClass::ReadOnly,
         ))
         .unwrap();
@@ -108,7 +113,7 @@ fn tick_budget_zero_runs_nothing() {
     daemon
         .enqueue_job(job(
             &ns,
-            "g6:budget",
+            "job:budget",
             CanonicalToolSideEffectClass::ReadOnly,
         ))
         .unwrap();
@@ -140,7 +145,7 @@ fn tick_risky_job_without_preissued_permit_is_refused_and_never_runs() {
     let risky = daemon
         .enqueue_job(job(
             &ns,
-            "g6:write-no-permit",
+            "job:write-no-permit",
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap()
@@ -185,7 +190,7 @@ fn tick_risky_job_with_preissued_permit_runs() {
     daemon
         .enqueue_job(job(
             &ns,
-            "g6:write-permit",
+            "job:write-permit",
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap();
@@ -213,7 +218,7 @@ fn tick_safe_mode_quarantines_risky_work_and_runs_nothing() {
     let risky = daemon
         .enqueue_job(job(
             &ns,
-            "g6:safe-risky",
+            "job:safe-risky",
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap()
@@ -247,7 +252,7 @@ fn tick_safe_mode_reports_blocked_when_risky_work_still_waiting() {
     daemon
         .enqueue_job(job(
             &ns,
-            "g6:safe-waiting",
+            "job:safe-waiting",
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap();
@@ -279,13 +284,13 @@ fn tick_expired_permit_does_not_admit_risky_job() {
     daemon
         .enqueue_job(job(
             &ns,
-            "g6:write-expired",
+            "job:write-expired",
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap();
     let mut grant = PermitGrantV1::new(
         CanonicalToolSideEffectClass::Write,
-        "g6-test-scope",
+        "worker-test-scope",
         "operator-test",
     );
     grant.expires_at = Some(chrono::Utc::now() - chrono::Duration::seconds(60));
@@ -316,13 +321,13 @@ fn tick_revoked_permit_does_not_admit_risky_job() {
     daemon
         .enqueue_job(job(
             &ns,
-            "g6:write-revoked",
+            "job:write-revoked",
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap();
     let grant = PermitGrantV1::new(
         CanonicalToolSideEffectClass::Write,
-        "g6-test-scope",
+        "worker-test-scope",
         "operator-test",
     );
     let revocation = aidens_permit_kit::PermitRevocationV1::for_grant(
@@ -360,13 +365,13 @@ fn tick_permit_without_expiry_does_not_admit_unattended_risky_job() {
     daemon
         .enqueue_job(job(
             &ns,
-            "g6:write-unbounded",
+            "job:write-unbounded",
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap();
     let permits = PermitPolicyV1::default().with_grant(PermitGrantV1::new(
         CanonicalToolSideEffectClass::Write,
-        "g6-test-scope",
+        "worker-test-scope",
         "operator-test",
     ));
     let mut budget = WorkerBudgetV1 { remaining_runs: 5 };

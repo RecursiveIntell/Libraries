@@ -1,5 +1,5 @@
-//! Live native-tool probe against a real Ollama service. Evidence tool for G2.
-//! Usage: g2_live_probe <base_url> <model>
+//! Live native-tool probe against a real Ollama service.
+//! Usage: ollama_native_probe <base_url> <model>
 use aidens_provider_kit::OllamaProvider;
 
 #[tokio::main]

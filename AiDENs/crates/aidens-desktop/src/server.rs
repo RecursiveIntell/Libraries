@@ -42,11 +42,11 @@ pub struct DesktopConfigV1 {
     pub allowed_hosts: Vec<String>,
     pub session_token: String,
     pub form_token: String,
-    /// Provider and memory route for runs started from this desktop (D-G2/D-G3).
+    /// Provider and memory route for runs started from this desktop.
     /// Default is no Ollama route and no memory root: a `local` agent then
     /// abstains with a typed reason instead of silently mocking.
     pub run_route: RunRouteV1,
-    /// TTL for permits approved from this desktop, in seconds (D-G4 default 900).
+    /// TTL for permits approved from this desktop, in seconds.
     pub permit_ttl_seconds: i64,
 }
 

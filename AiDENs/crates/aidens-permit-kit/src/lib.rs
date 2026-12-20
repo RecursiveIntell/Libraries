@@ -10,12 +10,12 @@ use thiserror::Error;
 
 const UNKNOWN_PERMIT_SCOPE_TOKEN: &str = "unknown";
 
-/// Default lifetime of a grant created by a CLI or desktop approval (D-G4).
+/// Default lifetime of a grant created by a CLI or desktop approval.
 /// Replay is not single-use: a grant stays valid for its declared scope until
 /// this expiry or until it is revoked. Explicit overrides are allowed.
 pub const DEFAULT_APPROVAL_TTL_SECONDS: i64 = 15 * 60;
 
-/// Append-only owner-side record that revokes one permit (D-G4).
+/// Append-only owner-side record that revokes one permit.
 ///
 /// Stored by `permit_id`, checked by [`PermitPolicyV1::grant_for_context`].
 /// Revocation never mutates a grant; it only adds a record.

@@ -1,4 +1,4 @@
-//! Permit lifecycle witnesses (W-G4): scope escalation, expiry, revocation,
+//! Permit lifecycle witnesses: scope escalation, expiry, revocation,
 //! and replay semantics. A grant is multi-use within its declared scope until
 //! it expires or is revoked; it is not single-use.
 

@@ -749,7 +749,7 @@ fn permit_commands_emit_typed_approval_and_permit_artifacts() {
     assert!(!denial.approved);
 
     // `permit revoke` names a grant by its content-derived permit id and
-    // refuses a mismatch (D-G4). The scope below is the one granted above.
+    // refuses a mismatch. The scope below is the one granted above.
     let scope_permit_id = PermitGrantV1::scoped(
         CanonicalToolSideEffectClass::Write,
         "aidens:file-write:1",
@@ -1668,7 +1668,7 @@ fn agent_run_persists_v3_bundle_in_receipt_store_and_inspects_after_restart() {
     let agent_dir = root.join("local-agent");
     let out = root.join("run");
     agent_new_command("local-coding", &agent_dir.display().to_string()).unwrap();
-    // D-G2: the shipped `local` provider route no longer runs the mock fixture; with no
+    // the shipped `local` provider route no longer runs the mock fixture; with no
     // configured Ollama route it abstains. This test asserts bundle PERSISTENCE, which is
     // provider-independent, so it pins the explicit mock policy to complete a run.
     let spec_path = agent_dir.join("agent.json");
@@ -2246,7 +2246,7 @@ fn scaffolded_research_apps_start_with_network_off() {
     assert!(bundles.contains(&"repo-read".to_string()));
 }
 
-// ---- W-G1 clean-install: dependency source + shipped Cargo.lock ----
+// ---- clean-install: dependency source + shipped Cargo.lock ----
 
 fn wg1_git_fixture(root: &Path) -> PathBuf {
     // A tiny git repo laid out like the Libraries/AiDENs tree: AiDENs/crates/aidens.

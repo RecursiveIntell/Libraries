@@ -10,7 +10,7 @@ fn phase_08_run_bundle_store_survives_cli_reopen() -> Result<(), Box<dyn std::er
     let out = root.join("run");
 
     agent_new_command("local-coding", &agent_dir.display().to_string())?;
-    // D-G2: the `local` provider route no longer runs the mock fixture. Bundle persistence
+    // the `local` provider route no longer runs the mock fixture. Bundle persistence
     // is provider-independent, so this test pins the agent's policy to explicit mock.
     let spec_path = agent_dir.join("agent.json");
     let mut spec_json: Value = serde_json::from_str(&std::fs::read_to_string(&spec_path)?)?;

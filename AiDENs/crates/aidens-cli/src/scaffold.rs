@@ -484,7 +484,7 @@ pub(crate) fn resolve_git_checkout(crate_dir: &Path, url: &str) -> Result<Resolv
 /// The lock is derived, not copied: the checkout lock seeds a resolution of the generated
 /// manifest (`cargo metadata` rewrites it for the app's dependency graph), and the result
 /// must pin `aidens` to the requested source. A copied workspace lock fails `--locked`
-/// because it contains entries the app does not use (see W-G1 report).
+/// because it contains entries the app does not use.
 pub(crate) fn scaffold_cargo_lock(source: &DependencySource, cargo_toml: &str) -> Result<String> {
     let checkout_dir = match source {
         DependencySource::Path(path) => path.clone(),
@@ -696,7 +696,7 @@ pub(crate) fn render_generated_readme(
 ) -> String {
     let provider = match cfg.provider.kind.as_str() {
         "ollama" => format!(
-            "local Ollama model `{}` at `{}`. No cloud API key.",
+            "local Ollama model `{}` at `{}`. This template configures no API key.",
             cfg.provider.model.as_deref().unwrap_or("unset"),
             cfg.provider.base_url.as_deref().unwrap_or("unset")
         ),
@@ -716,7 +716,7 @@ Regenerate with `aidens new ... --ollama-model <model>` or edit `[provider]` for
 aidens memory add --config aidens.toml \"a fact worth remembering\"\n\
 aidens memory search --config aidens.toml \"fact\"\n\
 ```\n\n\
-Stored facts are notes, not verified claims. The embedder is local Ollama `nomic-embed-text`."
+Stored facts are notes, not verified claims. The default embedder is local Ollama `nomic-embed-text`; each run's receipts name the one used."
         ),
         None => "off for this profile.".to_string(),
     };
@@ -749,9 +749,9 @@ aidens receipts list --config aidens.toml
 ## Build as a Rust app
 
 `Cargo.toml` depends on the AiDENs source this app was generated from, and `Cargo.lock`
-is included, so `cargo build --locked` works while that source is reachable. Generated
-with `AIDENS_GIT_URL` and `AIDENS_GIT_REV` set, the dependency is a pinned git commit and
-the app builds without the original checkout.
+is included for `cargo build --locked`. By default the dependency is the path of that
+source checkout, which must stay in place. Generated with `AIDENS_GIT_URL` and
+`AIDENS_GIT_REV` set, the dependency is a pinned git commit instead.
 
 ## What this is not
 

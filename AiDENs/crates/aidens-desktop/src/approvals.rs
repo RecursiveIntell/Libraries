@@ -9,7 +9,7 @@
 //! the configured TTL), and the resulting `ApprovalDecisionV1` (content-derived
 //! ID) is appended to the workspace's hash-chained decision log.
 //!
-//! Atomicity (D-G5): the "is this request still pending?" check and the append
+//! Atomicity: the "is this request still pending?" check and the append
 //! run under one exclusive lock via `CanonicalEventLog::append_json_checked`
 //! in `aidens-receipts`. Two decisions racing on one request are serialised;
 //! the loser observes the winner's record and gets
@@ -20,7 +20,7 @@
 //! `grant_for_context`, so a revoked permit is refused on its next use.
 //!
 //! Operator identity: `decided_by` is the loopback `--operator` string, not an
-//! authenticated identity. This is a documented limitation (D-G5), not changed.
+//! authenticated identity. This is a documented limitation, not changed.
 
 use crate::workspace::{
     load_decisions, load_run, DesktopWorkspaceV1, APPROVAL_DECISION_OWNER, APPROVAL_DECISION_SCHEMA,
@@ -158,7 +158,7 @@ impl From<aidens_receipts::CanonicalEventLogError> for DecisionErrorV1 {
 /// Build the decision for `request` without recording it. Both choices go
 /// through `PermitPolicyV1`: approval grants exactly the request's tool, risk
 /// class and sandbox root (no wildcard, no wider scope), expiring `ttl_seconds`
-/// from now (D-G4 owner expiry; enforced by `matches_scope`).
+/// from now (enforced by `matches_scope`).
 pub fn build_decision(
     request: &ApprovalRequestV1,
     choice: OperatorChoiceV1,

@@ -1,4 +1,4 @@
-//! Untrusted-data witnesses for web tool output (W-G4).
+//! Untrusted-data witnesses for web tool output.
 //!
 //! Web search and fetch output is attacker-controlled data. It must carry an
 //! explicit untrusted-data marker around every page-derived string, and a page
@@ -126,7 +126,7 @@ async fn fetch_receipt_holds_a_digest_over_original_bytes_not_the_page_text() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let canary = format!("CANARY-W-G4-{nanos}");
+    let canary = format!("CANARY-WEB-{nanos}");
     let page = serde_json::json!({
         "results": [{
             "url": "https://example.com/a",
@@ -144,7 +144,7 @@ async fn fetch_receipt_holds_a_digest_over_original_bytes_not_the_page_text() {
         )
         .await
         .expect("permitted fetch");
-    // D-G4: capture = digest over the ORIGINAL response bytes (the raw HTTP
+    // capture = digest over the ORIGINAL response bytes (the raw HTTP
     // body), recorded in the receipt path. The raw body is what the transport
     // returned, not the parsed or extracted page text.
     // Independent expectation: the owner digest over the exact raw bytes the

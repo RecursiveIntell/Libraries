@@ -1,4 +1,4 @@
-//! G6 kill -9 canary witness.
+//! kill -9 canary witness.
 //!
 //! The parent test enqueues one Write job, spawns THIS test binary as a child
 //! process that runs one real `DaemonControllerV1::tick`. The child's effect
@@ -20,17 +20,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const ROLE_ENV: &str = "G6_KILL9_ROLE";
-const ROOT_ENV: &str = "G6_KILL9_ROOT";
-const CANARY_ENV: &str = "G6_KILL9_CANARY_FILE";
-const TOKEN_ENV: &str = "G6_KILL9_TOKEN";
+const ROLE_ENV: &str = "KILL9_ROLE";
+const ROOT_ENV: &str = "KILL9_ROOT";
+const CANARY_ENV: &str = "KILL9_CANARY_FILE";
+const TOKEN_ENV: &str = "KILL9_TOKEN";
 const TTL_SECONDS: i64 = 2;
 
 fn permit() -> PermitPolicyV1 {
     // Unattended work needs a bounded permit; an hour covers this test.
     let mut grant = PermitGrantV1::new(
         CanonicalToolSideEffectClass::Write,
-        "g6-kill9-scope",
+        "kill9-scope",
         "operator-test",
     );
     grant.expires_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
@@ -87,7 +87,7 @@ fn kill9_child_role() {
 
 #[test]
 fn kill9_mid_effect_does_not_reexecute_effect() {
-    let root = std::env::temp_dir().join(format!("aidens-g6-kill9-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("aidens-worker-kill9-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let canary = root.join("canary.log");
     std::fs::create_dir_all(&root).unwrap();
@@ -98,7 +98,7 @@ fn kill9_mid_effect_does_not_reexecute_effect() {
     let job = daemon
         .enqueue_job(JobV1::new(
             ns.namespace_id.clone(),
-            "g6:kill9-write",
+            "job:kill9-write",
             "manual",
             serde_json::json!({"write": "canary"}),
             CanonicalToolSideEffectClass::Write,
@@ -176,7 +176,7 @@ fn kill9_mid_effect_does_not_reexecute_effect() {
 
 #[test]
 fn negative_control_canary_absent_when_no_effect_runs() {
-    let root = std::env::temp_dir().join(format!("aidens-g6-neg-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("aidens-worker-neg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let canary = root.join("canary.log");

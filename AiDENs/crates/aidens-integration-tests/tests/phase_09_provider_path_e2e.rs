@@ -12,7 +12,7 @@ fn phase_09_mock_plan_act_verify_e2e_stores_exact_supported_local_receipt(
 
     agent_new_command("local-coding", &agent_dir.display().to_string())?;
     // This is the explicit mock e2e witness (asserts provider_route == "mock" below). Under
-    // D-G2 the `local` route no longer runs the mock, so pin the agent's policy to mock.
+    // the `local` route no longer runs the mock, so pin the agent's policy to mock.
     let spec_path = agent_dir.join("agent.json");
     let mut spec_json: Value = serde_json::from_str(&std::fs::read_to_string(&spec_path)?)?;
     spec_json["provider_policy"]["provider"] = Value::String("mock".into());

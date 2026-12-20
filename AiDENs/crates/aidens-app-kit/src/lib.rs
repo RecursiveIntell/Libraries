@@ -306,7 +306,7 @@ impl AiDENsAppBuilder {
     }
 
     /// Permits the runner's dispatcher checks before any side-effect or
-    /// network tool runs (D-G4). `aidens run --permit-json` sets this. The
+    /// network tool runs. `aidens run --permit-json` sets this. The
     /// default is the empty policy, so a web tool stays blocked until a grant
     /// scoped to its provider endpoint is supplied.
     /// Use the deterministic hash embedder for run-path memory grounding

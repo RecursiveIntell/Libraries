@@ -143,7 +143,7 @@ pub struct WebFetchedPage {
 pub struct WebFetchResults {
     pub pages: Vec<WebFetchedPage>,
     /// Digest over the original response bytes, when the provider can supply
-    /// them (D-G4 capture). Non-authoritative transport evidence, not identity.
+    /// them. Non-authoritative transport evidence, not identity.
     pub fetched_bytes_digest: Option<String>,
 }
 

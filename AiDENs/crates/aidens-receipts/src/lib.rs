@@ -569,7 +569,7 @@ impl CanonicalEventLog {
         Ok(record)
     }
 
-    /// Check-then-append under ONE exclusive lock (D-G5).
+    /// Check-then-append under ONE exclusive lock.
     ///
     /// `decide` receives the records as they are while the lock is held. It
     /// either refuses with a caller-typed error (returned as

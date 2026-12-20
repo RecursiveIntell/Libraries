@@ -156,7 +156,7 @@ pub fn agent_new_command(template: &str, out: &str) -> Result<String> {
     ))
 }
 
-/// Explicit local Ollama route for `agent run` (G5, D-G2). Both the model and
+/// Explicit local Ollama route for `agent run`. Both the model and
 /// the base URL are required: nothing is guessed or defaulted. The optional
 /// probe receipt gates native tool calling for that exact model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,7 +258,7 @@ pub fn agent_run_with_options(
     for revocation in revocations {
         permit_policy = permit_policy.with_revocation(revocation);
     }
-    // Typed route selection (D-G2): an Ollama route is only valid for a spec whose
+    // Typed route selection: an Ollama route is only valid for a spec whose
     // provider policy is `local`. Mixing them is refused, never silently merged.
     let local_provider = match &ollama {
         None => None,

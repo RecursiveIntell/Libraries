@@ -1,4 +1,4 @@
-//! G5 witnesses through the desktop surface.
+//! witnesses through the desktop surface.
 //!
 //! - A run started from the desktop reaches a LOCAL FIXTURE Ollama HTTP server
 //!   (test-only) and a canary generated at test time appears in the model
@@ -316,7 +316,7 @@ async fn desktop_run_without_ollama_route_abstains_and_sends_nothing() -> Result
     Ok(())
 }
 
-/// D-G5 atomic decide with real concurrency: eight threads race to decide the
+/// atomic decide with real concurrency: eight threads race to decide the
 /// same pending request through the owner-locked check+append. Exactly one
 /// wins; the rest get AlreadyDecided; the decision log holds exactly one decision.
 #[tokio::test]

@@ -203,7 +203,7 @@ async fn approve_through_the_app_then_run_with_the_permit() -> Result<()> {
     )
     .await?;
     assert_eq!(location(&created)?, "/runs/new?done=agent");
-    // D-G2: the `local` provider route no longer runs the mock fixture. This test drives
+    // the `local` provider route no longer runs the mock fixture. This test drives
     // the approval/permit UI flow, which is provider-independent, so pin the agent's
     // provider policy to explicit mock. Production desktop code is unchanged.
     let spec_path = workspace.agent_dir("local-coding")?.join("agent.json");
@@ -300,7 +300,7 @@ async fn approve_through_the_app_then_run_with_the_permit() -> Result<()> {
         post(&decide, &format!("form_token={FORM}&choice=deny"))?,
     )
     .await?;
-    // D-G5: an already-decided request is a typed conflict, not a 500.
+    // an already-decided request is a typed conflict, not a 500.
     assert_eq!(again.status, StatusCode::CONFLICT);
     assert!(again.body.contains("already decided"));
     assert_eq!(load_decisions(&workspace)?.decisions.len(), 1);
@@ -395,7 +395,7 @@ async fn queue_and_schedules_are_read_from_the_daemon_queue() -> Result<()> {
     Ok(())
 }
 
-/// D-G5 revoke route: a revoke POST without a form token is refused, a
+/// revoke route: a revoke POST without a form token is refused, a
 /// cross-origin revoke is refused, and a revoke that is accepted is recorded
 /// in the owner log and refuses the permit on its next use.
 #[tokio::test]
@@ -460,10 +460,7 @@ async fn revoke_route_is_guarded_and_a_revoked_permit_is_refused_on_next_use() -
         .permit_grant
         .clone()
         .ok_or_else(|| anyhow!("approval without grant"))?;
-    assert!(
-        grant.expires_at.is_some(),
-        "desktop permits must expire (D-G4)"
-    );
+    assert!(grant.expires_at.is_some(), "desktop permits must expire");
 
     // Guard: revoke without the form token is refused.
     let no_token = send(&app, post(&format!("{link}/revoke"), "choice=revoke")?).await?;
@@ -526,7 +523,7 @@ fn load_revocations_count(workspace: &DesktopWorkspaceV1) -> Result<usize> {
     Ok(aidens_desktop::approvals::load_revocations(workspace)?.len())
 }
 
-/// D-G5 atomic decide, through the HTTP surface: a second decision on a
+/// atomic decide, through the HTTP surface: a second decision on a
 /// request that is already decided is a 409 and adds no decision.
 #[tokio::test]
 async fn approval_replay_is_a_typed_conflict_and_adds_no_decision() -> Result<()> {
