@@ -607,7 +607,8 @@ mod tests {
             include_hyperedges: true,
         };
         let interpretation = interpret_causal_workflow(&batch, &policy, "claim-v1", 1);
-        assert!(interpretation.conservative_supported);
+        // The advisory interpreter reports the fallback honestly: not supported.
+        assert!(!interpretation.conservative_supported);
         assert_eq!(interpretation.causal_refutation.target_node_id, "claim-v1");
     }
 }

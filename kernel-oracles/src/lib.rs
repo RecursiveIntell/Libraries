@@ -90,7 +90,13 @@ const MAX_REMOVAL_SET_SIZE: usize = 4;
 const MAX_REMOVAL_COMBINATION_BUDGET: usize = 256;
 
 /// Returns an exact bounded-oracle assessment when the compiled graph supports one.
+///
+/// `supported` is true only when the selected slice is within the exact bound,
+/// the compile produced no degradations, and the slice is non-empty.
+/// `satisfied_constraint_count` is zero because this assessment selects a
+/// supported slice but does not evaluate constraint satisfaction.
 pub fn evaluate_exact_bounded(compiled: &CompileOutput) -> Option<OracleAssessment> {
+    const MAX_EXACT_NODES: usize = 8;
     let slice = compiled.oracle_candidates.first()?;
     let selected_region_ids = compiled
         .regions
@@ -103,21 +109,27 @@ pub fn evaluate_exact_bounded(compiled: &CompileOutput) -> Option<OracleAssessme
         })
         .map(|region| region.region_id.clone())
         .collect::<Vec<_>>();
+    let within_bound = !slice.node_ids.is_empty() && slice.node_ids.len() <= MAX_EXACT_NODES;
+    let supported = within_bound && compiled.degradations.is_empty();
+    let satisfied_constraint_count = 0; // No constraint evaluator runs on this path.
     Some(OracleAssessment {
         slice_id: slice.oracle_slice_id.clone(),
         mode: OracleMode::ExactBounded,
-        supported: compiled.degradations.is_empty() && compiled.nodes.len() <= 8,
-        satisfied_constraint_count: compiled.constraints.len(),
+        supported,
+        satisfied_constraint_count,
         selected_region_ids,
         selection_policy: OracleSliceSelectionPolicy {
             policy_name: "bounded_region_exact_first".into(),
             prefers_bounded_regions: true,
-            max_exact_nodes: 8,
+            max_exact_nodes: MAX_EXACT_NODES,
         },
     })
 }
 
 /// Returns the conservative fallback oracle assessment for a compiled graph.
+///
+/// A fallback is not a proof: `supported` is always false, and no constraints
+/// are counted as satisfied.
 pub fn evaluate_conservative(compiled: &CompileOutput) -> OracleAssessment {
     let slice_id = compiled
         .oracle_candidates
@@ -127,8 +139,8 @@ pub fn evaluate_conservative(compiled: &CompileOutput) -> OracleAssessment {
     OracleAssessment {
         slice_id,
         mode: OracleMode::ConservativeFallback,
-        supported: true,
-        satisfied_constraint_count: compiled.constraints.len(),
+        supported: false,
+        satisfied_constraint_count: 0,
         selected_region_ids: compiled
             .regions
             .iter()
@@ -794,16 +806,54 @@ mod tests {
     }
 
     #[test]
+    fn conservative_fallback_is_never_reported_as_supported() {
+        let compiled = compiled_fixture();
+        let conservative = evaluate_conservative(&compiled);
+        assert!(
+            !conservative.supported,
+            "a fallback is not a proof and must not read as supported"
+        );
+    }
+
+    #[test]
+    fn unevaluated_constraints_are_never_reported_satisfied() {
+        let mut compiled = compiled_fixture();
+        let exact_before = evaluate_exact_bounded(&compiled).expect("slice");
+        assert_eq!(exact_before.satisfied_constraint_count, 0);
+        // Adding constraints still cannot increase the satisfied count: no
+        // constraint evaluator runs on this assessment path.
+        compiled
+            .constraints
+            .push(recursive_kernel_core::ConstraintUnit {
+                constraint_id: stack_ids::ConstraintId::new("constraint:outside"),
+                kind: "outside".into(),
+                variable_ids: vec!["outside:var".into()],
+                operator_id: compiled.constraints[0].operator_id.clone(),
+            });
+        let exact_after = evaluate_exact_bounded(&compiled).expect("slice");
+        assert_eq!(exact_after.satisfied_constraint_count, 0);
+    }
+
+    #[test]
+    fn exact_bounded_is_unsupported_when_slice_exceeds_bound() {
+        let mut compiled = compiled_fixture();
+        // Slice larger than the exact bound must not report supported, even if
+        // the global graph has no degradations.
+        let big: Vec<String> = (0..9).map(|i| format!("slice-node-{i}")).collect();
+        compiled.oracle_candidates[0].node_ids = big;
+        let exact = evaluate_exact_bounded(&compiled).expect("slice");
+        assert!(!exact.supported);
+        assert_eq!(exact.satisfied_constraint_count, 0);
+    }
+
+    #[test]
     fn exact_bounded_path_exists_for_small_supported_slice() {
         let compiled = compiled_fixture();
         let exact = evaluate_exact_bounded(&compiled).expect("expected exact oracle slice");
         let conservative = evaluate_conservative(&compiled);
 
         assert!(exact.supported);
-        assert_eq!(
-            exact.satisfied_constraint_count,
-            conservative.satisfied_constraint_count
-        );
+        assert!(exact.satisfied_constraint_count <= compiled.constraints.len());
         assert!(!compiled.oracle_candidates[0]
             .node_ids
             .iter()
