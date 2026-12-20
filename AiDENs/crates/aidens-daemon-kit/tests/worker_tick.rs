@@ -265,3 +265,85 @@ fn tick_safe_mode_reports_blocked_when_risky_work_still_waiting() {
     assert_eq!(calls, 0);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A write job waiting for an unattended worker must NOT run on a permit that
+/// has expired. The worker gate has to honour the same lifecycle as the tool
+/// dispatcher's gate (expiry), not just the risk class.
+#[test]
+fn tick_expired_permit_does_not_admit_risky_job() {
+    let root = temp_root("expired-permit");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    daemon
+        .enqueue_job(job(
+            &ns,
+            "g6:write-expired",
+            CanonicalToolSideEffectClass::Write,
+        ))
+        .unwrap();
+    let mut grant = PermitGrantV1::new(
+        CanonicalToolSideEffectClass::Write,
+        "g6-test-scope",
+        "operator-test",
+    );
+    grant.expires_at = Some(chrono::Utc::now() - chrono::Duration::seconds(60));
+    let permits = PermitPolicyV1::default().with_grant(grant);
+    let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+    let mut calls = 0u32;
+    let tick = daemon
+        .tick("daemon-a", 60, &permits, &mut budget, &mut |_| {
+            calls += 1;
+            EffectResultV1::Succeeded
+        })
+        .unwrap();
+    assert!(
+        matches!(tick, WorkerTickV1::BlockedByPermit { .. }),
+        "expired permit must not admit a write job, got {tick:?}"
+    );
+    assert_eq!(calls, 0, "effect must not run on an expired permit");
+    assert_eq!(budget.remaining_runs, 5);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Same for a revoked permit: the append-only revocation record wins.
+#[test]
+fn tick_revoked_permit_does_not_admit_risky_job() {
+    let root = temp_root("revoked-permit");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    daemon
+        .enqueue_job(job(
+            &ns,
+            "g6:write-revoked",
+            CanonicalToolSideEffectClass::Write,
+        ))
+        .unwrap();
+    let grant = PermitGrantV1::new(
+        CanonicalToolSideEffectClass::Write,
+        "g6-test-scope",
+        "operator-test",
+    );
+    let revocation = aidens_permit_kit::PermitRevocationV1::for_grant(
+        &grant,
+        "operator-test",
+        "operator-revoked",
+        chrono::Utc::now(),
+    );
+    let permits = PermitPolicyV1::default()
+        .with_grant(grant)
+        .with_revocation(revocation);
+    let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+    let mut calls = 0u32;
+    let tick = daemon
+        .tick("daemon-a", 60, &permits, &mut budget, &mut |_| {
+            calls += 1;
+            EffectResultV1::Succeeded
+        })
+        .unwrap();
+    assert!(
+        matches!(tick, WorkerTickV1::BlockedByPermit { .. }),
+        "revoked permit must not admit a write job, got {tick:?}"
+    );
+    assert_eq!(calls, 0, "effect must not run on a revoked permit");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -216,13 +216,16 @@ impl DaemonControllerV1 {
                 return Ok(WorkerTickV1::BlockedBySafeMode);
             }
         }
+        // One clock for admission and the lease, so a permit cannot be live
+        // for the gate and expired for the lease it admits.
+        let now = Utc::now();
         let admit = |job: &JobV1| {
             job.risk == CanonicalToolSideEffectClass::ReadOnly
-                || permits.grant_for_risk(&job.risk).is_some()
+                || permits.live_grant_for_risk(&job.risk, now).is_some()
         };
-        let outcome =
-            self.queue
-                .acquire_next_lease_admitted(owner, ttl_seconds, Utc::now(), &admit)?;
+        let outcome = self
+            .queue
+            .acquire_next_lease_admitted(owner, ttl_seconds, now, &admit)?;
         let Some(leased) = outcome.lease else {
             return Ok(if outcome.refused_job_ids.is_empty() {
                 WorkerTickV1::Idle
