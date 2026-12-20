@@ -197,6 +197,11 @@ impl AiDENsApp {
             .allowing_network_tools_for_bundles(&self.plan.enabled_tool_bundles)
     }
 
+    /// The per-turn wall-clock limit in force for this app, in milliseconds.
+    pub fn max_turn_millis(&self) -> u64 {
+        self.runner.max_turn_millis()
+    }
+
     pub fn plan(&self) -> &AiDENsAppPlanV1 {
         &self.plan
     }
@@ -251,6 +256,7 @@ pub struct AiDENsAppBuilder {
     native_tool_probe: Option<aidens_provider_kit::NativeToolProbeReceiptV1>,
     permit_policy: PermitPolicyV1,
     web_provider: Option<Arc<dyn WebSearchProvider>>,
+    memory_mock_embedder: bool,
 }
 
 impl Default for AiDENsAppBuilder {
@@ -263,6 +269,7 @@ impl Default for AiDENsAppBuilder {
             tools: None,
             permit_policy: PermitPolicyV1::default(),
             web_provider: None,
+            memory_mock_embedder: false,
         }
     }
 }
@@ -302,6 +309,15 @@ impl AiDENsAppBuilder {
     /// network tool runs (D-G4). `aidens run --permit-json` sets this. The
     /// default is the empty policy, so a web tool stays blocked until a grant
     /// scoped to its provider endpoint is supplied.
+    /// Use the deterministic hash embedder for run-path memory grounding
+    /// instead of the local Ollama embedder. Exact-text matching only; every
+    /// receipt labels it `mock-deterministic-not-semantic`. Tests and offline
+    /// checks only.
+    pub fn memory_mock_embedder_not_semantic(mut self) -> Self {
+        self.memory_mock_embedder = true;
+        self
+    }
+
     pub fn permit_policy(mut self, permit_policy: PermitPolicyV1) -> Self {
         self.permit_policy = permit_policy;
         self
@@ -325,6 +341,7 @@ impl AiDENsAppBuilder {
         let mut config_source = None;
         let mut receipt_store_root = default_receipt_store_root(&plan.app_id, &plan.receipt_level);
         let mut memory_store_root = None;
+        let mut turn_deadline_seconds = None;
         let mut api_honesty_receipts = Vec::new();
         let mut config_tool_bundles = Vec::new();
         if let Some(config_file) = self.config_file {
@@ -337,6 +354,7 @@ impl AiDENsAppBuilder {
             plan.enabled_tool_bundles = loaded.config.tools.enabled_bundles.clone();
             receipt_store_root = receipt_store_root_for_config(&loaded.config, &loaded.path);
             memory_store_root = memory_store_root_for_config(&loaded.config, &loaded.path);
+            turn_deadline_seconds = loaded.config.budget.turn_deadline_seconds;
             config_tool_bundles = loaded.config.tools.enabled_bundles.clone();
             sandbox_root = loaded.config.tools.sandbox_root.clone();
             let mut provider_spec = provider_spec_from_config(&loaded.config.provider);
@@ -383,6 +401,25 @@ impl AiDENsAppBuilder {
             .tools(final_tools.clone())
             .permit_policy(self.permit_policy.clone())
             .receipt_level(plan.receipt_level.clone());
+        if let Some(seconds) = turn_deadline_seconds {
+            runner = runner.max_turn_millis(seconds.saturating_mul(1_000));
+        }
+        // A configured durable root grounds every run unless memory is
+        // disabled. The namespace is the app id, so two apps sharing one
+        // root never read each other's facts.
+        if plan.memory_mode != MemoryModeV1::Disabled {
+            if let Some(root) = memory_store_root.as_deref() {
+                let mut grounding = aidens_runner::RunMemoryGroundingV1::production(
+                    root,
+                    plan.app_id.clone(),
+                    plan.memory_mode == MemoryModeV1::Required,
+                );
+                if self.memory_mock_embedder {
+                    grounding = grounding.with_mock_embedder_not_semantic();
+                }
+                runner = runner.memory_grounding(grounding);
+            }
+        }
         if let Some(root) = receipt_store_root.clone() {
             runner = runner.canonical_receipt_log_config(CanonicalEventLogConfig::for_root(root));
         }
@@ -563,6 +600,27 @@ fn receipt_store_root_for_config(
             .display()
             .to_string(),
     )
+}
+
+/// Where an app's durable memory lives and which namespace it reads and
+/// writes, as selected by its config file. `aidens memory add --config` and
+/// the run path both use this, so a fact stored for an app is the fact its
+/// runs see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppMemoryTargetV1 {
+    pub store_root: PathBuf,
+    pub namespace: String,
+}
+
+pub fn memory_target_for_config(config_file: &str) -> anyhow::Result<AppMemoryTargetV1> {
+    let loaded = load_config_file(config_file)?;
+    let Some(root) = memory_store_root_for_config(&loaded.config, &loaded.path) else {
+        bail!("memory-store-root-not-configured: {config_file} has no [memory].store_root")
+    };
+    Ok(AppMemoryTargetV1 {
+        store_root: PathBuf::from(root),
+        namespace: loaded.config.app_id.clone(),
+    })
 }
 
 fn memory_store_root_for_config(
@@ -1029,6 +1087,152 @@ store_root = "receipts"
             .iter()
             .any(ApiHonestyReportV1::all_inputs_honored));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_budget_config(name: &str, budget_block: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "aidens-app-kit-budget-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aidens.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+app_id = "budget-agent"
+profile_id = "chat-only"
+memory_mode = "disabled"
+receipt_level = "standard"
+
+[provider]
+kind = "mock"
+model = "mock-model"
+mock_response = "ok"
+{budget_block}
+"#
+            ),
+        )
+        .unwrap();
+        (dir, path.display().to_string())
+    }
+
+    #[tokio::test]
+    async fn config_turn_deadline_reaches_the_runner() {
+        let (dir, path) = write_budget_config("set", "\n[budget]\nturn_deadline_seconds = 180\n");
+        let app = AiDENsApp::from_config(path).build().await.unwrap();
+        assert_eq!(app.max_turn_millis(), 180_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn absent_turn_deadline_keeps_the_runner_default() {
+        let (dir, path) = write_budget_config("default", "");
+        let app = AiDENsApp::from_config(path).build().await.unwrap();
+        assert_eq!(app.max_turn_millis(), 30_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn out_of_range_turn_deadline_fails_the_build() {
+        let (dir, path) = write_budget_config("zero", "\n[budget]\nturn_deadline_seconds = 0\n");
+        let err = AiDENsApp::from_config(path).build().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("budget.turn_deadline_seconds"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_memory_config(name: &str, memory_mode: &str, store_root: &str) -> (PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "aidens-app-kit-memory-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aidens.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+app_id = "memory-app"
+profile_id = "chat-only"
+memory_mode = "{memory_mode}"
+receipt_level = "standard"
+
+[provider]
+kind = "mock"
+model = "mock-model"
+mock_response = "ok"
+
+[receipts]
+store_root = "receipts"
+
+[memory]
+store_root = "{store_root}"
+"#
+            ),
+        )
+        .unwrap();
+        (dir, path.display().to_string())
+    }
+
+    #[test]
+    fn memory_target_for_config_resolves_root_and_app_namespace() {
+        let (dir, path) = write_memory_config("target", "optional", "mem");
+        let target = memory_target_for_config(&path).unwrap();
+        assert_eq!(target.store_root, dir.join("mem"));
+        assert_eq!(target.namespace, "memory-app");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn config_memory_root_grounds_the_run_and_receipts_the_injection() {
+        let (dir, path) = write_memory_config("ground", "optional", "mem");
+        let target = memory_target_for_config(&path).unwrap();
+        let app = AiDENsApp::from_config(path)
+            .memory_mock_embedder_not_semantic()
+            .build()
+            .await
+            .unwrap();
+        // Nothing stored yet: grounding ran and says it injected nothing.
+        let output = app.run_once("anything").await.unwrap();
+        assert!(
+            output.receipt.warnings.contains(&format!(
+                "memory-grounding:durable-namespace:{}",
+                target.namespace
+            )),
+            "{:?}",
+            output.receipt.warnings
+        );
+        assert!(output
+            .receipt
+            .warnings
+            .contains(&"memory-grounding:durable-injected:none".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disabled_memory_mode_never_grounds_even_with_a_root() {
+        let (dir, path) = write_memory_config("disabled", "disabled", "mem");
+        let app = AiDENsApp::from_config(path)
+            .memory_mock_embedder_not_semantic()
+            .build()
+            .await
+            .unwrap();
+        let output = app.run_once("anything").await.unwrap();
+        assert!(!output
+            .receipt
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("memory-grounding:")));
+        assert!(
+            !dir.join("mem").exists(),
+            "disabled memory must not create a store"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

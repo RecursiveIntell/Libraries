@@ -197,6 +197,10 @@ pub enum Command {
         /// Native tool-calling probe receipt (JSON) for the configured Ollama model.
         #[arg(long)]
         probe_receipt: Option<String>,
+        /// Embedder for run-path memory grounding. `mock` is exact-text only
+        /// and is labelled as such in the receipts.
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        memory_embedder: MemoryEmbedderArg,
         /// Permit grants (PermitGrantV1 or approved ApprovalDecisionV1 JSON).
         /// Same semantics as `agent run --permit-json`. Without it, side-effect
         /// and network tools stay blocked (D-G4).
@@ -320,23 +324,32 @@ pub enum MemoryCommand {
         out: Option<String>,
     },
     /// Durable, operator-owned memory root. Non-authoritative `add_fact`.
+    /// Give `--root` and `--ns`, or `--config` to use the app's
+    /// `[memory].store_root` and its app id as the namespace (the same
+    /// target `aidens run --config` reads).
     Add {
-        #[arg(long)]
-        root: String,
+        #[arg(long, required_unless_present = "config")]
+        root: Option<String>,
         #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
         embedder: MemoryEmbedderArg,
-        #[arg(long)]
-        ns: String,
+        #[arg(long, required_unless_present = "config")]
+        ns: Option<String>,
+        /// App config file; supplies the root and namespace.
+        #[arg(long, conflicts_with_all = ["root", "ns"])]
+        config: Option<String>,
         content: String,
     },
     /// Namespace-scoped search over the durable root.
     Search {
-        #[arg(long)]
-        root: String,
+        #[arg(long, required_unless_present = "config")]
+        root: Option<String>,
         #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
         embedder: MemoryEmbedderArg,
-        #[arg(long)]
-        ns: String,
+        #[arg(long, required_unless_present = "config")]
+        ns: Option<String>,
+        /// App config file; supplies the root and namespace.
+        #[arg(long, conflicts_with_all = ["root", "ns"])]
+        config: Option<String>,
         #[arg(long, default_value_t = 5)]
         top_k: usize,
         query: String,
@@ -804,10 +817,28 @@ pub fn run(cli: Cli) -> Result<String> {
         Command::Run {
             config,
             probe_receipt,
+            memory_embedder,
             permit_json,
             revocation_json,
             prompt,
-        } => run_once_command_full(config, prompt, permit_json, revocation_json, probe_receipt),
+        } => {
+            let revocations = revocation_json
+                .as_deref()
+                .map(revocations_from_json)
+                .transpose()?
+                .unwrap_or_default();
+            run_once_with_options(
+                config,
+                prompt,
+                RunOnceOptions {
+                    permit_json,
+                    revocations: Some(revocations),
+                    web_provider: None,
+                    probe_receipt,
+                    memory_mock_embedder: matches!(memory_embedder, MemoryEmbedderArg::Mock),
+                },
+            )
+        }
         Command::RunTestAgent {
             config,
             prompt,
@@ -1253,15 +1284,23 @@ pub fn memory_command(command: MemoryCommand) -> Result<String> {
             root,
             embedder,
             ns,
+            config,
             content,
-        } => memory_durable_add_command(&root, embedder, &ns, &content),
+        } => {
+            let (root, ns) = memory_target(root, ns, config)?;
+            memory_durable_add_command(&root, embedder, &ns, &content)
+        }
         MemoryCommand::Search {
             root,
             embedder,
             ns,
+            config,
             top_k,
             query,
-        } => memory_durable_search_command(&root, embedder, &ns, top_k, &query),
+        } => {
+            let (root, ns) = memory_target(root, ns, config)?;
+            memory_durable_search_command(&root, embedder, &ns, top_k, &query)
+        }
         MemoryCommand::Supersede {
             root,
             embedder,
@@ -1325,6 +1364,23 @@ fn durable_embedder(embedder: MemoryEmbedderArg) -> aidens_memory_kit::durable::
                 dimensions: 768,
             }
         }
+    }
+}
+
+/// Resolve the durable root and namespace from explicit flags or from the
+/// app config. Never guesses: with neither, it is a typed error.
+fn memory_target(
+    root: Option<String>,
+    ns: Option<String>,
+    config: Option<String>,
+) -> Result<(String, String)> {
+    match (root, ns, config) {
+        (Some(root), Some(ns), None) => Ok((root, ns)),
+        (None, None, Some(config)) => {
+            let target = aidens_app_kit::memory_target_for_config(&config)?;
+            Ok((target.store_root.display().to_string(), target.namespace))
+        }
+        _ => bail!("memory-target-ambiguous: give --root and --ns, or --config"),
     }
 }
 
@@ -2082,6 +2138,8 @@ pub struct RunOnceOptions {
     pub revocations: Option<Vec<aidens_permit_kit::PermitRevocationV1>>,
     pub web_provider: Option<Arc<dyn WebSearchProvider>>,
     pub probe_receipt: Option<String>,
+    /// Run-path memory grounding with the exact-text mock embedder.
+    pub memory_mock_embedder: bool,
 }
 
 /// `aidens run [--probe-receipt]` without permits.
@@ -2131,6 +2189,7 @@ pub fn run_once_command_full(
             revocations: Some(revocations),
             web_provider: None,
             probe_receipt,
+            memory_mock_embedder: false,
         },
     )
 }
@@ -2188,6 +2247,7 @@ pub fn run_once_with_web_provider_and_revocations(
             revocations,
             web_provider,
             probe_receipt: None,
+            memory_mock_embedder: false,
         },
     )
 }
@@ -2207,6 +2267,7 @@ pub fn run_once_with_options(
         revocations,
         web_provider,
         probe_receipt,
+        memory_mock_embedder,
     } = options;
     let mut permit_policy = permit_json
         .as_deref()
@@ -2234,6 +2295,9 @@ pub fn run_once_with_options(
         }
         if let Some(provider) = web_provider {
             builder = builder.web_provider(provider);
+        }
+        if memory_mock_embedder {
+            builder = builder.memory_mock_embedder_not_semantic();
         }
         let app = builder.build().await?;
         app.run_once(prompt).await

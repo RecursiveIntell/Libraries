@@ -196,3 +196,127 @@ fn cli_supersede_is_refused_with_typed_error() {
         "typed refusal expected, got: {stderr}"
     );
 }
+
+// ---- remember -> run: one app config drives both the store and the run ----
+
+fn aidens(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(bin())
+        .args(args)
+        .output()
+        .expect("spawn aidens");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A mock model that echoes the whole prompt it was given, so the test can
+/// see exactly what reached the model. Mock model + mock embedder: this is a
+/// plumbing and isolation witness, not a semantic-quality one.
+fn write_app(dir: &std::path::Path, app_id: &str, memory_root: &std::path::Path) -> String {
+    std::fs::create_dir_all(dir).expect("app dir");
+    let path = dir.join("aidens.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+app_id = "{app_id}"
+profile_id = "chat-only"
+memory_mode = "optional"
+receipt_level = "standard"
+
+[provider]
+kind = "mock"
+model = "mock-model"
+mock_response = "MODEL SAW: {{{{last_user_message}}}}"
+
+[receipts]
+store_root = "receipts"
+
+[memory]
+store_root = "{}"
+"#,
+            memory_root.display()
+        ),
+    )
+    .expect("write config");
+    path.display().to_string()
+}
+
+#[test]
+fn cli_fact_remembered_through_app_config_reaches_that_apps_next_run() {
+    let dir = temp_root("remember-run");
+    let memory = dir.join("shared-memory");
+    let app_a = write_app(&dir.join("a"), "app-a", &memory);
+    let app_b = write_app(&dir.join("b"), "app-b", &memory);
+    let canary = unique_canary("remember");
+    let fact = format!("the launch code word is {canary}");
+
+    let (ok, stdout, stderr) = aidens(&[
+        "memory",
+        "add",
+        "--config",
+        &app_a,
+        "--embedder",
+        "mock",
+        &fact,
+    ]);
+    assert!(ok, "add failed: {stdout}{stderr}");
+    assert!(stdout.contains("\"namespace\": \"app-a\""), "{stdout}");
+
+    // Same app, new process: the fact is in the prompt the model received.
+    let (ok, stdout, stderr) = aidens(&[
+        "run",
+        "--config",
+        &app_a,
+        "--memory-embedder",
+        "mock",
+        &fact,
+    ]);
+    assert!(ok, "run a failed: {stdout}{stderr}");
+    assert!(stdout.contains("REMEMBERED CONTEXT begin"), "{stdout}");
+    assert_eq!(
+        stdout.matches(canary.as_str()).count(),
+        2,
+        "canary once from the prompt and once from memory: {stdout}"
+    );
+
+    // Negative control: another app on the SAME durable root must not see it.
+    let question = "what is the launch code word";
+    let (ok, stdout, stderr) = aidens(&[
+        "run",
+        "--config",
+        &app_b,
+        "--memory-embedder",
+        "mock",
+        question,
+    ]);
+    assert!(ok, "run b failed: {stdout}{stderr}");
+    assert!(!stdout.contains(&canary), "namespace leak: {stdout}");
+    assert!(!stdout.contains("REMEMBERED CONTEXT begin"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_memory_add_refuses_config_together_with_root() {
+    let dir = temp_root("conflict");
+    let app = write_app(&dir.join("a"), "app-a", &dir.join("m"));
+    let (ok, _stdout, stderr) = aidens(&[
+        "memory",
+        "add",
+        "--config",
+        &app,
+        "--root",
+        "/tmp/x",
+        "--ns",
+        "n",
+        "--embedder",
+        "mock",
+        "fact",
+    ]);
+    assert!(!ok);
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

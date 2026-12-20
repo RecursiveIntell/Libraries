@@ -920,8 +920,11 @@ async fn durable_grounding_with_root_queries_root_and_records_injection_receipts
             .as_nanos()
     ));
     let spec = p26_loop_spec(true, AgentMemoryModeV1::CanonicalSeam, false);
+    // Labelled mock embedder: this witness is about routing and receipts and
+    // must not depend on a live embedding service.
     let loopv = PlanActVerifyLoopV1::new(spec)
         .memory_store_root(&root)
+        .memory_mock_embedder_not_semantic()
         .provider_mock_response("final");
     let output = loopv
         .execute("durable run injection probe")
@@ -1812,4 +1815,224 @@ async fn g2_local_policy_with_ollama_config_routes_to_real_ollama() {
         "Local policy with ollama config must reach the real HTTP boundary"
     );
     let _ = std::fs::remove_dir_all(&sandbox);
+}
+
+// ---- run-path durable memory grounding (`aidens run` + `[memory].store_root`) ----
+
+struct PromptCapturingProvider {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl AiDENsProvider for PromptCapturingProvider {
+    fn provider_kind(&self) -> &str {
+        "mock"
+    }
+
+    fn model(&self) -> Option<&str> {
+        None
+    }
+
+    fn capabilities(&self) -> aidens_provider_kit::ProviderCapabilitiesV1 {
+        aidens_provider_kit::ProviderCapabilitiesV1::executable_by_backend(self.provider_kind())
+    }
+
+    async fn complete(
+        &self,
+        request: AiDENsCompletionRequestV1,
+    ) -> anyhow::Result<AiDENsCompletionResponseV1> {
+        let joined = request
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.seen.lock().unwrap().push(joined);
+        Ok(AiDENsCompletionResponseV1 {
+            text: "answered".into(),
+            provider_kind: "mock".into(),
+            model: None,
+            tool_calls: Vec::new(),
+            prompt_eval_count: None,
+            eval_count: None,
+        })
+    }
+}
+
+fn run_memory_root(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "aidens-run-memory-{name}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    root
+}
+
+fn mock_embedder() -> aidens_memory_kit::durable::EmbedderChoiceV1 {
+    aidens_memory_kit::durable::EmbedderChoiceV1::MockDeterministicNotSemantic { dimensions: 64 }
+}
+
+async fn run_with_memory(
+    grounding: Option<RunMemoryGroundingV1>,
+    receipts: &std::path::Path,
+    prompt: &str,
+) -> (anyhow::Result<AiDENsRunOutput>, Vec<String>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = AiDENsRunner::builder()
+        .app_id("run-memory")
+        .provider(Arc::new(PromptCapturingProvider { seen: seen.clone() }))
+        .tools(ToolRegistryV1::default())
+        .canonical_receipt_log_config(CanonicalEventLogConfig::for_root(
+            receipts.display().to_string(),
+        ));
+    if let Some(grounding) = grounding {
+        builder = builder.memory_grounding(grounding);
+    }
+    let runner = builder.build().unwrap();
+    let output = runner.run(AiDENsRunInput::new(prompt)).await;
+    let prompts = seen.lock().unwrap().clone();
+    (output, prompts)
+}
+
+/// Mock embedder: this asserts identity and plumbing, not semantic quality.
+#[tokio::test]
+async fn run_path_injects_a_remembered_fact_into_the_model_prompt() {
+    let root = run_memory_root("inject");
+    let canary = format!("RUNMEM-{}", std::process::id());
+    let fact_id = {
+        let store =
+            aidens_memory_kit::durable::DurableMemoryStore::open(&root, mock_embedder()).unwrap();
+        store
+            .add_fact("app-a", &format!("the launch code word is {canary}"), None)
+            .await
+            .unwrap()
+    };
+    let grounding = RunMemoryGroundingV1 {
+        store_root: root.clone(),
+        namespace: "app-a".into(),
+        embedder: mock_embedder(),
+        required: false,
+        top_k: 3,
+    };
+    let (output, prompts) = run_with_memory(
+        Some(grounding),
+        &root.join("receipts"),
+        &format!("the launch code word is {canary}"),
+    )
+    .await;
+    let output = output.unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("[REMEMBERED CONTEXT begin"),
+        "prompt must carry the remembered block: {}",
+        prompts[0]
+    );
+    assert!(prompts[0].matches(canary.as_str()).count() >= 2);
+    assert!(
+        output
+            .receipt
+            .warnings
+            .contains(&format!("memory-grounding:durable-injected:{fact_id}")),
+        "{:?}",
+        output.receipt.warnings
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn run_path_does_not_inject_another_namespaces_fact() {
+    let root = run_memory_root("isolation");
+    let canary = format!("RUNMEM-ISO-{}", std::process::id());
+    {
+        let store =
+            aidens_memory_kit::durable::DurableMemoryStore::open(&root, mock_embedder()).unwrap();
+        store
+            .add_fact("app-b", &format!("secret {canary}"), None)
+            .await
+            .unwrap();
+    }
+    let grounding = RunMemoryGroundingV1 {
+        store_root: root.clone(),
+        namespace: "app-a".into(),
+        embedder: mock_embedder(),
+        required: false,
+        top_k: 3,
+    };
+    let (output, prompts) = run_with_memory(
+        Some(grounding),
+        &root.join("receipts"),
+        "what is the secret",
+    )
+    .await;
+    let output = output.unwrap();
+    assert!(!prompts[0].contains(&canary), "{}", prompts[0]);
+    assert!(!prompts[0].contains("[REMEMBERED CONTEXT begin"));
+    assert!(output
+        .receipt
+        .warnings
+        .contains(&"memory-grounding:durable-injected:none".to_string()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn run_path_without_grounding_config_leaves_the_prompt_untouched() {
+    let root = run_memory_root("off");
+    let (output, prompts) = run_with_memory(None, &root.join("receipts"), "plain prompt").await;
+    let output = output.unwrap();
+    assert_eq!(prompts[0], "plain prompt");
+    assert!(!output
+        .receipt
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("memory-grounding:")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The operator's canonical memory store must never be opened by an app.
+#[tokio::test]
+async fn run_path_optional_memory_refusal_is_receipted_and_required_fails_closed() {
+    let receipts = run_memory_root("refused");
+    let home = std::env::var("HOME").unwrap();
+    let canonical = std::path::PathBuf::from(home).join(".ares/semantic-memory.db");
+    let grounding = |required| RunMemoryGroundingV1 {
+        store_root: canonical.clone(),
+        namespace: "app-a".into(),
+        embedder: mock_embedder(),
+        required,
+        top_k: 3,
+    };
+    let (output, prompts) = run_with_memory(
+        Some(grounding(false)),
+        &receipts.join("opt"),
+        "plain prompt",
+    )
+    .await;
+    let output = output.unwrap();
+    assert_eq!(prompts[0], "plain prompt");
+    assert!(
+        output
+            .receipt
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("memory-grounding:refused:")),
+        "{:?}",
+        output.receipt.warnings
+    );
+
+    let (output, prompts) =
+        run_with_memory(Some(grounding(true)), &receipts.join("req"), "plain prompt").await;
+    let error = output.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("memory-grounding-required-failed"),
+        "{error:#}"
+    );
+    assert!(
+        prompts.is_empty(),
+        "required memory failure must not call the model"
+    );
+    let _ = std::fs::remove_dir_all(&receipts);
 }

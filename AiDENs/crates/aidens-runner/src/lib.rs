@@ -45,6 +45,7 @@ mod provider_tool;
 mod receipts;
 mod replay;
 
+pub use execution::RunMemoryGroundingV1;
 use execution::*;
 use finalization::*;
 use provider_tool::*;
@@ -69,6 +70,9 @@ pub struct PlanActVerifyLoopV1 {
     /// Operator-owned durable memory root. When set, canonical-seam grounding
     /// queries this root instead of any per-run store.
     memory_store_root: Option<std::path::PathBuf>,
+    /// Embedder for durable grounding. Production default is the local Ollama
+    /// `nomic-embed-text`; the labelled mock is for tests.
+    memory_embedder: aidens_memory_kit::durable::EmbedderChoiceV1,
     /// Test-only: route grounding through the temp-dir fixture path. Never set
     /// by the CLI or app builder.
     fixture_grounding_for_tests: bool,
@@ -109,6 +113,7 @@ impl PlanActVerifyLoopV1 {
             agency_policy: AgencyPolicyEngineV1::default(),
             agency_nudges: Arc::new(Mutex::new(NudgeLedgerV1::default())),
             memory_store_root: None,
+            memory_embedder: aidens_memory_kit::durable::EmbedderChoiceV1::ollama_nomic_default(),
             fixture_grounding_for_tests: false,
         }
     }
@@ -136,6 +141,16 @@ impl PlanActVerifyLoopV1 {
     /// Operator-owned durable memory root for canonical-seam grounding.
     pub fn memory_store_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.memory_store_root = Some(root.into());
+        self
+    }
+
+    /// Use the deterministic hash embedder for durable grounding. Exact-text
+    /// matching only, labelled `mock-deterministic-not-semantic` in receipts.
+    pub fn memory_mock_embedder_not_semantic(mut self) -> Self {
+        self.memory_embedder =
+            aidens_memory_kit::durable::EmbedderChoiceV1::MockDeterministicNotSemantic {
+                dimensions: 64,
+            };
         self
     }
 
@@ -200,7 +215,7 @@ impl PlanActVerifyLoopV1 {
                         &self.spec,
                         &prompt,
                         root,
-                        aidens_memory_kit::durable::EmbedderChoiceV1::ollama_nomic_default(),
+                        self.memory_embedder.clone(),
                     )
                     .await
                 }
@@ -827,6 +842,7 @@ pub struct AiDENsRunner {
     canonical_receipts: Option<CanonicalEventLog>,
     agency_policy: AgencyPolicyEngineV1,
     agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    memory_grounding: Option<RunMemoryGroundingV1>,
 }
 
 impl std::fmt::Debug for AiDENsRunner {
@@ -881,6 +897,7 @@ impl AiDENsRunner {
             canonical_receipts: self.canonical_receipts.clone(),
             agency_policy: self.agency_policy.clone(),
             agency_nudges: self.agency_nudges.clone(),
+            memory_grounding: self.memory_grounding.clone(),
         })
         .execute_with_tool_policy(input, tool_exposure_policy)
         .await
@@ -898,6 +915,11 @@ impl AiDENsRunner {
         self.canonical_receipts
             .as_ref()
             .map(CanonicalEventLog::config)
+    }
+
+    /// The turn deadline this runner enforces, in milliseconds.
+    pub fn max_turn_millis(&self) -> u64 {
+        self.budget.max_turn_millis
     }
 
     pub fn provider_route(&self) -> ProviderRouteReportV1 {
@@ -943,6 +965,7 @@ pub struct TurnExecutorV1 {
     canonical_receipts: Option<CanonicalEventLog>,
     agency_policy: AgencyPolicyEngineV1,
     agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    memory_grounding: Option<RunMemoryGroundingV1>,
 }
 
 #[derive(Clone)]
@@ -957,6 +980,9 @@ pub struct TurnExecutorConfigV1 {
     pub canonical_receipts: Option<CanonicalEventLog>,
     pub agency_policy: AgencyPolicyEngineV1,
     pub agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    /// Durable-memory grounding for the run path; `None` leaves the prompt
+    /// untouched.
+    pub memory_grounding: Option<RunMemoryGroundingV1>,
 }
 
 impl std::fmt::Debug for TurnExecutorV1 {
@@ -986,6 +1012,7 @@ impl TurnExecutorV1 {
             canonical_receipts: config.canonical_receipts,
             agency_policy: config.agency_policy,
             agency_nudges: config.agency_nudges,
+            memory_grounding: config.memory_grounding,
         }
     }
 
@@ -1084,6 +1111,54 @@ impl TurnExecutorV1 {
                 "provider unavailable: {}",
                 provider_route.reason_codes.join(",")
             ));
+        }
+
+        let mut input = input;
+        if let Some(grounding) = &self.memory_grounding {
+            match ground_run_prompt(grounding, &input.prompt).await {
+                Ok(outcome) => {
+                    run_receipt.warnings.extend(outcome.receipts);
+                    if let Some(block) = outcome.block {
+                        input.prompt = format!("{}\n\n{block}", input.prompt);
+                    }
+                }
+                Err(error) if grounding.required => {
+                    let reason_codes = vec![
+                        "memory-grounding-required-failed".to_string(),
+                        format!("memory-grounding:{error}"),
+                    ];
+                    run_receipt.warnings.extend(reason_codes.clone());
+                    let completed_turn = turn_receipt.complete(TurnFinalStateV1::StopRuleTriggered);
+                    run_receipt.turn_receipts.push(completed_turn);
+                    let completed = run_receipt.complete();
+                    let control_records = self.failure_control_records(
+                        &ctx,
+                        "memory-grounding",
+                        &reason_codes,
+                        serde_json::json!({
+                            "store_root": grounding.store_root.display().to_string(),
+                            "namespace": grounding.namespace.clone(),
+                            "required": true,
+                        }),
+                    )?;
+                    self.persist_completed_with_records(
+                        completed,
+                        &tool_exposure,
+                        control_records,
+                    )?;
+                    return Err(anyhow!("memory-grounding-required-failed: {error}"));
+                }
+                Err(error) => {
+                    // Optional memory: say exactly what was not used and go on
+                    // without remembered context.
+                    run_receipt
+                        .warnings
+                        .push(format!("memory-grounding:{error}"));
+                    run_receipt
+                        .warnings
+                        .push("memory-grounding:durable-injected:none".into());
+                }
+            }
         }
 
         let mut tool_results = Vec::<ToolCallResultV1>::new();
@@ -1976,6 +2051,7 @@ pub struct AiDENsRunnerBuilder {
     canonical_receipt_log_config: Option<CanonicalEventLogConfig>,
     agency_policy: AgencyPolicyEngineV1,
     agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    memory_grounding: Option<RunMemoryGroundingV1>,
 }
 
 impl Default for AiDENsRunnerBuilder {
@@ -1992,6 +2068,7 @@ impl Default for AiDENsRunnerBuilder {
             canonical_receipt_log_config: None,
             agency_policy: AgencyPolicyEngineV1::default(),
             agency_nudges: Arc::new(Mutex::new(NudgeLedgerV1::default())),
+            memory_grounding: None,
         }
     }
 }
@@ -2059,6 +2136,21 @@ impl AiDENsRunnerBuilder {
         self
     }
 
+    /// Ground each run in the app's durable memory root before the model is
+    /// called. Off by default.
+    pub fn memory_grounding(mut self, grounding: RunMemoryGroundingV1) -> Self {
+        self.memory_grounding = Some(grounding);
+        self
+    }
+
+    /// Set only the per-turn wall-clock limit, keeping the other budget
+    /// limits. Zero is refused at `build()` by the config layer; here it is
+    /// clamped to one millisecond so a turn can never be unbounded.
+    pub fn max_turn_millis(mut self, max_turn_millis: u64) -> Self {
+        self.budget.max_turn_millis = max_turn_millis.max(1);
+        self
+    }
+
     pub fn run_reports(mut self, reports: RunReportLedger) -> Self {
         self.run_reports = reports;
         self
@@ -2104,6 +2196,7 @@ impl AiDENsRunnerBuilder {
             canonical_receipts,
             agency_policy: self.agency_policy,
             agency_nudges: self.agency_nudges,
+            memory_grounding: self.memory_grounding,
         })
     }
 }

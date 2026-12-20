@@ -576,9 +576,19 @@ fn render_mock_response_template(template: &str, request: &AiDENsCompletionReque
         .and_then(|output| output.get("content"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
+    // The newest user message, exactly as the provider received it. Lets a
+    // fixture show what reached the model (prompt plus any grounding).
+    let last_user_message = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.as_str())
+        .unwrap_or_default();
     template
         .replace("{{last_tool_output_text}}", &last_tool_output_text)
         .replace("{{last_tool_content}}", last_tool_content)
+        .replace("{{last_user_message}}", last_user_message)
         .to_string()
 }
 
