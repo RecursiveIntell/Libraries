@@ -1,6 +1,6 @@
 use claim_ledger::{
-    compact_ledger, compact_ledger_from_snapshot, compute_entry_digest, verify_compaction,
-    verify_snapshot, CompactionPolicy, LedgerEntry, LedgerEvent, SupportState,
+    compact_ledger, compact_ledger_from_snapshot, compute_entry_digest, compute_snapshot_digest,
+    verify_compaction, verify_snapshot, CompactionPolicy, LedgerEntry, LedgerEvent, SupportState,
     UnprojectableEventPolicy,
 };
 
@@ -57,6 +57,126 @@ fn projected_entries() -> Vec<LedgerEntry> {
         },
     );
     entries
+}
+
+fn contradiction_entries(resolution: Option<&str>) -> Vec<LedgerEntry> {
+    let mut entries = Vec::new();
+    append(
+        &mut entries,
+        LedgerEvent::ClaimAdded {
+            claim_id: "claim-1".into(),
+            source_id: "semantic-memory:fact:fact-1".into(),
+            span_id: "span-1".into(),
+            normalized_claim: "the claim".into(),
+        },
+    );
+    append(
+        &mut entries,
+        LedgerEvent::SupportJudgment {
+            support_judgment_id: "judgment-1".into(),
+            claim_id: "claim-1".into(),
+            evidence_bundle_ref: "bundle-1".into(),
+            support_state: SupportState::Supported,
+            method: "operator".into(),
+        },
+    );
+    append(
+        &mut entries,
+        LedgerEvent::ContradictionCandidate {
+            contradiction_id: "contradiction-1".into(),
+            claim_refs: vec!["claim-1".into()],
+            pattern: "test".into(),
+            rationale: "conflict".into(),
+        },
+    );
+    if let Some(resolution) = resolution {
+        append(
+            &mut entries,
+            LedgerEvent::ContradictionResolved {
+                contradiction_resolution_receipt_id: "resolution-1".into(),
+                contradiction_id: "contradiction-1".into(),
+                resolution: resolution.into(),
+                affected_claim_refs: vec!["claim-1".into()],
+            },
+        );
+    }
+    entries
+}
+
+fn projected_support(entries: &[LedgerEntry]) -> Vec<(String, SupportState)> {
+    compact_ledger(
+        entries,
+        &CompactionPolicy {
+            retain_tail_entries: 0,
+            unprojectable_events: UnprojectableEventPolicy::FailClosed,
+        },
+    )
+    .unwrap()
+    .snapshot
+    .claim_support
+    .into_iter()
+    .map(|support| (support.claim_id, support.support_state))
+    .collect()
+}
+
+#[test]
+fn unresolved_contradiction_candidate_does_not_change_claim_support() {
+    let entries = contradiction_entries(None);
+    assert_eq!(
+        projected_support(&entries),
+        vec![("claim-1".into(), SupportState::Supported)]
+    );
+}
+
+#[test]
+fn confirmed_contradiction_changes_affected_claim_support() {
+    let entries = contradiction_entries(Some("confirmed"));
+    assert_eq!(
+        projected_support(&entries),
+        vec![("claim-1".into(), SupportState::Contradicted)]
+    );
+}
+
+#[test]
+fn rejected_contradiction_preserves_prior_claim_support() {
+    let entries = contradiction_entries(Some("rejected"));
+    assert_eq!(
+        projected_support(&entries),
+        vec![("claim-1".into(), SupportState::Supported)]
+    );
+}
+
+#[test]
+fn compaction_repairs_legacy_candidate_only_snapshot_support() {
+    let mut legacy_snapshot = compact_ledger(
+        &contradiction_entries(None),
+        &CompactionPolicy {
+            retain_tail_entries: 0,
+            unprojectable_events: UnprojectableEventPolicy::FailClosed,
+        },
+    )
+    .unwrap()
+    .snapshot;
+    // Model a verified v1 snapshot created by the old buggy projector.
+    legacy_snapshot.claim_support[0].support_state = SupportState::Contradicted;
+    legacy_snapshot.snapshot_digest = compute_snapshot_digest(&legacy_snapshot).unwrap();
+
+    let repaired = compact_ledger_from_snapshot(
+        Some(&legacy_snapshot),
+        &[],
+        &CompactionPolicy {
+            retain_tail_entries: 0,
+            unprojectable_events: UnprojectableEventPolicy::FailClosed,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        repaired.snapshot.claim_support,
+        vec![claim_ledger::SnapshotClaimSupport {
+            claim_id: "claim-1".into(),
+            support_state: SupportState::Supported,
+        }]
+    );
 }
 
 #[test]
@@ -237,4 +357,25 @@ fn snapshot_preserves_last_writer_content_link() {
         compacted.snapshot.content_to_claim_links[0].claim_id,
         "claim-a"
     );
+}
+
+#[test]
+fn compaction_replay_preserves_confirmed_support_across_later_resolution_event() {
+    let mut entries = projected_entries();
+    append(
+        &mut entries,
+        LedgerEvent::ContradictionResolved {
+            contradiction_resolution_receipt_id: "resolution-2".into(),
+            contradiction_id: "contradiction-1".into(),
+            resolution: "rejected".into(),
+            affected_claim_refs: vec!["claim-1".into()],
+        },
+    );
+    let policy = |retain_tail_entries| CompactionPolicy {
+        retain_tail_entries,
+        unprojectable_events: UnprojectableEventPolicy::FailClosed,
+    };
+    let full = compact_ledger(&entries, &policy(0)).unwrap();
+    let replayed = compact_ledger_from_snapshot(Some(&full.snapshot), &[], &policy(0)).unwrap();
+    assert_eq!(full.snapshot.claim_support, replayed.snapshot.claim_support);
 }
