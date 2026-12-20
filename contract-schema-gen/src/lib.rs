@@ -41,6 +41,10 @@ const SCHEMA_SPECS: &[SchemaSpec] = &[
     },
     SchemaSpec {
         name: "oracle-assessment.schema.json",
+        writer: write_schema::<kernel_oracles::OracleAssessmentV1>,
+    },
+    SchemaSpec {
+        name: "oracle-assessment-v2.schema.json",
         writer: write_schema::<kernel_oracles::OracleAssessment>,
     },
     SchemaSpec {

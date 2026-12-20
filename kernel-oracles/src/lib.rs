@@ -21,10 +21,25 @@ pub struct OracleSliceSelectionPolicy {
     pub max_exact_nodes: usize,
 }
 
+// Frozen compatibility shape for the original OracleAssessment wire schema.
+// This is only for legacy schema generation and decoding; current producers
+// use OracleAssessment and never synthesize the old support fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(title = "OracleAssessment")]
+pub struct OracleAssessmentV1 {
+    pub slice_id: OracleSliceId,
+    pub mode: OracleMode,
+    pub supported: bool,
+    pub satisfied_constraint_count: usize,
+    pub selected_region_ids: Vec<RegionId>,
+    pub selection_policy: OracleSliceSelectionPolicy,
+}
+
 /// Slice-assessment metadata. `eligible_for_bounded_assessment` says the
 /// selected slice fits the bounded envelope and has no compile degradation.
 /// `supported` stays unevaluated until an actual support evaluator runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(title = "OracleAssessmentV2")]
 pub struct OracleAssessment {
     pub slice_id: OracleSliceId,
     pub mode: OracleMode,

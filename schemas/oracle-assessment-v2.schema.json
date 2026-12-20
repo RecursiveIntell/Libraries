@@ -1,0 +1,80 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "OracleMode": {
+      "enum": [
+        "exact_bounded",
+        "conservative_fallback"
+      ],
+      "type": "string"
+    },
+    "OracleSliceSelectionPolicy": {
+      "properties": {
+        "max_exact_nodes": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "policy_name": {
+          "type": "string"
+        },
+        "prefers_bounded_regions": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "max_exact_nodes",
+        "policy_name",
+        "prefers_bounded_regions"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Slice-assessment metadata. `eligible_for_bounded_assessment` says the selected slice fits the bounded envelope and has no compile degradation. `supported` stays unevaluated until an actual support evaluator runs.",
+  "properties": {
+    "eligible_for_bounded_assessment": {
+      "default": false,
+      "description": "Whether the selected slice qualifies for the bounded assessment path.",
+      "type": "boolean"
+    },
+    "mode": {
+      "$ref": "#/definitions/OracleMode"
+    },
+    "satisfied_constraint_count": {
+      "description": "`None` until a constraint evaluator actually checks satisfaction.",
+      "format": "uint",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "selected_region_ids": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "selection_policy": {
+      "$ref": "#/definitions/OracleSliceSelectionPolicy"
+    },
+    "slice_id": {
+      "type": "string"
+    },
+    "supported": {
+      "description": "`Some(true/false)` only after a support evaluator has run; `None` means support was not evaluated on this path.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "mode",
+    "selected_region_ids",
+    "selection_policy",
+    "slice_id"
+  ],
+  "title": "OracleAssessmentV2",
+  "type": "object"
+}
