@@ -229,18 +229,13 @@ pub(crate) fn rebuild_hnsw_from_sqlite(
         config.dimensions, config.m, config.ef_construction, config.max_elements
     );
 
-    // Deterministic artifact manifest digest from canonical BTreeMap key ordering.
-    let artifact_manifest_digest = format!(
-        "hnsw-manifest:v1:facts={},chunks={},msgs={},episodes={}:{}",
-        fact_inserts.len(),
-        chunk_inserts.len(),
-        message_inserts.len(),
-        episode_inserts.len(),
-        serde_json::to_string(&(
-            fact_inserts.keys().take(100).collect::<Vec<_>>(),
-            chunk_inserts.keys().take(100).collect::<Vec<_>>(),
-        ))
-        .unwrap_or_default()
+    // Deterministic artifact manifest digest over the complete, ordered
+    // membership of every artifact kind (see `hnsw_manifest_digest`).
+    let artifact_manifest_digest = hnsw_manifest_digest(
+        &fact_inserts,
+        &chunk_inserts,
+        &message_inserts,
+        &episode_inserts,
     );
 
     let receipt = VectorArtifactBuildReceiptV1 {
@@ -395,4 +390,108 @@ pub(crate) fn recover_hnsw_sidecar_sync(
         Ok(())
     })?;
     Ok(recovered_index)
+}
+
+/// Digest the complete membership of an HNSW artifact manifest.
+///
+/// Binds every key of every artifact kind, in `BTreeMap` order, rather than a
+/// truncated prefix. Each key is length-prefixed under a kind tag, so distinct
+/// memberships cannot serialize to the same byte stream. The counts are kept in
+/// the readable prefix for operators.
+fn hnsw_manifest_digest(
+    facts: &BTreeMap<String, ()>,
+    chunks: &BTreeMap<String, ()>,
+    messages: &BTreeMap<String, ()>,
+    episodes: &BTreeMap<String, ()>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hnsw-manifest:v2\0");
+    for (kind, keys) in [
+        ("facts", facts),
+        ("chunks", chunks),
+        ("messages", messages),
+        ("episodes", episodes),
+    ] {
+        hasher.update(kind.as_bytes());
+        hasher.update(&(keys.len() as u64).to_be_bytes());
+        for key in keys.keys() {
+            hasher.update(&(key.len() as u64).to_be_bytes());
+            hasher.update(key.as_bytes());
+        }
+    }
+    format!(
+        "hnsw-manifest:v2:facts={},chunks={},msgs={},episodes={}:{}",
+        facts.len(),
+        chunks.len(),
+        messages.len(),
+        episodes.len(),
+        hasher.finalize().to_hex()
+    )
+}
+
+#[cfg(test)]
+mod manifest_digest_tests {
+    use super::*;
+
+    fn map(keys: impl IntoIterator<Item = String>) -> BTreeMap<String, ()> {
+        keys.into_iter().map(|k| (k, ())).collect()
+    }
+
+    fn digest(
+        facts: &BTreeMap<String, ()>,
+        chunks: &BTreeMap<String, ()>,
+        messages: &BTreeMap<String, ()>,
+        episodes: &BTreeMap<String, ()>,
+    ) -> String {
+        hnsw_manifest_digest(facts, chunks, messages, episodes)
+    }
+
+    #[test]
+    fn keys_beyond_the_first_hundred_are_bound() {
+        let base: Vec<String> = (0..150).map(|i| format!("fact-{i:04}")).collect();
+        let mut altered = base.clone();
+        altered[120] = "fact-XXXX".to_string();
+        let empty = BTreeMap::new();
+        assert_ne!(
+            digest(&map(base), &empty, &empty, &empty),
+            digest(&map(altered), &empty, &empty, &empty),
+            "a change past the 100th key must change the digest"
+        );
+    }
+
+    #[test]
+    fn message_and_episode_membership_is_bound() {
+        let empty = BTreeMap::new();
+        let with_msg = map(["m1".to_string()]);
+        let with_ep = map(["e1".to_string()]);
+        let none = digest(&empty, &empty, &empty, &empty);
+        assert_ne!(none, digest(&empty, &empty, &with_msg, &empty));
+        assert_ne!(none, digest(&empty, &empty, &empty, &with_ep));
+        assert_ne!(
+            digest(&empty, &empty, &with_msg, &empty),
+            digest(&empty, &empty, &empty, &with_msg),
+            "same key under different kinds must not collide"
+        );
+    }
+
+    #[test]
+    fn key_boundaries_are_not_ambiguous() {
+        let empty = BTreeMap::new();
+        let split = map(["ab".to_string(), "c".to_string()]);
+        let joined = map(["a".to_string(), "bc".to_string()]);
+        assert_ne!(
+            digest(&split, &empty, &empty, &empty),
+            digest(&joined, &empty, &empty, &empty)
+        );
+    }
+
+    #[test]
+    fn identical_membership_is_deterministic() {
+        let facts = map(["x".to_string(), "y".to_string()]);
+        let empty = BTreeMap::new();
+        assert_eq!(
+            digest(&facts, &empty, &empty, &empty),
+            digest(&facts, &empty, &empty, &empty)
+        );
+    }
 }
