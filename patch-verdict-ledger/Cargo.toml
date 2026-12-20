@@ -1,0 +1,20 @@
+[package]
+name = "patch-verdict-ledger"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+llm-patch-loop = { path = "../llm-patch-loop" }
+typed-patch = { path = "../Primitives/typed-patch" }
+boundary-compiler = { path = "../boundary-compiler" }
+claim-ledger = { path = "../claim-ledger" }
+serde_json = "1"
+blake3 = { workspace = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

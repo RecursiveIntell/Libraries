@@ -435,7 +435,10 @@ name = "bitemporal-runtime"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "rusqlite",
+ "schemars 0.8.22",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
@@ -2181,25 +2184,6 @@ dependencies = [
 
 [[package]]
 name = "fib-quant"
-version = "0.1.0-alpha.1"
-dependencies = [
- "bincode 1.3.3",
- "blake3",
- "criterion 0.7.0",
- "half",
- "nalgebra 0.33.3",
- "proptest",
- "rand 0.8.7",
- "rand_chacha 0.3.1",
- "rand_distr 0.4.3",
- "serde",
- "serde_json",
- "statrs 0.17.1",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "fib-quant"
 version = "0.1.0-beta.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3af15d39f9a2932f9abfd3253334a20fd14f9e9222d6a1e8df81e2b17e1ebd00"
@@ -2214,6 +2198,25 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_distr 0.4.3",
  "rayon",
+ "serde",
+ "serde_json",
+ "statrs 0.17.1",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "fib-quant"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "bincode 1.3.3",
+ "blake3",
+ "criterion 0.7.0",
+ "half",
+ "nalgebra 0.33.3",
+ "proptest",
+ "rand 0.8.7",
+ "rand_chacha 0.3.1",
+ "rand_distr 0.4.3",
  "serde",
  "serde_json",
  "statrs 0.17.1",
@@ -3873,8 +3876,10 @@ dependencies = [
 name = "knowledge-runtime"
 version = "0.1.0"
 dependencies = [
+ "agent-evidence-workbench",
  "bitemporal-runtime",
  "chrono",
+ "claim-ledger",
  "constraint-compiler",
  "forge-memory-bridge",
  "kernel-execution",
@@ -4062,6 +4067,20 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "llm-patch-loop"
+version = "0.1.0"
+dependencies = [
+ "check-runner",
+ "effect-signature",
+ "llm-output-parser 0.2.0",
+ "sandbox-workspace",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "typed-patch",
 ]
 
 [[package]]
@@ -5000,6 +5019,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
+name = "patch-verdict-ledger"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "boundary-compiler",
+ "claim-ledger",
+ "llm-patch-loop",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "typed-patch",
+]
+
+[[package]]
 name = "pathdiff"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5096,9 +5129,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -5175,11 +5208,11 @@ dependencies = [
 
 [[package]]
 name = "poly-kv"
-version = "0.1.0-alpha.1"
+version = "0.2.0-alpha.1"
 dependencies = [
  "bincode 2.0.1",
  "blake3",
- "fib-quant 0.1.0-alpha.1",
+ "fib-quant 0.2.0-alpha.1",
  "quant-codec-core",
  "serde",
  "serde_json",
@@ -5449,7 +5482,7 @@ dependencies = [
 
 [[package]]
 name = "quant-codec-core"
-version = "0.1.0-alpha.1"
+version = "0.2.0-alpha.1"
 dependencies = [
  "blake3",
  "serde",
@@ -6248,6 +6281,7 @@ version = "0.8.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3fbf2ae1b8bc8e02df939598064d22402220cd5bbcca1c76f7d6a310974d5615"
 dependencies = [
+ "chrono",
  "dyn-clone",
  "indexmap 1.9.3",
  "schemars_derive 0.8.22",
@@ -6448,9 +6482,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -6470,18 +6504,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6512,9 +6546,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -8313,6 +8347,22 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "verdict-revalidation"
+version = "0.1.0"
+dependencies = [
+ "agent-graph",
+ "blake3",
+ "claim-ledger",
+ "llm-patch-loop",
+ "patch-verdict-ledger",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
 
 [[package]]
 name = "verification-adjudication"

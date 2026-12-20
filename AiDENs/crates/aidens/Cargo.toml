@@ -1,6 +1,7 @@
 [package]
 name = "aidens"
 version = "0.1.0"
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,6 +15,10 @@ aidens-app-kit = { path = "../aidens-app-kit" }
 aidens-contracts = { path = "../aidens-contracts" }
 aidens-kernel-kit = { path = "../aidens-kernel-kit" }
 aidens-profile-coding = { path = "../aidens-profile-coding" }
+aidens-profile-daemon = { path = "../aidens-profile-daemon" }
+aidens-profile-desktop = { path = "../aidens-profile-desktop" }
+aidens-profile-memory = { path = "../aidens-profile-memory" }
+aidens-profile-research = { path = "../aidens-profile-research" }
 aidens-runner = { path = "../aidens-runner" }
 serde.workspace = true
 thiserror.workspace = true

@@ -1,6 +1,5 @@
 use boundary_compiler_core::*;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn base_profile() -> BoundaryCompilerProfileV1 {
@@ -431,14 +430,12 @@ fn compile_results_are_serializable_receipt_artifacts() -> Result<(), serde_json
 }
 
 #[test]
-fn raw_digest_is_sha256_over_original_bytes_even_on_reject() {
+fn raw_digest_is_blake3_content_digest_over_original_bytes_even_on_reject() {
     let mut profile = BoundaryCompilerProfileV1::strict_json_default();
     profile.resource_ceilings.max_bytes = Some(4);
     let raw = br#"{"id":"evt-1"}"#;
     let result = compile_json_boundary(&profile, raw, None, &[]);
-    let mut hasher = Sha256::new();
-    hasher.update(raw);
-    let expected = format!("sha256:{:x}", hasher.finalize());
+    let expected = ContentDigest::compute(raw);
     assert_eq!(result.decision, BoundaryDecisionV1::Reject);
     assert_eq!(result.raw_digest, expected);
     assert_eq!(result.parse_receipt.raw_digest, expected);

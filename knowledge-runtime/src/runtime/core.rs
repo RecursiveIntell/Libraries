@@ -367,6 +367,8 @@ impl KnowledgeRuntime {
     /// This is the public equivalent for:
     /// `as_of(valid_t, recorded_t_or_before)`.
     ///
+    /// Both coordinates must be RFC 3339 timestamps. Malformed input is
+    /// rejected before routing, even when hybrid fallback is allowed.
     /// `valid_at` filters by projection-valid time, while
     /// `recorded_at_or_before` filters by importer transaction time.
     /// This method keeps the same warning behavior as the normal pipeline for
@@ -393,6 +395,17 @@ impl KnowledgeRuntime {
         valid_at: &str,
         recorded_at_or_before: &str,
     ) -> Result<(Vec<SearchResult>, QueryTrace), RuntimeError> {
+        for (field, value) in [
+            ("valid_at", valid_at),
+            ("recorded_at_or_before", recorded_at_or_before),
+        ] {
+            chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+                RuntimeError::InvalidConfig {
+                    field,
+                    reason: "expected an RFC 3339 timestamp".into(),
+                }
+            })?;
+        }
         let start = Instant::now();
         let trace_ctx = trace_ctx.unwrap_or_else(TraceCtx::generate);
         let scope = scope.unwrap_or(&self.config.default_scope);

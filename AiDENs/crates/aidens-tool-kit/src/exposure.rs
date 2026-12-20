@@ -54,3 +54,28 @@ impl ToolExposurePolicyV1 {
         self
     }
 }
+
+impl ToolExposurePolicyV1 {
+    /// Read-only tools plus permit-gated network tools: the research profile's policy.
+    pub fn research_default() -> Self {
+        Self::read_only_default().allowing_network_tools()
+    }
+
+    /// Let network (analysis-class) tools through the risk filter. They are
+    /// still blocked until a permit scoped to their endpoint is granted.
+    pub fn allowing_network_tools(mut self) -> Self {
+        self.allowed_risk_classes
+            .insert(CanonicalToolSideEffectClass::Analysis);
+        self
+    }
+
+    /// Apply [`Self::allowing_network_tools`] only when the bundle list turns
+    /// on a network tool; otherwise the policy is unchanged.
+    pub fn allowing_network_tools_for_bundles(self, enabled_bundles: &[String]) -> Self {
+        if crate::web_tool_bundles_enabled(enabled_bundles) {
+            self.allowing_network_tools()
+        } else {
+            self
+        }
+    }
+}

@@ -1312,3 +1312,139 @@ async fn p26_plan_act_verify_loop_coding_toolchain_applies_with_scoped_permit() 
         0
     );
 }
+
+struct TestDeadlineProvider {
+    late_ready: bool,
+    polled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl AiDENsProvider for TestDeadlineProvider {
+    fn provider_kind(&self) -> &str {
+        "mock"
+    }
+
+    fn model(&self) -> Option<&str> {
+        None
+    }
+
+    fn capabilities(&self) -> aidens_provider_kit::ProviderCapabilitiesV1 {
+        aidens_provider_kit::ProviderCapabilitiesV1::executable_by_backend(self.provider_kind())
+    }
+
+    async fn complete(
+        &self,
+        _request: AiDENsCompletionRequestV1,
+    ) -> anyhow::Result<AiDENsCompletionResponseV1> {
+        self.polled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if !self.late_ready {
+            return std::future::pending().await;
+        }
+        // A single non-yielding poll can return Ready after the timer expires.
+        std::thread::sleep(Duration::from_millis(700));
+        Ok(AiDENsCompletionResponseV1 {
+            text: "This late result must not escape".into(),
+            provider_kind: "mock".into(),
+            ..Default::default()
+        })
+    }
+}
+
+async fn assert_provider_deadline_is_receipted(late_ready: bool) {
+    let ledger = RunReportLedger::default();
+    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runner = AiDENsRunner::builder()
+        .provider(Arc::new(TestDeadlineProvider {
+            late_ready,
+            polled: polled.clone(),
+        }))
+        .run_reports(ledger.clone())
+        .budget(BudgetV1 {
+            max_tool_calls: 2,
+            max_retries: 2,
+            max_turn_millis: 500,
+        })
+        .build()
+        .unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.run(AiDENsRunInput::new("hello")),
+    )
+    .await
+    .expect("runner failed to terminate")
+    .unwrap();
+
+    assert!(polled.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        output.turn_receipt.final_state,
+        TurnFinalStateV1::BudgetExhausted
+    );
+    assert!(output.turn_receipt.blocked);
+    assert!(output.text.contains("turn-deadline-exceeded"));
+    assert!(!output.text.contains("late result"));
+    assert_eq!(output.receipt.budget_exhaustion_receipts.len(), 1);
+    assert!(output.receipt.tool_invocation_receipts.is_empty());
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger.list()[0].receipt_id, output.receipt.receipt_id);
+}
+
+#[tokio::test]
+async fn provider_deadline_bounds_a_pending_completion() {
+    assert_provider_deadline_is_receipted(false).await;
+}
+
+#[tokio::test]
+async fn provider_deadline_rejects_a_late_ready_completion() {
+    assert_provider_deadline_is_receipted(true).await;
+}
+
+#[tokio::test]
+async fn plan_act_verify_receipt_ids_are_content_derived_and_repeatable() {
+    let spec = p26_loop_spec(false, AgentMemoryModeV1::Fixture, false);
+    let first = PlanActVerifyLoopV1::new(spec.clone())
+        .execute("need provider config")
+        .await
+        .unwrap();
+    let second = PlanActVerifyLoopV1::new(spec.clone())
+        .execute("need provider config")
+        .await
+        .unwrap();
+
+    let abstention_id = |output: &PlanActVerifyLoopV1Output| {
+        output
+            .abstention_receipt
+            .as_ref()
+            .map(|receipt| receipt.receipt_id.clone())
+    };
+    let repair_id = |output: &PlanActVerifyLoopV1Output| {
+        output
+            .repair_plan
+            .as_ref()
+            .map(|repair| repair.repair_id.clone())
+    };
+    let finalization_id = |output: &PlanActVerifyLoopV1Output| {
+        output
+            .finalization
+            .as_ref()
+            .map(|finalization| finalization.receipt_id.clone())
+    };
+    assert!(abstention_id(&first).is_some());
+    assert_eq!(abstention_id(&first), abstention_id(&second));
+    assert_eq!(repair_id(&first), repair_id(&second));
+    assert_eq!(finalization_id(&first), finalization_id(&second));
+    assert_ne!(abstention_id(&first), finalization_id(&first));
+    assert!(first
+        .abstention_receipt
+        .as_ref()
+        .is_some_and(|receipt| !receipt.receipt_id.as_str().contains("local-process-seq")));
+
+    // A different agent spec scopes its receipts differently.
+    let mut other_spec = spec;
+    other_spec.agent_id = format!("{}-other", other_spec.agent_id);
+    let other = PlanActVerifyLoopV1::new(other_spec)
+        .execute("need provider config")
+        .await
+        .unwrap();
+    assert_ne!(abstention_id(&first), abstention_id(&other));
+}

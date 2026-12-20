@@ -53,8 +53,8 @@ def main() -> int:
             "forge-pilot execute_plan permit gate",
         ),
         require_pattern(
-            "LLM-Pipeline/src/tool_loop.rs",
-            r"\.execute\(\s*&tool_ctx,\s*&call,\s*request\.execution_permit\.as_ref\(\),\s*ctx\.cancel_flag\(\),\s*\)",
+            "llm-pipeline/src/tool_loop.rs",
+            r"\.execute\(\s*&tool_ctx,\s*&call,\s*PermitArg::from_shared\(&request\.execution_permit\),\s*ctx\.cancel_flag\(\),\s*\)",
             "llm-pipeline permit forwarding",
         ),
         forbid_pattern(
@@ -76,3 +76,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
