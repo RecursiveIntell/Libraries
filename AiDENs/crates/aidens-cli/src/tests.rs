@@ -1080,10 +1080,10 @@ fn new_app_scaffold_contains_safe_config_and_tests() {
 
     let output = run_once_command(
         Some(summary.app_dir.join("aidens.toml").display().to_string()),
-        vec!["read README".into()],
+        vec!["read README.md".into()],
     )
     .unwrap();
-    assert!(output.contains("README evidence summary"));
+    assert!(output.contains("Read evidence"));
     assert!(output.contains("explicit mock fixture"));
     assert!(summary
         .app_dir

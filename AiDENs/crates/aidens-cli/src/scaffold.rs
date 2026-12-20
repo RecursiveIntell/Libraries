@@ -321,10 +321,23 @@ pub(crate) fn render_main_rs() -> String {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The request comes from the operator, e.g. `cargo run -- "read Cargo.toml"`.
+    let request = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    if request.trim().is_empty() {
+        anyhow::bail!("usage: cargo run -- \"read <relative-path>\"");
+    }
     let config = format!("{}/aidens.toml", env!("CARGO_MANIFEST_DIR"));
     let app = AiDENsApp::from_config(config).build().await?;
-    let output = app.run_once("read README").await?;
+    let output = app.run_once(request).await?;
     println!("{}", output.text);
+    // A refused or failed turn (absent file, path outside the sandbox, blocked tool)
+    // must not look like success to the operator or to a calling script.
+    if output.turn_receipt.final_state != TurnFinalStateV1::FinalOutput {
+        anyhow::bail!(
+            "run did not complete ({:?}); see receipts under target/aidens-receipts",
+            output.turn_receipt.final_state
+        );
+    }
     Ok(())
 }
 "#
@@ -332,16 +345,14 @@ async fn main() -> anyhow::Result<()> {
 }
 
 pub(crate) fn render_coding_agent_mock_response() -> String {
+    // The fixture names the path the operator asked for (grammar: `read <path>`);
+    // the registered repo-read tool and its sandbox decide whether it is readable.
+    let tool_call = format!(
+        r#"{{"tool_call":{{"tool_id":"aidens:repo-read:1","input":{{"path":{}}}}}}}"#,
+        aidens_provider_kit::MOCK_REQUEST_PATH_JSON_PLACEHOLDER
+    );
     format!(
-        "{}{}{}",
-        serde_json::json!({
-            "tool_call": {
-                "tool_id": "aidens:repo-read:1",
-                "input": {"path": "README.md"},
-            }
-        }),
-        TEST_AGENT_MOCK_RESPONSE_DELIMITER,
-        "README evidence summary:\n{{last_tool_content}}"
+        "{tool_call}{TEST_AGENT_MOCK_RESPONSE_DELIMITER}Read evidence:\n{{{{last_tool_content}}}}"
     )
 }
 
@@ -396,7 +407,8 @@ The generated Cargo dependency points to an AiDENs source checkout. Keep that ch
 available, or regenerate with AIDENS_SOURCE_DIR set to the absolute path of its
 AiDENs/crates/aidens directory. A standalone install is not required for this source-mode flow.
 
-It can read this README through the configured repository-read tool and writes receipts under `target/aidens-receipts/{package_name}`.
+It reads the file you name, relative to this project, through the configured repository-read tool and writes receipts under `target/aidens-receipts/{package_name}`.
+The explicit mock fixture understands exactly one request form, `read <relative-path>`; anything else gets a refusal and no tool call.
 
 This is a scaffolded supported-local starting point, not a completed app-run proof. Inspect `aidens-scaffold-manifest.json`, run the generated smoke test, and inspect canonical receipts before making any completion claim.
 
@@ -411,7 +423,9 @@ Default safety posture:
 Try:
 
 ```bash
-cargo run -p aidens-cli -- run --config path/to/{package_name}/aidens.toml "read README"
+cargo run -- "read README.md"
+cargo run -- "read Cargo.toml"
+cargo run -p aidens-cli -- run --config path/to/{package_name}/aidens.toml "read README.md"
 ```
 "#
     )
