@@ -103,16 +103,20 @@ impl WorkspacePolicyControlPlane {
     }
 
     fn classify_action(&self, subject: &Subject, action: &Action) -> (bool, String, String) {
-        for forbidden in DEFAULT_FORBIDDEN_COMPONENTS
-            .iter()
-            .copied()
-            .chain(self.policy.extra_forbidden_fragments.iter().map(String::as_str))
-        {
+        for forbidden in DEFAULT_FORBIDDEN_COMPONENTS.iter().copied().chain(
+            self.policy
+                .extra_forbidden_fragments
+                .iter()
+                .map(String::as_str),
+        ) {
             if !forbidden.is_empty() && action.resource.contains(forbidden) {
                 return (
                     false,
                     "forbidden_sensitive_resource".to_string(),
-                    format!("Resource '{}' matches forbidden rule '{}'", action.resource, forbidden),
+                    format!(
+                        "Resource '{}' matches forbidden rule '{}'",
+                        action.resource, forbidden
+                    ),
                 );
             }
         }
@@ -131,7 +135,10 @@ impl WorkspacePolicyControlPlane {
                     return (
                         false,
                         "write_disabled_by_policy".to_string(),
-                        format!("Subject '{}' denied write under read-only policy", subject.name),
+                        format!(
+                            "Subject '{}' denied write under read-only policy",
+                            subject.name
+                        ),
                     );
                 }
                 match self.verify_within_workspace(&action.resource) {

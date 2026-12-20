@@ -207,7 +207,9 @@ mod tests {
             resource: "../../etc/hostname".to_string(),
             metadata: None,
         };
-        assert!(guard.enforce_with(&mut plane, &subject, &escape_read).is_err());
+        assert!(guard
+            .enforce_with(&mut plane, &subject, &escape_read)
+            .is_err());
 
         // 3. Sensitive `.git/hooks` inside workspace is still blocked!
         let hook_write = Action {
@@ -215,7 +217,9 @@ mod tests {
             resource: ".git/hooks/pre-commit".to_string(),
             metadata: None,
         };
-        assert!(guard.enforce_with(&mut plane, &subject, &hook_write).is_err());
+        assert!(guard
+            .enforce_with(&mut plane, &subject, &hook_write)
+            .is_err());
 
         // 4. Allowlisted binary passes; unallowlisted binary fails closed.
         let cargo_exec = Action {
@@ -223,14 +227,18 @@ mod tests {
             resource: "/usr/bin/cargo".to_string(),
             metadata: None,
         };
-        assert!(guard.enforce_with(&mut plane, &subject, &cargo_exec).is_ok());
+        assert!(guard
+            .enforce_with(&mut plane, &subject, &cargo_exec)
+            .is_ok());
 
         let bash_exec = Action {
             action_type: ActionType::ProcessSpawn,
             resource: "/bin/bash".to_string(),
             metadata: None,
         };
-        assert!(guard.enforce_with(&mut plane, &subject, &bash_exec).is_err());
+        assert!(guard
+            .enforce_with(&mut plane, &subject, &bash_exec)
+            .is_err());
         assert_eq!(plane.audit_log().len(), 5);
     }
 
