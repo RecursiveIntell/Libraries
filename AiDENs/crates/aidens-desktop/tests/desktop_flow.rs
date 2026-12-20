@@ -1,0 +1,385 @@
+//! End-to-end through the app's HTTP surface with a real workspace: create an
+//! agent, start a run that asks for permits, approve one through the app,
+//! start a second run with that permit, and read the queue and schedules.
+
+use aidens_contracts::CanonicalToolSideEffectClass;
+use aidens_daemon_kit::DaemonControllerV1;
+use aidens_desktop::workspace::load_decisions;
+use aidens_desktop::{router, DesktopConfigV1, DesktopWorkspaceV1};
+use anyhow::{anyhow, bail, Result};
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use std::path::PathBuf;
+use tower::ServiceExt;
+
+const HOST: &str = "127.0.0.1:7878";
+const SESSION: &str = "session-token-for-tests";
+const FORM: &str = "form-token-for-tests";
+
+fn temp_workspace(name: &str) -> Result<PathBuf> {
+    let root = std::env::temp_dir().join(format!("aidens-desktop-{name}-{}", std::process::id()));
+    if root.exists() {
+        std::fs::remove_dir_all(&root)?;
+    }
+    std::fs::create_dir_all(&root)?;
+    Ok(root)
+}
+
+fn app(root: &std::path::Path) -> Result<(Router, DesktopWorkspaceV1)> {
+    let workspace = DesktopWorkspaceV1::at(root);
+    workspace.ensure_dirs()?;
+    let config = DesktopConfigV1 {
+        workspace: workspace.clone(),
+        operator: "josh".into(),
+        allowed_hosts: vec![HOST.into()],
+        session_token: SESSION.into(),
+        form_token: FORM.into(),
+    };
+    Ok((router(config), workspace))
+}
+
+struct Reply {
+    status: StatusCode,
+    location: Option<String>,
+    set_cookie: Option<String>,
+    csp: Option<String>,
+    body: String,
+}
+
+async fn send(app: &Router, request: Request<Body>) -> Result<Reply> {
+    let response = app.clone().oneshot(request).await?;
+    let header_text = |name: header::HeaderName| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let status = response.status();
+    let location = header_text(header::LOCATION);
+    let set_cookie = header_text(header::SET_COOKIE);
+    let csp = header_text(header::CONTENT_SECURITY_POLICY);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    Ok(Reply {
+        status,
+        location,
+        set_cookie,
+        csp,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+fn get(path: &str) -> Result<Request<Body>> {
+    Ok(Request::get(path)
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, format!("aidens_session={SESSION}"))
+        .body(Body::empty())?)
+}
+
+fn post(path: &str, form: &str) -> Result<Request<Body>> {
+    Ok(Request::post(path)
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, format!("http://{HOST}"))
+        .header(header::COOKIE, format!("aidens_session={SESSION}"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form.to_string()))?)
+}
+
+fn location(reply: &Reply) -> Result<String> {
+    if reply.status != StatusCode::SEE_OTHER {
+        bail!("expected a redirect, got {}: {}", reply.status, reply.body);
+    }
+    reply
+        .location
+        .clone()
+        .ok_or_else(|| anyhow!("redirect without Location"))
+}
+
+fn enc(text: &str) -> String {
+    aidens_desktop::html::url_part(text)
+}
+
+#[tokio::test]
+async fn session_host_and_form_checks_guard_every_request() -> Result<()> {
+    let root = temp_workspace("guard")?;
+    let (app, _) = app(&root)?;
+
+    let anonymous = Request::get("/")
+        .header(header::HOST, HOST)
+        .body(Body::empty())?;
+    assert_eq!(
+        send(&app, anonymous).await?.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let with_token = Request::get(format!("/approvals?token={SESSION}"))
+        .header(header::HOST, HOST)
+        .body(Body::empty())?;
+    let reply = send(&app, with_token).await?;
+    assert_eq!(location(&reply)?, "/approvals");
+    let cookie = reply.set_cookie.unwrap_or_default();
+    assert!(
+        cookie.contains(SESSION)
+            && cookie.contains("HttpOnly")
+            && cookie.contains("SameSite=Strict")
+    );
+
+    let wrong_token = Request::get("/?token=nope")
+        .header(header::HOST, HOST)
+        .body(Body::empty())?;
+    assert_eq!(
+        send(&app, wrong_token).await?.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let rebinding = Request::get("/")
+        .header(header::HOST, "attacker.example:7878")
+        .header(header::COOKIE, format!("aidens_session={SESSION}"))
+        .body(Body::empty())?;
+    assert_eq!(
+        send(&app, rebinding).await?.status,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    let page = send(&app, get("/")?).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let csp = page.csp.unwrap_or_default();
+    assert!(csp.contains("default-src 'none'") && !csp.contains("script-src"));
+    assert!(!page.body.contains("<script"));
+
+    let no_form_token = send(
+        &app,
+        post("/profiles/select", "profile=research-workbench")?,
+    )
+    .await?;
+    assert_eq!(no_form_token.status, StatusCode::FORBIDDEN);
+
+    let cross_origin = Request::post("/profiles/select")
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, "http://attacker.example")
+        .header(header::COOKIE, format!("aidens_session={SESSION}"))
+        .body(Body::from(format!(
+            "form_token={FORM}&profile=research-workbench"
+        )))?;
+    assert_eq!(
+        send(&app, cross_origin).await?.status,
+        StatusCode::FORBIDDEN
+    );
+
+    let selected = send(
+        &app,
+        post(
+            "/profiles/select",
+            &format!("form_token={FORM}&profile=research-workbench"),
+        )?,
+    )
+    .await?;
+    assert_eq!(location(&selected)?, "/profiles?done=profile");
+    let profiles = send(&app, get("/profiles")?).await?;
+    assert!(
+        profiles.body.contains("profile: <b>research-workbench</b>")
+            || profiles.body.contains("research-workbench")
+    );
+    assert!(profiles
+        .body
+        .contains("The agent runner does not accept this profile yet"));
+
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn approve_through_the_app_then_run_with_the_permit() -> Result<()> {
+    let root = temp_workspace("flow")?;
+    let (app, workspace) = app(&root)?;
+
+    // Create an agent from the template.
+    let created = send(
+        &app,
+        post("/agents", &format!("form_token={FORM}&name=local-coding"))?,
+    )
+    .await?;
+    assert_eq!(location(&created)?, "/runs/new?done=agent");
+    let start_page = send(&app, get("/runs/new")?).await?;
+    assert!(start_page.body.contains("value=\"local-coding\""));
+
+    // First run: the task asks to apply a patch, which needs a permit.
+    let task = "Apply a bounded patch to README.md <script>alert(1)</script>";
+    let started = send(
+        &app,
+        post(
+            "/runs",
+            &format!("form_token={FORM}&agent=local-coding&task={}", enc(task)),
+        )?,
+    )
+    .await?;
+    let first_run_url = location(&started)?;
+    assert!(first_run_url.starts_with("/runs/") && first_run_url.ends_with("?done=started"));
+    let first_run = send(&app, get(&first_run_url)?).await?;
+    assert_eq!(first_run.status, StatusCode::OK);
+    assert!(first_run
+        .body
+        .contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!first_run.body.contains("<script>alert(1)"));
+    assert!(first_run.body.contains("aidens:patch-apply:1"));
+    assert!(first_run
+        .body
+        .contains("<span class=\"ok\">verified</span>"));
+
+    // The approvals screen lists the pending patch-apply request.
+    let approvals = send(&app, get("/approvals")?).await?;
+    let links = approvals
+        .body
+        .match_indices("href=\"/approvals/")
+        .filter_map(|(index, _)| approvals.body[index + 6..].split('"').next())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let mut patch_review = None;
+    for link in links {
+        let page = send(&app, get(&link)?).await?;
+        if page.body.contains("aidens:patch-apply:1") && page.body.contains("Approve this permit") {
+            patch_review = Some(link);
+            break;
+        }
+    }
+    let patch_review =
+        patch_review.ok_or_else(|| anyhow!("no pending patch-apply request to review"))?;
+    let decide = format!("{patch_review}/decide");
+
+    // Guarded: no form token, and an unknown choice, both refused.
+    assert_eq!(
+        send(&app, post(&decide, "choice=approve")?).await?.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &app,
+            post(&decide, &format!("form_token={FORM}&choice=maybe"))?
+        )
+        .await?
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Approve.
+    let approved = send(
+        &app,
+        post(&decide, &format!("form_token={FORM}&choice=approve"))?,
+    )
+    .await?;
+    assert_eq!(
+        location(&approved)?,
+        format!("{patch_review}?done=approved")
+    );
+    let log = load_decisions(&workspace)?;
+    assert!(log.chain_verified);
+    assert_eq!(log.decisions.len(), 1);
+    let decision = &log.decisions[0];
+    assert!(decision.approved);
+    let grant = decision
+        .permit_grant
+        .as_ref()
+        .ok_or_else(|| anyhow!("approval without grant"))?;
+    assert_eq!(grant.tool_id, "aidens:patch-apply:1");
+    assert_eq!(grant.granted_by, "josh");
+
+    // A second decision on the same request is refused.
+    let again = send(
+        &app,
+        post(&decide, &format!("form_token={FORM}&choice=deny"))?,
+    )
+    .await?;
+    assert_eq!(again.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(again.body.contains("already decided"));
+    assert_eq!(load_decisions(&workspace)?.decisions.len(), 1);
+
+    // The reviewed request now offers a run with this permit.
+    let reviewed = send(&app, get(&patch_review)?).await?;
+    assert!(reviewed.body.contains("Start a run with this permit"));
+    assert!(reviewed.body.contains(decision.decision_id.as_str()));
+
+    // Second run with the permit attached: the patch applies.
+    let second = send(
+        &app,
+        post(
+            "/runs",
+            &format!(
+                "form_token={FORM}&agent=local-coding&task={}&permit={}",
+                enc("Apply a bounded patch to README.md"),
+                enc(decision.decision_id.as_str())
+            ),
+        )?,
+    )
+    .await?;
+    let second_url = location(&second)?;
+    let second_run = send(&app, get(&second_url)?).await?;
+    assert!(
+        second_run.body.contains("outcome-succeeded"),
+        "second run did not succeed: {}",
+        second_run.body
+    );
+    assert!(second_run.body.contains(grant.permit_id.as_str()));
+    assert!(second_run.body.contains("Permit use"));
+    // The run-checks request is the same content-derived request in both
+    // runs, so it is listed once as pending.
+    assert!(second_run.body.contains("Approvals (1)"));
+
+    // Attaching an unknown permit is refused before anything runs.
+    let bogus = send(
+        &app,
+        post(
+            "/runs",
+            &format!(
+                "form_token={FORM}&agent=local-coding&task=apply&permit=approval-decision%3Anope"
+            ),
+        )?,
+    )
+    .await?;
+    assert_eq!(bogus.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(bogus.body.contains("no recorded approval decision"));
+
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queue_and_schedules_are_read_from_the_daemon_queue() -> Result<()> {
+    let root = temp_workspace("queue")?;
+    let (app, workspace) = app(&root)?;
+
+    let empty = send(&app, get("/queue")?).await?;
+    assert!(empty.body.contains("No queue log at"));
+    assert!(empty.body.contains("No schedule files"));
+
+    let namespace = DaemonControllerV1::namespace(
+        &workspace.queue.root,
+        workspace.queue.name.clone(),
+        workspace.queue.owner.clone(),
+    );
+    let daemon = DaemonControllerV1::open(&workspace.queue.root, namespace, "daemon")?;
+    let due_at =
+        chrono::DateTime::parse_from_rfc3339("2026-12-18T09:00:00Z")?.with_timezone(&chrono::Utc);
+    daemon.enqueue_schedule_occurrence(
+        "nightly",
+        "2026-12-18T09:00Z",
+        due_at,
+        serde_json::json!({"task": "list files"}),
+        CanonicalToolSideEffectClass::ReadOnly,
+    )?;
+    std::fs::write(
+        workspace.schedules_dir.join("nightly.json"),
+        r#"{"schedule_id":"nightly","rule":{"kind":"interval","anchor":"2026-12-01T09:00:00Z","every_seconds":86400}}"#,
+    )?;
+    std::fs::write(workspace.schedules_dir.join("broken.json"), "{not json")?;
+
+    let page = send(&app, get("/queue")?).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("1 queued"));
+    assert!(page.body.contains("nightly"));
+    assert!(page.body.contains("every 86400s"));
+    assert!(page.body.contains("cannot parse"));
+
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}

@@ -1,0 +1,70 @@
+{
+  "claim-ledger": [
+    "0.2.1",
+    "fdf7e8dc1f5ed6855007c9eda91fdfa2e7994a42c94de4898b1a41ca5df1b443"
+  ],
+  "semantic-memory-mcp": [
+    "0.5.8",
+    "540c17e9d00dea8eb9c9da052faebb3fe941461831970a96a35edf5ea8310e5d"
+  ],
+  "llm-pipeline": [
+    "0.2.1",
+    "672b66b2e3ddd67d8c7821ea3b493c3c5d5a2749ea6a043ce07c951ef0d4d4df"
+  ],
+  "llm-tool-runtime": [
+    "0.1.1",
+    "2651cafd1acd6c93a67478a43a5604732fec5e565191446c293a368d50484772"
+  ],
+  "stack-ids": [
+    "0.1.3",
+    "e0878cf4a0cec2fe5661b8606642287401eee5448182372317e1bdabeccf8500"
+  ],
+  "fib-quant": [
+    "0.1.0-beta.4",
+    "3af15d39f9a2932f9abfd3253334a20fd14f9e9222d6a1e8df81e2b17e1ebd00"
+  ],
+  "poly-kv": [
+    "0.1.0-alpha.3",
+    "8e8d760fb0cffde36ed9cb0fcc30b7ce294039efe338c3715e82a2ca8dc2d095"
+  ],
+  "quant-codec-core": [
+    "0.1.0-alpha.1",
+    "181e1531a75fc3193cfc440a642f48d46361a1f66007641ffb8490b395998fb1"
+  ],
+  "semantic-memory": [
+    "0.5.15",
+    "a661a4c2371760ca5b358e4a1a87cd5b959cd16118a770995f73e8b142970edc"
+  ],
+  "semantic-memory-forge": [
+    "0.1.1",
+    "784b92a931e1060f99a6f5381a50a7a3658500b4a015210e44b575b32a979a4c"
+  ],
+  "boundary-compiler": [
+    "0.1.1",
+    "b2763d0be3a169fb7da4e1fba27fd2d6a54c1e5e18f1ad59bf2fb8ef8b201285"
+  ],
+  "forge-memory-bridge": [
+    "0.1.1",
+    "d42ebee87700663d5647fa1637d69cfeca68e76cfa74eecd13679126517b6248"
+  ],
+  "bitemporal-runtime": [
+    "0.1.0",
+    "6c22fb27959e206a4e7054975012dfa02199ccc29c4a4392ec8831737b241533"
+  ],
+  "gpu-backend": [
+    "0.1.0-alpha.2",
+    "4fd7d101776abfd5b1112a0978f8102136a45992bda7113af444ab527a20f5d0"
+  ],
+  "turbo-quant": [
+    "0.2.3",
+    "acf7046840e2b0b9d69d1442c11fb5337012b05f7dcb05114f253ec4bc3ac064"
+  ],
+  "compressed-scorer": [
+    "0.1.0",
+    "efa6f81e290a45e747f13287fef7d044e542c00e4d32eef5c1075275e818ffa0"
+  ],
+  "ri-agent-graph": [
+    "0.2.4",
+    "391d274a88cdcb1b516168acd1da2eea095f7ef89411d699ad82629692465cf9"
+  ]
+}

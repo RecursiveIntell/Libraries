@@ -361,8 +361,8 @@ impl FitRunReportV1 {
         objective: impl Into<String>,
         score: Option<f64>,
     ) -> Self {
-        Self {
-            receipt_id: display_only_unstable_id("fit-run-report"),
+        let mut record = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::FitRunReport,
             mechanism_id,
             theory_id: None,
@@ -384,7 +384,12 @@ impl FitRunReportV1 {
                 "score-is-not-verification".into(),
             ],
             fitted_at: Utc::now(),
-        }
+        };
+        record.receipt_id = content_record_id("fit-run-report", &record, |probe| {
+            probe.receipt_id = unset_record_id();
+            probe.fitted_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn for_theory(mut self, theory_id: ArtifactId) -> Self {
@@ -517,8 +522,8 @@ impl InvarianceReportV1 {
         } else {
             InvarianceVerdictV1::Inconclusive
         };
-        Self {
-            report_id: display_only_unstable_id("invariance-report"),
+        let mut record = Self {
+            report_id: unset_record_id(),
             kind: ArtifactKindV1::InvarianceReport,
             mechanism_id,
             theory_id,
@@ -534,7 +539,12 @@ impl InvarianceReportV1 {
                 "observational-equivalence-is-not-causal-identification".into(),
             ],
             recorded_at: Utc::now(),
-        }
+        };
+        record.report_id = content_record_id("invariance-report", &record, |probe| {
+            probe.report_id = unset_record_id();
+            probe.recorded_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn with_causal_identification(mut self, reason: impl Into<String>) -> Self {
@@ -575,8 +585,8 @@ impl MechanismEquivalenceDecisionV1 {
         right_mechanism_id: ArtifactId,
         observationally_equivalent: bool,
     ) -> Self {
-        Self {
-            decision_id: display_only_unstable_id("mechanism-equivalence-decision"),
+        let mut record = Self {
+            decision_id: unset_record_id(),
             left_mechanism_id,
             right_mechanism_id,
             disposition: EquivalenceDispositionV1::Distinct,
@@ -587,7 +597,12 @@ impl MechanismEquivalenceDecisionV1 {
                 "equivalent-observations-do-not-collapse-mechanisms".into(),
                 "causal-identification-not-established".into(),
             ],
-        }
+        };
+        record.decision_id =
+            content_record_id("mechanism-equivalence-decision", &record, |probe| {
+                probe.decision_id = unset_record_id();
+            });
+        record
     }
 
     pub fn alias_admitted(
@@ -595,8 +610,8 @@ impl MechanismEquivalenceDecisionV1 {
         right_mechanism_id: ArtifactId,
         admitted_by_artifact_id: ArtifactId,
     ) -> Self {
-        Self {
-            decision_id: display_only_unstable_id("mechanism-equivalence-decision"),
+        let mut record = Self {
+            decision_id: unset_record_id(),
             left_mechanism_id,
             right_mechanism_id,
             disposition: EquivalenceDispositionV1::AliasAdmitted,
@@ -604,7 +619,12 @@ impl MechanismEquivalenceDecisionV1 {
             causally_identified_same: true,
             admitted_by_artifact_id: Some(admitted_by_artifact_id),
             reason_codes: vec!["explicit-equivalence-alias-admitted".into()],
-        }
+        };
+        record.decision_id =
+            content_record_id("mechanism-equivalence-decision", &record, |probe| {
+                probe.decision_id = unset_record_id();
+            });
+        record
     }
 
     pub fn permits_alias(&self, left: &ArtifactId, right: &ArtifactId) -> bool {

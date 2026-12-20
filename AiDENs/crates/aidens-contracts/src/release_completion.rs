@@ -91,8 +91,8 @@ impl ExampleAppEntryV1 {
         memory_mode: MemoryModeV1,
         status: ReleaseSurfaceStateV1,
     ) -> Self {
-        Self {
-            example_id: display_only_unstable_id("example-app"),
+        let mut record = Self {
+            example_id: unset_record_id(),
             path: path.into(),
             profile_id: profile_id.into(),
             provider_kind: provider_kind.into(),
@@ -100,7 +100,11 @@ impl ExampleAppEntryV1 {
             status,
             commands: Vec::new(),
             reason_codes: vec!["example-profile-declared".into()],
-        }
+        };
+        record.example_id = content_record_id("example-app", &record, |probe| {
+            probe.example_id = unset_record_id();
+        });
+        record
     }
 
     pub fn with_command(mut self, command: impl Into<String>) -> Self {
@@ -142,15 +146,20 @@ impl ExampleAppManifestV1 {
         profiles_covered.dedup();
         unsupported_advanced_features.sort();
         unsupported_advanced_features.dedup();
-        Self {
-            manifest_id: display_only_unstable_id("example-app-manifest"),
+        let mut record = Self {
+            manifest_id: unset_record_id(),
             kind: ArtifactKindV1::ExampleAppManifest,
             examples,
             profiles_covered,
             unsupported_advanced_features,
             reason_codes: vec!["examples-declare-supported-and-deferred-surfaces".into()],
             generated_at: Utc::now(),
-        }
+        };
+        record.manifest_id = content_record_id("example-app-manifest", &record, |probe| {
+            probe.manifest_id = unset_record_id();
+            probe.generated_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn covers_profile(&self, profile_id: &str) -> bool {
@@ -211,8 +220,8 @@ pub struct InstallSmokeReportV1 {
 impl InstallSmokeReportV1 {
     pub fn new(steps: Vec<InstallSmokeStepV1>) -> Self {
         let passed = steps.iter().all(|step| step.passed);
-        Self {
-            receipt_id: display_only_unstable_id("install-smoke"),
+        let mut record = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::InstallSmokeReport,
             passed,
             steps,
@@ -222,7 +231,12 @@ impl InstallSmokeReportV1 {
                 vec!["install-smoke-failed".into()]
             },
             recorded_at: Utc::now(),
-        }
+        };
+        record.receipt_id = content_record_id("install-smoke", &record, |probe| {
+            probe.receipt_id = unset_record_id();
+            probe.recorded_at = DateTime::<Utc>::default();
+        });
+        record
     }
 }
 
@@ -270,8 +284,8 @@ impl OperatorStatusReportV1 {
         degraded_modes.dedup();
         blocked_modes.sort();
         blocked_modes.dedup();
-        Self {
-            report_id: display_only_unstable_id("operator-status"),
+        let mut record = Self {
+            report_id: unset_record_id(),
             kind: ArtifactKindV1::OperatorStatusReport,
             app_id: app_id.into(),
             config_status: config_status.into(),
@@ -287,7 +301,12 @@ impl OperatorStatusReportV1 {
                 "aidens receipts list --config <config>".into(),
             ],
             generated_at: Utc::now(),
-        }
+        };
+        record.report_id = content_record_id("operator-status", &record, |probe| {
+            probe.report_id = unset_record_id();
+            probe.generated_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn exposes_degraded_modes(&self) -> bool {
@@ -341,8 +360,8 @@ impl ReleaseReadinessReportV1 {
         }
         reason_codes.sort();
         reason_codes.dedup();
-        Self {
-            report_id: display_only_unstable_id("release-readiness"),
+        let mut record = Self {
+            report_id: unset_record_id(),
             kind: ArtifactKindV1::ReleaseReadinessReport,
             ready,
             surfaces,
@@ -351,7 +370,14 @@ impl ReleaseReadinessReportV1 {
             install_smoke,
             reason_codes,
             generated_at: Utc::now(),
-        }
+        };
+        record.report_id = content_record_id("release-readiness", &record, |probe| {
+            probe.report_id = unset_record_id();
+            probe.generated_at = DateTime::<Utc>::default();
+            probe.example_manifest.generated_at = DateTime::<Utc>::default();
+            probe.install_smoke.recorded_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn blocks_release(&self) -> bool {
@@ -552,8 +578,8 @@ impl ReleaseArtifactManifestV1 {
             .map(|artifact| artifact.path.clone())
             .collect::<Vec<_>>();
         let complete = missing_required_paths.is_empty();
-        Self {
-            manifest_id: display_only_unstable_id("release-artifact-manifest"),
+        let mut record = Self {
+            manifest_id: unset_record_id(),
             kind: ArtifactKindV1::ReleaseArtifactManifest,
             package_name: package_name.into(),
             source_basis: source_basis.into(),
@@ -566,7 +592,12 @@ impl ReleaseArtifactManifestV1 {
                 vec!["release-artifact-manifest-missing-required".into()]
             },
             generated_at: Utc::now(),
-        }
+        };
+        record.manifest_id = content_record_id("release-artifact-manifest", &record, |probe| {
+            probe.manifest_id = unset_record_id();
+            probe.generated_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn blocks_release(&self) -> bool {
@@ -685,8 +716,8 @@ impl CrossPassTraceabilityMatrixV1 {
             .map(|row| row.requirement_id.clone())
             .collect::<Vec<_>>();
         let complete = !rows.is_empty() && uncovered_requirement_ids.is_empty();
-        Self {
-            matrix_id: display_only_unstable_id("cross-pass-traceability-matrix"),
+        let mut record = Self {
+            matrix_id: unset_record_id(),
             kind: ArtifactKindV1::CrossPassTraceabilityMatrix,
             rows,
             uncovered_requirement_ids,
@@ -697,7 +728,12 @@ impl CrossPassTraceabilityMatrixV1 {
                 vec!["cross-pass-traceability-has-gaps".into()]
             },
             generated_at: Utc::now(),
-        }
+        };
+        record.matrix_id = content_record_id("cross-pass-traceability-matrix", &record, |probe| {
+            probe.matrix_id = unset_record_id();
+            probe.generated_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn blocks_completion(&self) -> bool {
@@ -726,8 +762,8 @@ impl KnownLimitationV1 {
         description: impl Into<String>,
         impact: impl Into<String>,
     ) -> Self {
-        Self {
-            limitation_id: display_only_unstable_id("known-limitation"),
+        let mut record = Self {
+            limitation_id: unset_record_id(),
             surface_id: surface_id.into(),
             state: ReleaseSurfaceStateV1::Deferred,
             description: description.into(),
@@ -735,7 +771,11 @@ impl KnownLimitationV1 {
             workaround: None,
             review_after_pass: None,
             reason_codes: vec!["limitation-deferred-not-hidden".into()],
-        }
+        };
+        record.limitation_id = content_record_id("known-limitation", &record, |probe| {
+            probe.limitation_id = unset_record_id();
+        });
+        record
     }
 
     pub fn partial(
@@ -743,8 +783,8 @@ impl KnownLimitationV1 {
         description: impl Into<String>,
         impact: impl Into<String>,
     ) -> Self {
-        Self {
-            limitation_id: display_only_unstable_id("known-limitation"),
+        let mut record = Self {
+            limitation_id: unset_record_id(),
             surface_id: surface_id.into(),
             state: ReleaseSurfaceStateV1::Partial,
             description: description.into(),
@@ -752,7 +792,11 @@ impl KnownLimitationV1 {
             workaround: None,
             review_after_pass: None,
             reason_codes: vec!["limitation-partial-not-hidden".into()],
-        }
+        };
+        record.limitation_id = content_record_id("known-limitation", &record, |probe| {
+            probe.limitation_id = unset_record_id();
+        });
+        record
     }
 
     pub fn blocked(
@@ -761,8 +805,8 @@ impl KnownLimitationV1 {
         impact: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
-        Self {
-            limitation_id: display_only_unstable_id("known-limitation"),
+        let mut record = Self {
+            limitation_id: unset_record_id(),
             surface_id: surface_id.into(),
             state: ReleaseSurfaceStateV1::Blocked,
             description: description.into(),
@@ -770,7 +814,11 @@ impl KnownLimitationV1 {
             workaround: None,
             review_after_pass: None,
             reason_codes: vec![reason.into()],
-        }
+        };
+        record.limitation_id = content_record_id("known-limitation", &record, |probe| {
+            probe.limitation_id = unset_record_id();
+        });
+        record
     }
 
     pub fn with_workaround(mut self, workaround: impl Into<String>) -> Self {
@@ -807,8 +855,8 @@ impl KnownLimitationsRegisterV1 {
             .collect::<Vec<_>>();
         let empty_register = limitations.is_empty();
         let current = true;
-        Self {
-            register_id: display_only_unstable_id("known-limitations-register"),
+        let mut record = Self {
+            register_id: unset_record_id(),
             kind: ArtifactKindV1::KnownLimitationsRegister,
             current,
             limitations,
@@ -823,7 +871,12 @@ impl KnownLimitationsRegisterV1 {
                 vec!["known-limitations-register-empty".into()]
             },
             generated_at: Utc::now(),
-        }
+        };
+        record.register_id = content_record_id("known-limitations-register", &record, |probe| {
+            probe.register_id = unset_record_id();
+            probe.generated_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn blocks_completion(&self) -> bool {
@@ -860,8 +913,8 @@ impl RegressionDebtItemV1 {
         detection: impl Into<String>,
         guardrail_tests: Vec<String>,
     ) -> Self {
-        Self {
-            debt_id: display_only_unstable_id("regression-debt"),
+        let mut record = Self {
+            debt_id: unset_record_id(),
             surface_id: surface_id.into(),
             status: RegressionDebtStatusV1::Guarded,
             description: description.into(),
@@ -869,7 +922,11 @@ impl RegressionDebtItemV1 {
             guardrail_tests,
             owner: "release".into(),
             reason_codes: vec!["regression-debt-guarded".into()],
-        }
+        };
+        record.debt_id = content_record_id("regression-debt", &record, |probe| {
+            probe.debt_id = unset_record_id();
+        });
+        record
     }
 
     pub fn blocked(
@@ -877,8 +934,8 @@ impl RegressionDebtItemV1 {
         description: impl Into<String>,
         detection: impl Into<String>,
     ) -> Self {
-        Self {
-            debt_id: display_only_unstable_id("regression-debt"),
+        let mut record = Self {
+            debt_id: unset_record_id(),
             surface_id: surface_id.into(),
             status: RegressionDebtStatusV1::Blocked,
             description: description.into(),
@@ -886,7 +943,11 @@ impl RegressionDebtItemV1 {
             guardrail_tests: Vec::new(),
             owner: "release".into(),
             reason_codes: vec!["regression-debt-blocks-release".into()],
-        }
+        };
+        record.debt_id = content_record_id("regression-debt", &record, |probe| {
+            probe.debt_id = unset_record_id();
+        });
+        record
     }
 }
 
@@ -915,14 +976,19 @@ impl RegressionDebtLedgerV1 {
         } else {
             vec!["regression-debt-ledger-blocking".into()]
         };
-        Self {
-            ledger_id: display_only_unstable_id("regression-debt-ledger"),
+        let mut record = Self {
+            ledger_id: unset_record_id(),
             kind: ArtifactKindV1::RegressionDebtLedger,
             items,
             blocking_debt_ids,
             reason_codes,
             generated_at: Utc::now(),
-        }
+        };
+        record.ledger_id = content_record_id("regression-debt-ledger", &record, |probe| {
+            probe.ledger_id = unset_record_id();
+            probe.generated_at = DateTime::<Utc>::default();
+        });
+        record
     }
 
     pub fn blocks_completion(&self) -> bool {
@@ -1058,8 +1124,8 @@ impl CompletionAuditReportV1 {
         } else {
             vec!["release-bar-blocked".into()]
         };
-        Self {
-            report_id: display_only_unstable_id("completion-audit-report"),
+        let mut record = Self {
+            report_id: unset_record_id(),
             kind: ArtifactKindV1::CompletionAuditReport,
             completion_state,
             release_bar_passed,
@@ -1076,7 +1142,23 @@ impl CompletionAuditReportV1 {
             waiver_receipt_ids: Vec::new(),
             reason_codes,
             generated_at: Utc::now(),
-        }
+        };
+        record.report_id = content_record_id("completion-audit-report", &record, |probe| {
+            let epoch = DateTime::<Utc>::default();
+            probe.report_id = unset_record_id();
+            probe.generated_at = epoch;
+            for gate in &mut probe.gate_results {
+                gate.completed_at = epoch;
+            }
+            probe.release_readiness.generated_at = epoch;
+            probe.release_readiness.example_manifest.generated_at = epoch;
+            probe.release_readiness.install_smoke.recorded_at = epoch;
+            probe.traceability_matrix.generated_at = epoch;
+            probe.release_artifact_manifest.generated_at = epoch;
+            probe.known_limitations.generated_at = epoch;
+            probe.regression_debt.generated_at = epoch;
+        });
+        record
     }
 
     pub fn blocks_completion(&self) -> bool {

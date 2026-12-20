@@ -96,15 +96,48 @@ impl DuplicateKeyFindingV1 {
         first_offset: Option<usize>,
         duplicate_offset: Option<usize>,
     ) -> Self {
+        let path = path.into();
+        let key = key.into();
+        let finding_id =
+            duplicate_key_finding_id(&path, &key, first_offset, duplicate_offset, None);
         Self {
-            finding_id: display_only_unstable_id("duplicate-key-finding"),
-            path: path.into(),
-            key: key.into(),
+            finding_id,
+            path,
+            key,
             first_offset,
             duplicate_offset,
             reason_codes: vec!["duplicate-json-object-key".into()],
         }
     }
+
+    /// Bind the finding's position among findings from one parse, so two
+    /// findings that carry no offsets still get distinct IDs.
+    pub fn with_occurrence_index(mut self, index: usize) -> Self {
+        self.finding_id = duplicate_key_finding_id(
+            &self.path,
+            &self.key,
+            self.first_offset,
+            self.duplicate_offset,
+            Some(index),
+        );
+        self
+    }
+}
+
+fn duplicate_key_finding_id(
+    path: &str,
+    key: &str,
+    first_offset: Option<usize>,
+    duplicate_offset: Option<usize>,
+    index: Option<usize>,
+) -> ArtifactId {
+    RecordIdMaterial::new("duplicate-key-finding")
+        .part(path)
+        .part(key)
+        .debug(&first_offset)
+        .debug(&duplicate_offset)
+        .opt(index.map(|index| index.to_string()))
+        .id()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -138,8 +171,8 @@ pub struct JsonBoundaryRepairDisplayReportV1 {
 
 impl JsonBoundaryRepairDisplayReportV1 {
     pub fn none() -> Self {
-        Self {
-            receipt_id: display_only_unstable_id("json-repair"),
+        let mut receipt = Self {
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::BoundaryRepair,
             changed: false,
             repair_kind: "none".into(),
@@ -159,7 +192,17 @@ impl JsonBoundaryRepairDisplayReportV1 {
                 "BoundaryRepairRecord",
                 "canonical-boundary-repair-owner",
             ),
-        }
+        };
+        receipt.receipt_id = receipt.content_receipt_id();
+        receipt
+    }
+
+    /// Content-derived receipt ID over every field but the ID itself.
+    /// This record carries no timestamps, so the whole record is material.
+    pub fn content_receipt_id(&self) -> ArtifactId {
+        let mut probe = self.clone();
+        probe.receipt_id = unset_record_id();
+        RecordIdMaterial::new("json-repair").content(&probe).id()
     }
 }
 
@@ -221,7 +264,7 @@ impl SchemaValidationReportV1 {
     ) -> Self {
         let valid = errors.is_empty();
         Self {
-            receipt_id: display_only_unstable_id("schema-validation"),
+            receipt_id: unset_record_id(),
             kind: ArtifactKindV1::SchemaValidation,
             run_id: None,
             attempt_id: None,
@@ -243,11 +286,35 @@ impl SchemaValidationReportV1 {
             ),
             checked_at: Utc::now(),
         }
+        .with_content_receipt_id()
+    }
+
+    /// Content-derived receipt ID over tool, schema, input, errors, and
+    /// reasons. Run binding is deliberately excluded: tool invocation
+    /// receipts reference this ID before `with_execution_context` runs.
+    pub fn content_receipt_id(&self) -> ArtifactId {
+        RecordIdMaterial::new("schema-validation")
+            .opt(self.tool_id.as_deref())
+            .opt(
+                self.schema_digest
+                    .as_ref()
+                    .map(|digest| digest.digest.as_str()),
+            )
+            .part(&self.input_digest.digest)
+            .debug(&self.valid)
+            .parts(&self.errors)
+            .parts(&self.reason_codes)
+            .id()
+    }
+
+    fn with_content_receipt_id(mut self) -> Self {
+        self.receipt_id = self.content_receipt_id();
+        self
     }
 
     pub fn with_tool_id(mut self, tool_id: impl Into<String>) -> Self {
         self.tool_id = Some(tool_id.into());
-        self
+        self.with_content_receipt_id()
     }
 
     pub fn with_execution_context(mut self, context: &AidensRunContextV1) -> Self {
@@ -275,7 +342,7 @@ pub struct BoundaryCompileRequestV1 {
 impl BoundaryCompileRequestV1 {
     pub fn new(input: impl Into<String>) -> Self {
         Self {
-            request_id: display_only_unstable_id("boundary-compile-request"),
+            request_id: unset_record_id(),
             input: input.into(),
             schema: None,
             schema_dialect: "json-schema-2020-12-subset".into(),
@@ -284,21 +351,38 @@ impl BoundaryCompileRequestV1 {
             treatment_critical_fields: Vec::new(),
             hard_fail_on_treatment_change: false,
         }
+        .with_content_request_id()
+    }
+
+    /// Content-derived request ID over the input, schema, and compile policy.
+    /// Callers that set policy fields directly should reassign
+    /// `request_id = request.content_request_id()` afterwards.
+    pub fn content_request_id(&self) -> ArtifactId {
+        let mut probe = self.clone();
+        probe.request_id = unset_record_id();
+        RecordIdMaterial::new("boundary-compile-request")
+            .content(&probe)
+            .id()
+    }
+
+    fn with_content_request_id(mut self) -> Self {
+        self.request_id = self.content_request_id();
+        self
     }
 
     pub fn with_schema(mut self, schema: serde_json::Value) -> Self {
         self.schema = Some(schema);
-        self
+        self.with_content_request_id()
     }
 
     pub fn with_treatment_critical_fields(mut self, fields: Vec<String>) -> Self {
         self.treatment_critical_fields = fields;
-        self
+        self.with_content_request_id()
     }
 
     pub fn with_hard_fail_on_treatment_change(mut self, hard_fail: bool) -> Self {
         self.hard_fail_on_treatment_change = hard_fail;
-        self
+        self.with_content_request_id()
     }
 }
 
@@ -325,8 +409,13 @@ pub struct BoundaryCompileOutcomeV1 {
 
 impl BoundaryCompileOutcomeV1 {
     pub fn rejected(request_id: ArtifactId, reason_codes: Vec<String>) -> Self {
+        let outcome_id = RecordIdMaterial::new("boundary-compile-outcome")
+            .part("rejected")
+            .part(request_id.as_str())
+            .parts(&reason_codes)
+            .id();
         Self {
-            outcome_id: display_only_unstable_id("boundary-compile-outcome"),
+            outcome_id,
             request_id,
             accepted: false,
             degraded: true,
@@ -679,10 +768,16 @@ pub struct SchemaPathCollisionFindingV1 {
 
 impl SchemaPathCollisionFindingV1 {
     pub fn new(normalized_path: impl Into<String>, colliding_paths: Vec<String>) -> Self {
+        let normalized_path = normalized_path.into();
+        let colliding_paths = sorted_unique_strings(colliding_paths);
+        let finding_id = RecordIdMaterial::new("schema-path-collision")
+            .part(&normalized_path)
+            .parts(&colliding_paths)
+            .id();
         Self {
-            finding_id: display_only_unstable_id("schema-path-collision"),
-            normalized_path: normalized_path.into(),
-            colliding_paths: sorted_unique_strings(colliding_paths),
+            finding_id,
+            normalized_path,
+            colliding_paths,
             reason_codes: vec!["schema-path-case-fold-collision".into()],
         }
     }
@@ -806,8 +901,17 @@ impl BackfillReportV1 {
         migrated_fixture_count: usize,
         source_fixture_paths: Vec<String>,
     ) -> Self {
+        let receipt_id = RecordIdMaterial::new("backfill")
+            .part("succeeded")
+            .part(plan.plan_id.as_str())
+            .part(&plan.artifact_family)
+            .part(plan.from_version.to_string())
+            .part(plan.to_version.to_string())
+            .part(migrated_fixture_count.to_string())
+            .parts(&source_fixture_paths)
+            .id();
         Self {
-            receipt_id: display_only_unstable_id("backfill"),
+            receipt_id,
             kind: ArtifactKindV1::Backfill,
             migration_plan_id: plan.plan_id.clone(),
             artifact_family: plan.artifact_family.clone(),
@@ -885,7 +989,7 @@ impl ReferenceCaseV1 {
         expected: serde_json::Value,
     ) -> Self {
         Self {
-            case_id: display_only_unstable_id("reference-case"),
+            case_id: unset_record_id(),
             domain,
             title: title.into(),
             input,
@@ -898,36 +1002,50 @@ impl ReferenceCaseV1 {
             source_fixture_paths: Vec::new(),
             reason_codes: vec!["reference-semantics-case".into()],
         }
+        .with_content_case_id()
+    }
+
+    /// Content-derived case ID over every field but the ID itself.
+    /// Reference cases carry no timestamps, so the whole case is material.
+    pub fn content_case_id(&self) -> ArtifactId {
+        let mut probe = self.clone();
+        probe.case_id = unset_record_id();
+        RecordIdMaterial::new("reference-case").content(&probe).id()
+    }
+
+    fn with_content_case_id(mut self) -> Self {
+        self.case_id = self.content_case_id();
+        self
     }
 
     pub fn with_provider_kind(mut self, provider_kind: impl Into<String>) -> Self {
         self.covered_provider_kinds.push(provider_kind.into());
-        self
+        self.with_content_case_id()
     }
 
     pub fn with_risk_class(mut self, risk_class: CanonicalToolSideEffectClass) -> Self {
         self.covered_risk_classes.push(risk_class);
-        self
+        self.with_content_case_id()
     }
 
     pub fn with_memory_mode(mut self, memory_mode: MemoryModeV1) -> Self {
         self.covered_memory_modes.push(memory_mode);
-        self
+        self.with_content_case_id()
     }
 
     pub fn with_receipt_level(mut self, receipt_level: ReportLevelV1) -> Self {
         self.covered_receipt_levels.push(receipt_level);
-        self
+        self.with_content_case_id()
     }
 
     pub fn with_tool_lifecycle_state(mut self, state: ToolLifecycleStateV1) -> Self {
         self.covered_tool_lifecycle_states.push(state);
-        self
+        self.with_content_case_id()
     }
 
     pub fn with_source_fixture(mut self, path: impl Into<String>) -> Self {
         self.source_fixture_paths.push(path.into());
-        self
+        self.with_content_case_id()
     }
 }
 
@@ -960,8 +1078,8 @@ impl DifferentialConformanceFindingV1 {
             display_json_string(&expected),
             display_json_string(&actual)
         );
-        Self {
-            finding_id: display_only_unstable_id("differential-conformance-finding"),
+        let mut finding = Self {
+            finding_id: unset_record_id(),
             case_id: case.case_id.clone(),
             domain: case.domain,
             production_subject: production_subject.into(),
@@ -970,7 +1088,13 @@ impl DifferentialConformanceFindingV1 {
             actual,
             human_diff,
             reason_codes: vec!["reference-production-mismatch".into()],
-        }
+        };
+        let mut probe = finding.clone();
+        probe.finding_id = unset_record_id();
+        finding.finding_id = RecordIdMaterial::new("differential-conformance-finding")
+            .content(&probe)
+            .id();
+        finding
     }
 }
 
@@ -1005,9 +1129,16 @@ impl ReferenceInterpreterReportV1 {
         cases: &[ReferenceCaseV1],
     ) -> Self {
         let passed = findings.is_empty();
+        let interpreter_id = interpreter_id.into();
+        let report_id = RecordIdMaterial::new("reference-interpreter-report")
+            .part(&interpreter_id)
+            .part(case_count.to_string())
+            .ids(findings.iter().map(|finding| &finding.finding_id))
+            .ids(cases.iter().map(|case| &case.case_id))
+            .id();
         Self {
-            report_id: display_only_unstable_id("reference-interpreter-report"),
-            interpreter_id: interpreter_id.into(),
+            report_id,
+            interpreter_id,
             case_count,
             passed,
             findings,
@@ -1068,9 +1199,14 @@ pub struct GoldenFixtureManifestV1 {
 
 impl GoldenFixtureManifestV1 {
     pub fn new(fixture_paths: Vec<String>, cases: &[ReferenceCaseV1]) -> Self {
+        let fixture_paths = sorted_unique_strings(fixture_paths);
+        let manifest_id = RecordIdMaterial::new("golden-fixture-manifest")
+            .parts(&fixture_paths)
+            .ids(cases.iter().map(|case| &case.case_id))
+            .id();
         Self {
-            manifest_id: display_only_unstable_id("golden-fixture-manifest"),
-            fixture_paths: sorted_unique_strings(fixture_paths),
+            manifest_id,
+            fixture_paths,
             reference_case_ids: cases.iter().map(|case| case.case_id.clone()).collect(),
             provider_kinds: sorted_unique_strings(
                 cases

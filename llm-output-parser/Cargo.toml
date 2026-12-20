@@ -1,6 +1,7 @@
 [package]
 name = "llm-output-parser"
 version = "0.2.0"
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 description = "Production-grade parser for extracting structured data from LLM responses. Handles think blocks, markdown fences, malformed JSON, and real-world model output without an additional LLM call."
 license = "MIT"

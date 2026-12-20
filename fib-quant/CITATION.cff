@@ -5,9 +5,9 @@ type: software
 authors:
   - family-names: Stevenson
     given-names: Josh
-repository-code: "https://github.com/recursiveintell/fib-quant"
+repository-code: "https://github.com/RecursiveIntell/Libraries"
 license: Apache-2.0
-version: 0.1.0-alpha.1
+version: 0.2.0-alpha.1
 references:
   - type: article
     title: "FibQuant: Universal Vector Quantization for Random-Access KV-Cache Compression"

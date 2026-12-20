@@ -91,13 +91,22 @@ fn profile_commands_report_truthful_surface_statuses() {
 
     assert!(list.contains("chat-only\tsupported"));
     assert!(list.contains("coding-agent\tsupported"));
-    assert!(list.contains("memory-agent\tpartial/proof-only"));
-    assert!(list.contains("autonomous-daemon\tpartial/safe-mode"));
-    assert!(list.contains("research-workbench\tdeferred/example-only"));
+    assert!(list.contains("memory-agent\tstarter-local"));
+    assert!(list.contains("autonomous-daemon\tstarter-local"));
+    assert!(list.contains("research-workbench\tstarter-local"));
+    assert!(list.contains("desktop-assistant\tstarter-local"));
 
     let research = profile_explain("research-workbench").unwrap();
-    assert!(research.contains("Status: deferred/example-only"));
-    assert!(research.contains("not a complete product surface"));
+    assert!(research.contains("Status: starter-local"));
+    assert!(research.contains("Keenable web search"));
+    assert!(research.contains("web-search"));
+    assert!(research.contains("api.keenable.ai"));
+
+    let daemon = profile_explain("daemon").unwrap();
+    assert!(daemon.contains("no unattended worker"));
+
+    let memory = profile_explain("memory").unwrap();
+    assert!(memory.contains("generic runs do not inject persistent memory"));
 }
 
 #[test]
@@ -171,7 +180,8 @@ fn doctor_reports_provider_capability_matrix_without_cloud_or_native_overclaims(
         .unwrap()
         .contains(&serde_json::json!("support-tier-buckets-emitted")));
     let support_tiers = &raw_report["operator_support_tiers"];
-    assert!(support_tiers["scaffold"]
+    assert!(support_tiers["scaffold"].as_array().unwrap().is_empty());
+    assert!(support_tiers["partial"]
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("crate:aidens-profile-research")));
@@ -362,7 +372,7 @@ model = "gpt-test"
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("provider-matrix:openai")));
-    assert!(raw_report["operator_support_tiers"]["scaffold"]
+    assert!(raw_report["operator_support_tiers"]["partial"]
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("crate:aidens-profile-daemon")));
@@ -370,7 +380,7 @@ model = "gpt-test"
 }
 
 #[test]
-fn package_readiness_blocks_scaffold_completion_claims() {
+fn package_readiness_flags_starter_overclaims() {
     let root = temp_root();
     std::fs::create_dir_all(root.join("examples")).unwrap();
     std::fs::write(
@@ -401,23 +411,66 @@ enabled_bundles = ["safe-coding"]
     )
     .unwrap();
 
+    let missing = package_command(PackageCommand::SourceSmoke {
+        root: root.display().to_string(),
+        config: "missing.toml".into(),
+        include_verify: false,
+    })
+    .unwrap_err();
+    assert!(missing
+        .to_string()
+        .contains("source smoke requires a valid config"));
+
+    let source_output = package_command(PackageCommand::SourceSmoke {
+        root: root.display().to_string(),
+        config: "examples/aidens.mock.toml".into(),
+        include_verify: false,
+    })
+    .unwrap();
+    let source: serde_json::Value = serde_json::from_str(&source_output).unwrap();
+    assert_eq!(source["scope"], "source-scaffold-and-config-inspection");
+    assert_eq!(source["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(source["passed"], true);
+    assert_eq!(source["source_verifier_requested"], false);
+    assert_eq!(source["clean_install"], "not-run");
+
     let report = release_readiness_report(&root, "examples/aidens.mock.toml", false).unwrap();
     assert!(report.blocks_release());
-    assert_eq!(report.public_doc_findings.len(), 1);
-    assert_eq!(
-        report.public_doc_findings[0].surface_id,
-        "crate:aidens-profile-research"
-    );
-
-    let error = package_command(PackageCommand::Readiness {
+    assert!(!report.install_smoke.passed);
+    for expected in ["source-verifier-not-requested", "clean-install-not-run"] {
+        assert!(report.install_smoke.steps.iter().any(|step| {
+            !step.passed && step.reason_codes.iter().any(|reason| reason == expected)
+        }));
+    }
+    let install_error = package_command(PackageCommand::InstallSmoke {
         root: root.display().to_string(),
         config: "examples/aidens.mock.toml".into(),
         include_verify: false,
     })
     .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("public-doc-claims-scaffold-complete"));
+    assert!(install_error.to_string().contains("clean-install-not-run"));
+
+    let missing_verifier = package_command(PackageCommand::SourceSmoke {
+        root: root.display().to_string(),
+        config: "examples/aidens.mock.toml".into(),
+        include_verify: true,
+    })
+    .unwrap_err();
+    let failed_source: serde_json::Value =
+        serde_json::from_str(&missing_verifier.to_string()).unwrap();
+    assert_eq!(failed_source["passed"], false);
+    assert!(failed_source["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|step| step["step"] == "source-verifier" && step["passed"] == false));
+    assert_eq!(report.public_doc_findings.len(), 1);
+    assert!(report.surfaces.iter().any(|surface| {
+        surface.surface_id == "crate:aidens-profile-research"
+            && surface.state == ReleaseSurfaceStateV1::Partial
+            && surface.reason.contains("Keenable web search")
+            && surface.reason.contains("needs a permit")
+    }));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -432,14 +485,10 @@ fn package_examples_manifest_covers_public_profiles_honestly() {
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("examples/aidens.memory.toml")));
-    assert!(raw_manifest["operator_support_tiers"]["scaffold"]
+    assert!(raw_manifest["operator_support_tiers"]["partial"]
         .as_array()
         .unwrap()
-        .iter()
-        .any(|value| value
-            .as_str()
-            .unwrap_or_default()
-            .contains("aidens-profile-research")));
+        .contains(&serde_json::json!("examples/aidens.desktop.toml")));
 
     let manifest: ExampleAppManifestV1 = serde_json::from_value(raw_manifest).unwrap();
 
@@ -449,13 +498,11 @@ fn package_examples_manifest_covers_public_profiles_honestly() {
         "memory-agent",
         "autonomous-daemon",
         "research-workbench",
+        "desktop-assistant",
     ] {
         assert!(manifest.covers_profile(profile), "missing {profile}");
     }
-    assert!(manifest
-        .unsupported_advanced_features
-        .iter()
-        .any(|feature| feature.contains("aidens-profile-research")));
+    assert!(manifest.unsupported_advanced_features.is_empty());
     assert!(manifest.examples.iter().any(|example| {
         example.path == "examples/aidens.memory.toml"
             && example.status == ReleaseSurfaceStateV1::Partial
@@ -501,7 +548,7 @@ fn package_completion_audit_reports_deferred_horizon_without_healthy_claims() {
         aidens_contracts::CompletionAuditStateV1::Complete
     );
     assert!(report
-        .deferred_surfaces
+        .partial_surfaces
         .iter()
         .any(|surface| surface == "crate:aidens-profile-daemon"));
     assert!(report.known_limitations.current);
@@ -1033,10 +1080,10 @@ fn new_app_scaffold_contains_safe_config_and_tests() {
 
     let output = run_once_command(
         Some(summary.app_dir.join("aidens.toml").display().to_string()),
-        vec!["read README".into()],
+        vec!["read README.md".into()],
     )
     .unwrap();
-    assert!(output.contains("README evidence summary"));
+    assert!(output.contains("Read evidence"));
     assert!(output.contains("explicit mock fixture"));
     assert!(summary
         .app_dir
@@ -1045,6 +1092,30 @@ fn new_app_scaffold_contains_safe_config_and_tests() {
         .join("my-agent")
         .join("canonical-receipts.ndjson")
         .exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scaffold_path_requires_a_source_crate_and_produces_valid_toml() {
+    let root = temp_root();
+    let source = root.join("aidens source");
+    assert!(validate_aidens_crate_root(&source).is_err());
+    assert!(validate_aidens_crate_root(Path::new("relative/aidens")).is_err());
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::write(source.join("src/lib.rs"), "// fixture\n").unwrap();
+    let manifest = source.join("Cargo.toml");
+    std::fs::write(&manifest, "[package]\nname = \"other\"\n").unwrap();
+    assert!(validate_aidens_crate_root(&source).is_err());
+    std::fs::write(&manifest, "[package]\nname = \"aidens\"\n").unwrap();
+    assert!(validate_aidens_crate_root(&source).is_ok());
+
+    let path_with_escapes = Path::new(r#"C:\source with spaces\a"b\aidens"#);
+    let cargo_toml = render_cargo_toml("my-agent", path_with_escapes).unwrap();
+    let parsed: toml::Value = toml::from_str(&cargo_toml).unwrap();
+    assert_eq!(
+        parsed["dependencies"]["aidens"]["path"].as_str(),
+        path_with_escapes.to_str()
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1995,4 +2066,152 @@ fn p30_cli_source_does_not_reference_legacy_generated_artifact_id_api() {
     let agent_src = include_str!("agent.rs");
     assert!(!lib_src.contains("generated_artifact_id("));
     assert!(!agent_src.contains("generated_artifact_id("));
+}
+
+#[test]
+fn config_network_bundles_match_the_tool_kit_web_bundles() {
+    assert_eq!(
+        aidens_config::NETWORK_TOOL_BUNDLES,
+        aidens_tool_kit::WEB_TOOL_BUNDLES
+    );
+}
+
+#[test]
+fn config_web_provider_ids_match_the_tool_kit_providers() {
+    assert_eq!(
+        aidens_config::WEB_PROVIDER_IDS,
+        aidens_tool_kit::WEB_PROVIDER_IDS
+    );
+    assert_eq!(
+        aidens_config::DEFAULT_WEB_PROVIDER_ID,
+        aidens_tool_kit::DEFAULT_WEB_PROVIDER_ID
+    );
+}
+
+#[test]
+fn doctor_names_the_selected_web_provider_and_blocks_unknown_ones() {
+    let path = workspace_root().join("examples/aidens.research.toml");
+    let mut cfg = load_config_file(&path).unwrap().config;
+    let network_truth = |cfg: &AiDENsConfigV1| {
+        doctor_report_for_config("research example", cfg)
+            .sections
+            .get("security")
+            .and_then(|section| {
+                section
+                    .iter()
+                    .find(|truth| truth.capability_id == "security:network")
+                    .cloned()
+            })
+            .unwrap()
+    };
+    cfg.tools.web_provider = Some("keenable".into());
+    let keenable = network_truth(&cfg);
+    assert!(keenable
+        .states
+        .contains(&CapabilityStateV1::RequiresApproval));
+    let reason = keenable.reason.unwrap_or_default();
+    assert!(reason.contains("keenable web provider"));
+    assert!(reason.contains("new permit"));
+
+    // Validation rejects this id; doctor must still not pretend it works.
+    cfg.tools.web_provider = Some("bing".into());
+    assert!(cfg.validate().is_err());
+    let unknown = network_truth(&cfg);
+    assert!(unknown.states.contains(&CapabilityStateV1::Unavailable));
+    assert!(!unknown
+        .states
+        .contains(&CapabilityStateV1::RequiresApproval));
+    assert!(unknown
+        .reason
+        .unwrap_or_default()
+        .contains("unknown web provider 'bing'"));
+    let registry = tool_registry_for_config(&cfg);
+    assert!(!registry.can_execute(aidens_tool_kit::WEB_SEARCH_TOOL_ID));
+}
+
+#[test]
+fn research_example_reports_permit_gated_keenable_tools() {
+    let path = workspace_root().join("examples/aidens.research.toml");
+    let loaded = load_config_file(&path).unwrap();
+    let cfg = loaded.config;
+    let exposure = tool_exposure_for_config(&cfg);
+    for tool_id in [
+        aidens_tool_kit::WEB_SEARCH_TOOL_ID,
+        aidens_tool_kit::WEB_FETCH_TOOL_ID,
+    ] {
+        assert!(exposure.declared_tool_ids.contains(&tool_id.to_string()));
+        assert!(exposure.registered_tool_ids.contains(&tool_id.to_string()));
+        assert!(exposure.blocked_tool_ids.contains(&tool_id.to_string()));
+        assert!(!exposure.exposed_tool_ids.contains(&tool_id.to_string()));
+    }
+    assert!(exposure
+        .reason_codes
+        .contains(&"permit-required:analysis".into()));
+
+    let report = doctor_report_for_config("loaded research example", &cfg);
+    let network = report
+        .sections
+        .get("security")
+        .and_then(|section| {
+            section
+                .iter()
+                .find(|truth| truth.capability_id == "security:network")
+        })
+        .unwrap();
+    assert!(network
+        .states
+        .contains(&CapabilityStateV1::RequiresApproval));
+    let reason = network.reason.clone().unwrap_or_default();
+    assert!(reason.contains("permit-gated"));
+    assert!(reason.contains("api.keenable.ai"));
+    assert!(reason.contains("off this machine"));
+
+    let inspected: serde_json::Value =
+        serde_json::from_str(&inspect_tools(Some(path.display().to_string())).unwrap()).unwrap();
+    assert!(inspected["requires_permit"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(aidens_tool_kit::WEB_SEARCH_TOOL_ID)));
+}
+
+#[test]
+fn other_example_configs_have_no_network_tools() {
+    for name in [
+        "aidens.toml",
+        "aidens.mock.toml",
+        "aidens.chat-only.toml",
+        "aidens.memory.toml",
+        "aidens.daemon.toml",
+        "aidens.desktop.toml",
+        "aidens.ollama.toml",
+        "aidens.disabled.toml",
+        "aidens.openai-unavailable.toml",
+    ] {
+        let loaded = load_config_file(workspace_root().join("examples").join(name)).unwrap();
+        let cfg = loaded.config;
+        assert!(
+            !aidens_config::enables_network_tool_bundles(&cfg.tools),
+            "{name}"
+        );
+        let exposure = tool_exposure_for_config(&cfg);
+        assert!(
+            !exposure
+                .declared_tool_ids
+                .iter()
+                .any(|tool_id| tool_id.starts_with("aidens:web-")),
+            "{name}"
+        );
+        assert_ne!(cfg.security.network_policy, "permit-gated", "{name}");
+    }
+}
+
+#[test]
+fn scaffolded_research_apps_start_with_network_off() {
+    let plan = AiDENsProfile::ResearchWorkbench.expand("agent").unwrap();
+    let bundles = scaffold::scaffold_tool_bundles(
+        AiDENsProfile::ResearchWorkbench,
+        &plan.enabled_tool_bundles,
+    );
+    assert!(!aidens_tool_kit::web_tool_bundles_enabled(&bundles));
+    assert!(bundles.contains(&"repo-read".to_string()));
 }

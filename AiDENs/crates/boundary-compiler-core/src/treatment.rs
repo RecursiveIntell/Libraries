@@ -1,16 +1,15 @@
 use crate::canonical::canonicalize_stable_sorted_json;
-use crate::digest::sha256_digest_hex;
+use crate::digest::content_digest;
 use crate::strict_json::StrictJsonValue;
 use crate::types::{
-    DigestHex, JsonPointerLikePath, TreatmentDifferenceV1, TreatmentIntegrityDecision,
-    TreatmentIntegrityReceiptV1,
+    ContentDigest, TreatmentDifferenceV1, TreatmentIntegrityDecision, TreatmentIntegrityReceiptV1,
 };
 use std::collections::BTreeMap;
 
 pub fn treatment_receipt_for_paths(
-    raw_digest: &DigestHex,
+    raw_digest: &ContentDigest,
     value: &StrictJsonValue,
-    paths: &[JsonPointerLikePath],
+    paths: &[String],
 ) -> Option<TreatmentIntegrityReceiptV1> {
     if paths.is_empty() {
         return None;
@@ -25,7 +24,7 @@ pub fn treatment_receipt_for_paths(
         let after = value
             .get_pointer(path)
             .and_then(|v| canonicalize_stable_sorted_json(v).ok())
-            .map(|bytes| sha256_digest_hex(&bytes));
+            .map(|bytes| content_digest(&bytes));
         if after.is_none() {
             missing = true;
             differences.push(TreatmentDifferenceV1 {
@@ -45,10 +44,7 @@ pub fn treatment_receipt_for_paths(
     };
 
     Some(TreatmentIntegrityReceiptV1 {
-        receipt_id: format!(
-            "treatment-integrity:{}",
-            raw_digest.trim_start_matches("sha256:")
-        ),
+        receipt_id: format!("treatment-integrity:{}", raw_digest.hex()),
         treatment_critical_paths: paths.to_vec(),
         before_hashes,
         after_hashes,
@@ -59,8 +55,8 @@ pub fn treatment_receipt_for_paths(
 }
 
 pub fn treatment_receipt_for_unparsed_boundary(
-    raw_digest: &DigestHex,
-    paths: &[JsonPointerLikePath],
+    raw_digest: &ContentDigest,
+    paths: &[String],
     description: &str,
 ) -> Option<TreatmentIntegrityReceiptV1> {
     if paths.is_empty() {
@@ -82,10 +78,7 @@ pub fn treatment_receipt_for_unparsed_boundary(
     }
 
     Some(TreatmentIntegrityReceiptV1 {
-        receipt_id: format!(
-            "treatment-integrity:{}",
-            raw_digest.trim_start_matches("sha256:")
-        ),
+        receipt_id: format!("treatment-integrity:{}", raw_digest.hex()),
         treatment_critical_paths: paths.to_vec(),
         before_hashes,
         after_hashes,

@@ -268,9 +268,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prepare_started = Instant::now();
     let pool =
         poly_kv::decode_fibquant_pool_bundle(&payload, config.search.fib_quant_max_value_mse)?;
-    let prepared = pool.prepare_compressed_index(0, 0)?;
+    let prepared = pool.prepare_fib_embedding_index()?;
     let prepare_ns = prepare_started.elapsed().as_nanos();
-    if prepared.fib_profile_digest.as_str() != generation_receipt.codec_profile.as_str() {
+    if prepared.fib_profile_digest() != generation_receipt.codec_profile.as_str() {
         return Err("reloaded owner profile does not match semantic generation".into());
     }
 
@@ -300,7 +300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             warmup_context,
         )
         .await?;
-    let _ = pool.attention_topk_compressed_prepared(&prepared, &inserted[0].2, C)?;
+    let _ = pool.fib_embedding_topk_prepared(&prepared, &inserted[0].2, C)?;
 
     let mut exact_baseline_ns = Vec::with_capacity(ITERS);
     let mut scoring_ns = Vec::with_capacity(ITERS);
@@ -321,10 +321,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         exact_baseline_ns.push(exact_started.elapsed().as_nanos());
 
         let scoring_started = Instant::now();
-        let selection = pool.attention_topk_compressed_prepared(&prepared, &query, C)?;
+        let candidates = pool.fib_embedding_topk_prepared(&prepared, &query, C)?;
         scoring_ns.push(scoring_started.elapsed().as_nanos());
-        candidate_hits += selection
-            .hits
+        candidate_hits += candidates
             .iter()
             .filter(|hit| exact.contains(&hit.token_index))
             .count() as u64;
@@ -333,7 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let reranked = top_indices(
             &rows,
             &query,
-            selection.hits.iter().map(|hit| hit.token_index),
+            candidates.iter().map(|hit| hit.token_index),
             K,
         );
         rerank_ns.push(rerank_started.elapsed().as_nanos());
@@ -475,7 +474,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             whole_path_ns,
         },
         decoding: DecodeMetrics {
-            modeled_selected_values: (ITERS * C) as u64,
+            // The candidate stage returns only IDs and scores. This model
+            // excludes pool admission, which can decode values to validate them.
+            modeled_selected_values: 0,
             modeled_full_decode_values: (ITERS * N) as u64,
             observed_decode_calls: None,
             observed_decoded_values: None,
@@ -505,7 +506,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "locally generated deterministic MockEmbedder corpus; not a production workload or external benchmark".into(),
             format!("one unreported warmup preceded {ITERS} measured iterations; no allocator, energy, or CPU-affinity controls"),
             "candidate scoring and rerank component timings come from the authenticated owner bundle read back from SQLite; whole_path_ns comes from the public semantic-memory API".into(),
-            "decode counts are modeled from selected/full cardinalities because the owner codec does not expose decode counters".into(),
+            "decode counts are modeled vector counts for candidate scoring only: the shortlist does not decode values, while the comparison model decodes the entire pool each iteration; no observed counters are available, and the model excludes admission and authoritative f32 reads/rerank".into(),
             "codebook bytes are included inside encoded payload bytes and are not separately exposed by the owner API".into(),
             "item-map and generation-row bytes are canonical JSON content lengths; SQLite main/WAL/SHM file sizes separately capture allocated physical storage including unrelated page/index overhead".into(),
             "no competitor comparison, GPU claim, throughput SLA, or production-readiness claim is supported by this receipt".into(),
