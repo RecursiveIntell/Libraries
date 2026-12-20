@@ -1,15 +1,64 @@
 use super::*;
 
 pub fn new_app(profile: &str, destination: &str) -> Result<String> {
+    new_app_with_model(profile, destination, None)
+}
+
+/// `aidens new <profile> <dir> [--ollama-model M [--ollama-base-url U]]`.
+pub fn new_app_with_model(
+    profile: &str,
+    destination: &str,
+    model: Option<ScaffoldModelV1>,
+) -> Result<String> {
     let profile = parse_profile(profile)?;
-    let summary = scaffold_project_at(profile, Path::new(destination))?;
+    let summary = scaffold_project_with_model(profile, Path::new(destination), model.as_ref())?;
+    let provider = match &model {
+        Some(model) => format!("ollama {} at {}", model.model, model.base_url),
+        None if profile == AiDENsProfile::CodingAgent => {
+            "mock fixture (pass --ollama-model for a real local model)".to_string()
+        }
+        None => "disabled (pass --ollama-model for a real local model)".to_string(),
+    };
     Ok(format!(
-        "AiDENs new\nprofile: {}\nname: {}\ncreated: {}\nfiles: {:?}",
+        "AiDENs new\nprofile: {}\nname: {}\nprovider: {provider}\ncreated: {}\nfiles: {:?}",
         profile.id(),
         summary.package_name,
         summary.app_dir.display(),
         summary.files
     ))
+}
+
+/// A local model the generated app should talk to. Never guessed: it is
+/// written only when the operator names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScaffoldModelV1 {
+    pub model: String,
+    pub base_url: String,
+}
+
+/// Turn deadline written next to a real local model. The 30 s runner default
+/// suits the mock fixture; a local model doing a tool round trip needs more.
+pub const SCAFFOLD_LOCAL_MODEL_TURN_DEADLINE_SECONDS: u64 = 300;
+
+pub const SCAFFOLD_DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
+
+fn validate_scaffold_model(model: &ScaffoldModelV1) -> Result<()> {
+    if model.model.trim().is_empty() {
+        bail!("--ollama-model must not be empty");
+    }
+    let host = model
+        .base_url
+        .strip_prefix("http://")
+        .or_else(|| model.base_url.strip_prefix("https://"))
+        .and_then(|rest| rest.split(['/', ':']).next())
+        .unwrap_or_default();
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        bail!(
+            "generated apps only accept a loopback model endpoint (127.0.0.1 or localhost); got {}. Edit aidens.toml deliberately for anything else",
+            model.base_url
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,22 +74,39 @@ pub fn scaffold_project(
     destination_root: &Path,
 ) -> Result<ScaffoldSummary> {
     let package_name = sanitize_package_name(name)?;
-    scaffold_project_inner(profile, destination_root.join(&package_name), package_name)
+    scaffold_project_inner(
+        profile,
+        destination_root.join(&package_name),
+        package_name,
+        None,
+    )
 }
 
 pub fn scaffold_project_at(profile: AiDENsProfile, app_dir: &Path) -> Result<ScaffoldSummary> {
+    scaffold_project_with_model(profile, app_dir, None)
+}
+
+pub fn scaffold_project_with_model(
+    profile: AiDENsProfile,
+    app_dir: &Path,
+    model: Option<&ScaffoldModelV1>,
+) -> Result<ScaffoldSummary> {
+    if let Some(model) = model {
+        validate_scaffold_model(model)?;
+    }
     let name = app_dir
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow::anyhow!("destination must include an app directory name"))?;
     let package_name = sanitize_package_name(name)?;
-    scaffold_project_inner(profile, app_dir.to_path_buf(), package_name)
+    scaffold_project_inner(profile, app_dir.to_path_buf(), package_name, model)
 }
 
 pub(crate) fn scaffold_project_inner(
     profile: AiDENsProfile,
     app_dir: PathBuf,
     package_name: String,
+    model: Option<&ScaffoldModelV1>,
 ) -> Result<ScaffoldSummary> {
     if app_dir.exists() {
         bail!("target app directory already exists: {}", app_dir.display());
@@ -53,7 +119,23 @@ pub(crate) fn scaffold_project_inner(
     cfg.memory_mode = plan.memory_mode;
     cfg.receipt_level = plan.receipt_level;
     cfg.provider = scaffold_provider_config(profile);
+    if let Some(model) = model {
+        cfg.provider = ProviderConfigV1 {
+            kind: "ollama".into(),
+            model: Some(model.model.clone()),
+            api_key: None,
+            base_url: Some(model.base_url.clone()),
+            mock_response: None,
+        };
+        cfg.budget.turn_deadline_seconds = Some(SCAFFOLD_LOCAL_MODEL_TURN_DEADLINE_SECONDS);
+    }
     cfg.receipts.store_root = Some(format!("target/aidens-receipts/{package_name}"));
+    // A profile that uses memory is generated with the durable root it needs,
+    // so it runs as generated. The root is the app's own; the operator's
+    // canonical memory store is refused by the owner adapter.
+    if cfg.memory_mode != MemoryModeV1::Disabled {
+        cfg.memory.store_root = Some(format!("target/aidens-memory/{package_name}"));
+    }
     cfg.tools.sandbox_root = Some(scaffold_sandbox_root(&app_dir)?.display().to_string());
     cfg.tools.enabled_bundles = scaffold_tool_bundles(profile, &plan.enabled_tool_bundles);
 
@@ -81,7 +163,10 @@ pub(crate) fn scaffold_project_inner(
         ("Cargo.toml", cargo_toml),
         ("Cargo.lock", cargo_lock),
         ("aidens.toml", cfg.to_toml_string()?),
-        ("README.md", render_generated_readme(&package_name)),
+        (
+            "README.md",
+            render_generated_readme(&package_name, profile, &cfg),
+        ),
         ("AGENT.md", render_generated_agent_doc(&package_name)),
         ("docs/tools.md", render_tools_doc()),
         ("docs/permits.md", render_permits_doc()),
@@ -585,34 +670,81 @@ pub(crate) fn render_scaffold_manifest(
     }))?)
 }
 
-pub(crate) fn render_generated_readme(package_name: &str) -> String {
+pub(crate) fn render_generated_readme(
+    package_name: &str,
+    profile: AiDENsProfile,
+    cfg: &AiDENsConfigV1,
+) -> String {
+    let provider = match cfg.provider.kind.as_str() {
+        "ollama" => format!(
+            "local Ollama model `{}` at `{}`. No cloud API key.",
+            cfg.provider.model.as_deref().unwrap_or("unset"),
+            cfg.provider.base_url.as_deref().unwrap_or("unset")
+        ),
+        "mock" => "explicit mock fixture. It replays a scripted answer; no model is called. \
+Regenerate with `aidens new ... --ollama-model <model>` or edit `[provider]` for a real local model."
+            .to_string(),
+        _ => "disabled. Nothing answers until you set `[provider]` (for example \
+`aidens new ... --ollama-model <model>`)."
+            .to_string(),
+    };
+    let memory = match cfg.memory.store_root.as_deref() {
+        Some(root) => format!(
+            "durable store at `{root}`, namespace `{package_name}`. Runs read it before the model is called.\n\n\
+```bash\n\
+aidens memory add --config aidens.toml \"a fact worth remembering\"\n\
+aidens memory search --config aidens.toml \"fact\"\n\
+```\n\n\
+Stored facts are notes, not verified claims. The embedder is local Ollama `nomic-embed-text`."
+        ),
+        None => "off for this profile.".to_string(),
+    };
     format!(
         r#"# {package_name}
 
-This generated AiDENs coding-agent scaffold runs with an explicit mock fixture by default.
+Generated AiDENs app, profile `{profile_id}`.
 
-The generated Cargo dependency points to an AiDENs source checkout. Keep that checkout
-available, or regenerate with AIDENS_SOURCE_DIR set to the absolute path of its
-AiDENs/crates/aidens directory. A standalone install is not required for this source-mode flow.
-
-It can read this README through the configured repository-read tool and writes receipts under `target/aidens-receipts/{package_name}`.
-
-This is a scaffolded supported-local starting point, not a completed app-run proof. Inspect `aidens-scaffold-manifest.json`, run the generated smoke test, and inspect canonical receipts before making any completion claim.
-
-Default safety posture:
-
-- provider: explicit mock fixture, no cloud API key
-- tools: read/list/search/stat plus patch proposal only
-- writes/admin commands: not enabled by default
-- receipts: full receipt level
-- network policy: disabled
-
-Try:
+## Run it
 
 ```bash
-cargo run -p aidens-cli -- run --config path/to/{package_name}/aidens.toml "read README"
+aidens run --config aidens.toml "your prompt"
 ```
-"#
+
+Every run writes receipts under `target/aidens-receipts/{package_name}`:
+
+```bash
+aidens receipts list --config aidens.toml
+```
+
+## What is wired
+
+- Provider: {provider}
+- Tools: {tools}. Read-only tools run without approval.
+- Side effects: writes, shell and network tools stay blocked until you pass a scoped
+  permit: `aidens run --config aidens.toml --permit-json <grant.json> "..."`. See `docs/permits.md`.
+- Memory: {memory}
+- Network policy: `{network_policy}`.
+
+## Build as a Rust app
+
+`Cargo.toml` depends on the AiDENs source this app was generated from, and `Cargo.lock`
+is included, so `cargo build --locked` works while that source is reachable. Generated
+with `AIDENS_GIT_URL` and `AIDENS_GIT_REV` set, the dependency is a pinned git commit and
+the app builds without the original checkout.
+
+## What this is not
+
+A generated app is a starting point. It is not a release, and a run is only evidence of
+what its receipts record. Inspect `aidens-scaffold-manifest.json` and the receipts before
+claiming anything works.
+"#,
+        profile_id = profile.id(),
+        tools = if cfg.tools.enabled_bundles.is_empty() {
+            "none".to_string()
+        } else {
+            cfg.tools.enabled_bundles.join(", ")
+        },
+        network_policy = cfg.security.network_policy,
     )
 }
 

@@ -2399,3 +2399,94 @@ fn new_app_scaffold_ships_cargo_lock_pinned_to_source_lock() {
     assert!(lock.contains("name = \"locked-agent\""));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---- every generated app is runnable as generated, and names its model ----
+
+fn scaffold_config(
+    profile: AiDENsProfile,
+    name: &str,
+    model: Option<&ScaffoldModelV1>,
+) -> (std::path::PathBuf, AiDENsConfigV1) {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let app = root.join(name);
+    scaffold_project_with_model(profile, &app, model).unwrap();
+    let loaded = load_config_file(app.join("aidens.toml")).unwrap();
+    (root, loaded.config)
+}
+
+/// A profile that requires memory must be generated with the durable root it
+/// requires; otherwise the app fails on its first run.
+#[test]
+fn memory_profiles_are_scaffolded_with_a_durable_memory_root() {
+    for profile in [AiDENsProfile::MemoryAgent, AiDENsProfile::ResearchWorkbench] {
+        let (root, cfg) = scaffold_config(profile, "mem-app", None);
+        assert_ne!(cfg.memory_mode, MemoryModeV1::Disabled, "{profile:?}");
+        assert_eq!(
+            cfg.memory.store_root.as_deref(),
+            Some("target/aidens-memory/mem-app"),
+            "{profile:?} must be generated with [memory].store_root"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    let (root, cfg) = scaffold_config(AiDENsProfile::ChatOnly, "chat-app", None);
+    assert_eq!(cfg.memory_mode, MemoryModeV1::Disabled);
+    assert!(
+        cfg.memory.store_root.is_none(),
+        "disabled memory gets no store"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scaffold_with_a_local_model_writes_an_ollama_provider_and_a_real_deadline() {
+    let model = ScaffoldModelV1 {
+        model: "qwen3.5:4b".into(),
+        base_url: "http://127.0.0.1:11434".into(),
+    };
+    for profile in AiDENsProfile::all() {
+        let (root, cfg) = scaffold_config(profile, "local-app", Some(&model));
+        assert_eq!(cfg.provider.kind, "ollama", "{profile:?}");
+        assert_eq!(cfg.provider.model.as_deref(), Some("qwen3.5:4b"));
+        assert_eq!(
+            cfg.provider.base_url.as_deref(),
+            Some("http://127.0.0.1:11434")
+        );
+        assert!(
+            cfg.provider.mock_response.is_none(),
+            "no mock fixture with a real model"
+        );
+        assert!(cfg.provider.api_key.is_none());
+        assert_eq!(cfg.budget.turn_deadline_seconds, Some(300));
+        cfg.validate().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// Without a model the scaffold never invents one: the coding agent keeps its
+/// labelled mock fixture and every other profile stays explicitly disabled.
+#[test]
+fn scaffold_without_a_model_never_guesses_a_provider() {
+    let (root, cfg) = scaffold_config(AiDENsProfile::ChatOnly, "plain-app", None);
+    assert_eq!(cfg.provider.kind, "disabled");
+    assert!(cfg.budget.turn_deadline_seconds.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+    let (root, cfg) = scaffold_config(AiDENsProfile::CodingAgent, "code-app", None);
+    assert_eq!(cfg.provider.kind, "mock");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scaffold_refuses_a_non_loopback_model_endpoint() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let model = ScaffoldModelV1 {
+        model: "qwen3.5:4b".into(),
+        base_url: "http://example.com:11434".into(),
+    };
+    let error = scaffold_project_with_model(AiDENsProfile::ChatOnly, &root.join("x"), Some(&model))
+        .unwrap_err();
+    assert!(error.to_string().contains("loopback"), "{error}");
+    assert!(!root.join("x").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

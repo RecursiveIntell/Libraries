@@ -234,6 +234,13 @@ pub enum Command {
     New {
         profile: String,
         destination: String,
+        /// Generate the app wired to this local Ollama model instead of the
+        /// mock fixture / disabled provider.
+        #[arg(long)]
+        ollama_model: Option<String>,
+        /// Loopback Ollama endpoint (default http://127.0.0.1:11434).
+        #[arg(long, requires = "ollama_model")]
+        ollama_base_url: Option<String>,
     },
 }
 
@@ -871,7 +878,17 @@ pub fn run(cli: Cli) -> Result<String> {
         Command::New {
             profile,
             destination,
-        } => new_app(&profile, &destination),
+            ollama_model,
+            ollama_base_url,
+        } => new_app_with_model(
+            &profile,
+            &destination,
+            ollama_model.map(|model| ScaffoldModelV1 {
+                model,
+                base_url: ollama_base_url
+                    .unwrap_or_else(|| SCAFFOLD_DEFAULT_OLLAMA_BASE_URL.to_string()),
+            }),
+        ),
     }
 }
 
