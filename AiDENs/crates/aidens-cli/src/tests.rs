@@ -638,7 +638,7 @@ mock_response = "ok"
     .unwrap();
 
     let error =
-        run_once_command(Some(path.display().to_string()), vec!["hello".into()]).unwrap_err();
+        run_once_command(Some(path.display().to_string()), None, vec!["hello".into()]).unwrap_err();
 
     assert!(error
         .to_string()
@@ -1080,6 +1080,7 @@ fn new_app_scaffold_contains_safe_config_and_tests() {
 
     let output = run_once_command(
         Some(summary.app_dir.join("aidens.toml").display().to_string()),
+        None,
         vec!["read README".into()],
     )
     .unwrap();
@@ -1209,7 +1210,7 @@ enabled_bundles = ["safe-coding"]
         .unwrap()
         .contains("aidens:repo-read:1"));
     assert_eq!(
-        run_once_command(Some(path.display().to_string()), vec!["hello".into()]).unwrap(),
+        run_once_command(Some(path.display().to_string()), None, vec!["hello".into()]).unwrap(),
         "new user mock response"
     );
     let receipts = receipts_command(EventLogCommand::List {
@@ -1600,6 +1601,7 @@ store_root = "receipts"
 
     let output = run_once_command(
         Some(path.display().to_string()),
+        None,
         vec!["hello".into(), "receipt".into()],
     )
     .unwrap();
@@ -1655,9 +1657,21 @@ fn agent_run_persists_v3_bundle_in_receipt_store_and_inspects_after_restart() {
     let agent_dir = root.join("local-agent");
     let out = root.join("run");
     agent_new_command("local-coding", &agent_dir.display().to_string()).unwrap();
+    // D-G2: the shipped `local` provider route no longer runs the mock fixture; with no
+    // configured Ollama route it abstains. This test asserts bundle PERSISTENCE, which is
+    // provider-independent, so it pins the explicit mock policy to complete a run.
+    let spec_path = agent_dir.join("agent.json");
+    let mut spec_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&spec_path).unwrap()).unwrap();
+    spec_json["provider_policy"]["provider"] = serde_json::json!("mock");
+    std::fs::write(
+        &spec_path,
+        serde_json::to_string_pretty(&spec_json).unwrap(),
+    )
+    .unwrap();
 
     let summary = agent_run_command(
-        &agent_dir.join("agent.json").display().to_string(),
+        &spec_path.display().to_string(),
         &agent_dir.join("task.md").display().to_string(),
         &out.display().to_string(),
         Some(agent_dir.join("sandbox").display().to_string()),

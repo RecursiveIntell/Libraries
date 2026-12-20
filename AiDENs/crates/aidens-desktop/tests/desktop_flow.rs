@@ -201,6 +201,14 @@ async fn approve_through_the_app_then_run_with_the_permit() -> Result<()> {
     )
     .await?;
     assert_eq!(location(&created)?, "/runs/new?done=agent");
+    // D-G2: the `local` provider route no longer runs the mock fixture. This test drives
+    // the approval/permit UI flow, which is provider-independent, so pin the agent's
+    // provider policy to explicit mock. Production desktop code is unchanged.
+    let spec_path = workspace.agent_dir("local-coding")?.join("agent.json");
+    let mut spec_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&spec_path)?)?;
+    spec_json["provider_policy"]["provider"] = serde_json::json!("mock");
+    std::fs::write(&spec_path, serde_json::to_string_pretty(&spec_json)?)?;
     let start_page = send(&app, get("/runs/new")?).await?;
     assert!(start_page.body.contains("value=\"local-coding\""));
 

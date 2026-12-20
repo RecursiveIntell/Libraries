@@ -58,6 +58,8 @@ pub struct PlanActVerifyLoopV1 {
     tools: ToolRegistryV1,
     permit_policy: PermitPolicyV1,
     provider_mock_response: Option<String>,
+    /// Explicit local-service route for `AgentProviderModeV1::Local`. Never a mock.
+    local_provider: Option<ProviderSpecV1>,
     canonical_receipt_log_config: Option<CanonicalEventLogConfig>,
     budget_retries: u32,
     run_reports: RunReportLedger,
@@ -86,6 +88,12 @@ impl AiDENsRunInput {
 }
 
 impl PlanActVerifyLoopV1 {
+    /// Explicit Ollama route for `Local` provider policy (config-sourced).
+    pub fn local_provider(mut self, spec: ProviderSpecV1) -> Self {
+        self.local_provider = Some(spec);
+        self
+    }
+
     pub fn new(spec: AgentSpecV1) -> Self {
         Self {
             app_id: "aidens-plan-act-loop".into(),
@@ -93,6 +101,7 @@ impl PlanActVerifyLoopV1 {
             tools: safe_coding_registry_for_current_dir(),
             permit_policy: PermitPolicyV1::default(),
             provider_mock_response: None,
+            local_provider: None,
             canonical_receipt_log_config: Some(default_plan_act_verify_receipt_log_config()),
             budget_retries: 2,
             run_reports: RunReportLedger::default(),
@@ -318,15 +327,14 @@ impl PlanActVerifyLoopV1 {
             reason_codes: vec!["agent-spec-valid".into(), "tool-policy-authorized".into()],
         }
         .with_scoped_id(&scope);
-        let local_policy_uses_mock_fixture =
-            self.spec.provider_policy.provider == AgentProviderModeV1::Local;
         let route_receipt = ToolRouteReceiptV1 {
             receipt_id: unset_record_id(),
             plan_id: plan.plan_id.clone(),
             step: 1,
             requested_tool_ids: mapped_tools.canonical.clone(),
             exposed_tool_ids: mapped_tools.canonical.clone(),
-            reason_codes: if local_policy_uses_mock_fixture {
+            // Disclose the explicit mock fixture route only when it is actually used.
+            reason_codes: if self.spec.provider_policy.provider == AgentProviderModeV1::Mock {
                 vec!["provider-policy-local-routed-to-explicit-mock-fixture".into()]
             } else {
                 Vec::new()
@@ -334,16 +342,32 @@ impl PlanActVerifyLoopV1 {
         }
         .with_scoped_id(&scope);
 
-        let provider_spec = ProviderSpecV1 {
-            kind: match self.spec.provider_policy.provider {
-                AgentProviderModeV1::Mock | AgentProviderModeV1::Local => "mock".into(),
+        // `Local` is a real local-service route (explicit config), never the mock.
+        // `Mock` keeps the explicit fixture route. Neither falls back to the other.
+        let provider_spec = match self.spec.provider_policy.provider {
+            AgentProviderModeV1::Mock => ProviderSpecV1 {
+                kind: "mock".into(),
+                model: None,
+                api_key: None,
+                base_url: None,
+                mock_response: self.provider_mock_response.clone(),
+                native_tool_probe: None,
             },
-            model: None,
-            api_key: None,
-            base_url: None,
-            mock_response: self.provider_mock_response.clone(),
+            AgentProviderModeV1::Local => match self.local_provider.clone() {
+                Some(spec) => spec,
+                None => {
+                    let mut output = PlanActVerifyLoopV1Output::abstention(
+                        &self.spec,
+                        1,
+                        "local-provider-boundary-unavailable",
+                    );
+                    output.memory_grounding_receipts = memory_grounding_receipts;
+                    return Ok(output);
+                }
+            },
         };
-        if provider_spec.mock_response.as_deref().is_none() {
+        let provider_is_mock = provider_spec.kind == "mock";
+        if provider_is_mock && provider_spec.mock_response.as_deref().is_none() {
             let mut output = PlanActVerifyLoopV1Output::abstention(
                 &self.spec,
                 1,
@@ -601,7 +625,7 @@ impl PlanActVerifyLoopV1 {
                         final_state: "FinalOutput".into(),
                         blocked: false,
                         support_label: self.spec.support_label.to_string(),
-                        reason_codes: if local_policy_uses_mock_fixture {
+                        reason_codes: if provider_is_mock {
                             vec!["provider-policy-local-routed-to-explicit-mock-fixture".into()]
                         } else {
                             Vec::new()

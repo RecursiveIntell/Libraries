@@ -193,6 +193,9 @@ pub enum Command {
     Run {
         #[arg(long)]
         config: Option<String>,
+        /// Native tool-calling probe receipt (JSON) for the configured Ollama model.
+        #[arg(long)]
+        probe_receipt: Option<String>,
         prompt: Vec<String>,
     },
     RunTestAgent {
@@ -751,7 +754,11 @@ pub fn run(cli: Cli) -> Result<String> {
         Command::Agent { command } => agent_command(command),
         Command::ListCapabilities => list_capabilities(),
         Command::ProviderCheck { config, file } => provider_check(config.or(file)),
-        Command::Run { config, prompt } => run_once_command(config, prompt),
+        Command::Run {
+            config,
+            probe_receipt,
+            prompt,
+        } => run_once_command(config, probe_receipt, prompt),
         Command::RunTestAgent {
             config,
             prompt,
@@ -1866,15 +1873,32 @@ pub fn list_capabilities() -> Result<String> {
     Ok(serde_json::to_string_pretty(&report)?)
 }
 
-pub fn run_once_command(config: Option<String>, prompt: Vec<String>) -> Result<String> {
+pub fn run_once_command(
+    config: Option<String>,
+    probe_receipt: Option<String>,
+    prompt: Vec<String>,
+) -> Result<String> {
     let prompt = prompt.join(" ");
     if prompt.trim().is_empty() {
         bail!("run requires a prompt")
     }
     let path = config.unwrap_or_else(|| "aidens.toml".into());
+    let probe = probe_receipt
+        .as_deref()
+        .map(|file| {
+            let raw = std::fs::read_to_string(file)
+                .with_context(|| format!("failed to read probe receipt {file}"))?;
+            serde_json::from_str::<aidens_provider_kit::NativeToolProbeReceiptV1>(&raw)
+                .with_context(|| format!("probe receipt {file} is not a NativeToolProbeReceiptV1"))
+        })
+        .transpose()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let output = runtime.block_on(async {
-        let app = AiDENsApp::from_config(path).build().await?;
+        let mut builder = AiDENsApp::from_config(path);
+        if let Some(receipt) = probe {
+            builder = builder.native_tool_probe(receipt);
+        }
+        let app = builder.build().await?;
         app.run_once(prompt).await
     })?;
     Ok(output.text)
@@ -2177,6 +2201,7 @@ fn provider_spec_from_config(provider: &ProviderConfigV1) -> ProviderSpecV1 {
         api_key: provider.api_key.clone(),
         base_url: provider.base_url.clone(),
         mock_response: provider.mock_response.clone(),
+        native_tool_probe: None,
     }
 }
 

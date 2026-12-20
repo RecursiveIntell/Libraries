@@ -245,6 +245,7 @@ pub struct AiDENsAppBuilder {
     profile: AiDENsProfile,
     config_file: Option<String>,
     tools: Option<ToolRegistryV1>,
+    native_tool_probe: Option<aidens_provider_kit::NativeToolProbeReceiptV1>,
 }
 
 impl Default for AiDENsAppBuilder {
@@ -253,6 +254,7 @@ impl Default for AiDENsAppBuilder {
             name: "aidens-app".into(),
             profile: AiDENsProfile::ChatOnly,
             config_file: None,
+            native_tool_probe: None,
             tools: None,
         }
     }
@@ -271,6 +273,16 @@ impl AiDENsAppBuilder {
 
     pub fn config_file(mut self, config_file: impl Into<String>) -> Self {
         self.config_file = Some(config_file.into());
+        self
+    }
+
+    /// Native tool-calling evidence for the configured Ollama model. Applied only
+    /// when the receipt names the same model; config alone can never enable it.
+    pub fn native_tool_probe(
+        mut self,
+        receipt: aidens_provider_kit::NativeToolProbeReceiptV1,
+    ) -> Self {
+        self.native_tool_probe = Some(receipt);
         self
     }
 
@@ -302,8 +314,16 @@ impl AiDENsAppBuilder {
             memory_store_root = memory_store_root_for_config(&loaded.config, &loaded.path);
             config_tool_bundles = loaded.config.tools.enabled_bundles.clone();
             sandbox_root = loaded.config.tools.sandbox_root.clone();
+            let mut provider_spec = provider_spec_from_config(&loaded.config.provider);
+            if let Some(receipt) = self.native_tool_probe.as_ref() {
+                if provider_spec.kind.trim().eq_ignore_ascii_case("ollama")
+                    && provider_spec.model.as_deref() == Some(receipt.model.as_str())
+                {
+                    provider_spec.native_tool_probe = Some(receipt.clone());
+                }
+            }
             runner = runner
-                .provider_spec(provider_spec_from_config(&loaded.config.provider))
+                .provider_spec(provider_spec)
                 .receipt_level(loaded.config.receipt_level.clone());
             if explicit_tools {
                 api_honesty_receipts.push(ApiHonestyReportV1::honored(
@@ -398,6 +418,7 @@ fn provider_spec_from_config(provider: &aidens_config::ProviderConfigV1) -> Prov
         api_key: provider.api_key.clone(),
         base_url: provider.base_url.clone(),
         mock_response: provider.mock_response.clone(),
+        native_tool_probe: None,
     }
 }
 
