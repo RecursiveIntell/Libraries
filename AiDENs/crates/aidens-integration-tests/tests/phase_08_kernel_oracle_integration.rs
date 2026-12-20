@@ -154,7 +154,7 @@ fn kernel_exact_small_slice() {
     let conservative = adapter.evaluate_conservative(&compiled);
 
     assert_eq!(exact.mode, OracleMode::ExactBounded);
-    assert!(!exact.supported);
+    assert_eq!(exact.supported, None);
     assert!(exact.eligible_for_bounded_assessment);
     assert_eq!(
         exact.satisfied_constraint_count,

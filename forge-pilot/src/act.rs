@@ -130,7 +130,7 @@ impl OracleExecution {
     pub fn outcome_summary(&self) -> Option<String> {
         if let Some(assessment) = &self.assessment {
             return Some(format!(
-                "oracle mode {:?} supported={} satisfied_constraints={}",
+                "oracle mode {:?} supported={:?} satisfied_constraints={:?}",
                 assessment.mode, assessment.supported, assessment.satisfied_constraint_count
             ));
         }

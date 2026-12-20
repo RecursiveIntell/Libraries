@@ -44,14 +44,20 @@
       "type": "string"
     },
     "oracle_supported": {
-      "description": "True only when an oracle support evaluator has established support.",
-      "type": "boolean"
+      "description": "`None` means no oracle support evaluator has run.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "satisfied_constraint_count": {
-      "description": "Zero until a constraint evaluator actually evaluates satisfaction.",
+      "description": "`None` until a constraint evaluator actually evaluates satisfaction.",
       "format": "uint",
       "minimum": 0.0,
-      "type": "integer"
+      "type": [
+        "integer",
+        "null"
+      ]
     },
     "source_envelope_id": {
       "type": "string"
@@ -66,8 +72,6 @@
     "iteration_count",
     "message_count",
     "oracle_mode",
-    "oracle_supported",
-    "satisfied_constraint_count",
     "source_envelope_id"
   ],
   "title": "InferenceAdvisoryV1",

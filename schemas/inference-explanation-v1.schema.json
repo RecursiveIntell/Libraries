@@ -57,8 +57,11 @@
       "type": "string"
     },
     "oracle_supported": {
-      "description": "True only when an oracle support evaluator has established support.",
-      "type": "boolean"
+      "description": "`None` means no oracle support evaluator has run.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "refutation_outcome": {
       "type": "string"
@@ -118,7 +121,6 @@
     "graph_hash",
     "minimal_perturbation_outcome",
     "oracle_mode",
-    "oracle_supported",
     "refutation_outcome",
     "residual_count",
     "residual_micros",

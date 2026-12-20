@@ -165,7 +165,7 @@ fn kernel_adapter_delegates_compiler_execution_oracle_conformance() {
         .evaluate_exact_bounded(&compiled)
         .expect("small canonical slice has exact bounded oracle");
     assert_eq!(exact.mode, OracleMode::ExactBounded);
-    assert!(!exact.supported);
+    assert_eq!(exact.supported, None);
     assert!(exact.eligible_for_bounded_assessment);
     assert!(!exact.selected_region_ids.is_empty());
 

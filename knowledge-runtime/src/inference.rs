@@ -26,13 +26,15 @@ pub struct InferenceAdvisory {
     pub message_count: usize,
     pub degradation_markers: Vec<String>,
     pub oracle_mode: String,
-    /// True only when an oracle support evaluator has established support.
-    pub oracle_supported: bool,
+    /// `None` means no oracle support evaluator has run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_supported: Option<bool>,
     /// Slice-only eligibility; this is not evidence of support or satisfaction.
     #[serde(default)]
     pub oracle_assessment_eligible: bool,
-    /// Zero until a constraint evaluator actually evaluates satisfaction.
-    pub satisfied_constraint_count: usize,
+    /// `None` until a constraint evaluator actually evaluates satisfaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub satisfied_constraint_count: Option<usize>,
     pub advisory_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
@@ -60,8 +62,9 @@ pub struct InferenceExplanation {
     pub causal_refutation_outcome: String,
     pub minimal_perturbation_outcome: String,
     pub oracle_mode: String,
-    /// True only when an oracle support evaluator has established support.
-    pub oracle_supported: bool,
+    /// `None` means no oracle support evaluator has run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_supported: Option<bool>,
     /// Slice-only eligibility; this is not evidence of support or satisfaction.
     #[serde(default)]
     pub oracle_assessment_eligible: bool,
@@ -332,7 +335,7 @@ impl KnowledgeRuntime {
             return Ok(None);
         };
         let mut reasons = Vec::new();
-        if !context.oracle.supported {
+        if context.oracle.supported != Some(true) {
             reasons.push("oracle_not_supported".to_string());
         }
         if !context.compiled.degradations.is_empty() {

@@ -402,8 +402,8 @@ mod tests {
         assert!(evaluate_exact_bounded(&compiled).is_none());
         let conservative = evaluate_conservative(&compiled);
         // A ThinExport fallback is not a proof: it must not report supported.
-        assert!(!conservative.supported);
-        assert_eq!(conservative.satisfied_constraint_count, 0);
+        assert_eq!(conservative.supported, None);
+        assert_eq!(conservative.satisfied_constraint_count, None);
         assert_eq!(
             conservative.mode,
             kernel_oracles::OracleMode::ConservativeFallback
@@ -527,11 +527,11 @@ mod tests {
         let conservative = evaluate_conservative(&compiled);
         // No support or constraint evaluator runs here, so neither path may
         // claim support or a satisfied-constraint count.
-        assert!(!exact.supported);
+        assert_eq!(exact.supported, None);
         assert!(exact.eligible_for_bounded_assessment);
-        assert_eq!(exact.satisfied_constraint_count, 0);
-        assert!(!conservative.supported);
-        assert_eq!(conservative.satisfied_constraint_count, 0);
+        assert_eq!(exact.satisfied_constraint_count, None);
+        assert_eq!(conservative.supported, None);
+        assert_eq!(conservative.satisfied_constraint_count, None);
     }
 
     #[test]

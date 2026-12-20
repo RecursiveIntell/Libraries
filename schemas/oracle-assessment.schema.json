@@ -30,7 +30,7 @@
       "type": "object"
     }
   },
-  "description": "Slice-assessment metadata. `eligible_for_bounded_assessment` says the selected slice fits the bounded envelope and has no compile degradation. `supported` stays false until a support evaluator actually runs.",
+  "description": "Slice-assessment metadata. `eligible_for_bounded_assessment` says the selected slice fits the bounded envelope and has no compile degradation. `supported` stays unevaluated until an actual support evaluator runs.",
   "properties": {
     "eligible_for_bounded_assessment": {
       "default": false,
@@ -41,10 +41,13 @@
       "$ref": "#/definitions/OracleMode"
     },
     "satisfied_constraint_count": {
-      "description": "Zero until a constraint evaluator actually checks satisfaction.",
+      "description": "`None` until a constraint evaluator actually checks satisfaction.",
       "format": "uint",
       "minimum": 0.0,
-      "type": "integer"
+      "type": [
+        "integer",
+        "null"
+      ]
     },
     "selected_region_ids": {
       "items": {
@@ -59,17 +62,18 @@
       "type": "string"
     },
     "supported": {
-      "description": "True only when a support evaluator has established support.",
-      "type": "boolean"
+      "description": "`Some(true/false)` only after a support evaluator has run; `None` means support was not evaluated on this path.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "required": [
     "mode",
-    "satisfied_constraint_count",
     "selected_region_ids",
     "selection_policy",
-    "slice_id",
-    "supported"
+    "slice_id"
   ],
   "title": "OracleAssessment",
   "type": "object"

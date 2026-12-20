@@ -15,10 +15,10 @@ execution outputs, replays temporal snapshots, and searches for bounded
 structural hyperedge-membership perturbation witnesses over compiled kernel
 artifacts. These are local diagnostics: they do not evaluate constraint
 satisfaction, establish semantic/real-world support, or prove general oracle
-correctness. `supported` remains false until an actual support evaluator runs;
-`eligible_for_bounded_assessment` records slice-only eligibility. The satisfied
-constraint count therefore remains zero until an actual constraint evaluator
-is implemented.
+correctness. `supported` is `None` until an actual support evaluator runs;
+`eligible_for_bounded_assessment` records slice-only eligibility. The constraint
+count is also `None` until a constraint evaluator actually evaluates
+satisfaction, so unevaluated is not confused with a measured zero.
 
 ## Non-goals
 

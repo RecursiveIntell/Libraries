@@ -3057,9 +3057,9 @@ async fn runtime_exposes_non_authoritative_inference_advisory_from_latest_v3_imp
     assert!(advisory.iteration_count >= 1);
     assert!(advisory.message_count >= 1);
     assert_eq!(advisory.oracle_mode, "exact_bounded");
-    assert!(!advisory.oracle_supported);
+    assert_eq!(advisory.oracle_supported, None);
     assert!(advisory.oracle_assessment_eligible);
-    assert_eq!(advisory.satisfied_constraint_count, 0);
+    assert_eq!(advisory.satisfied_constraint_count, None);
     assert_eq!(advisory.degraded_reason, None);
     assert!(
         advisory.degradation_markers.is_empty(),
@@ -3213,7 +3213,7 @@ async fn runtime_blocks_risk_gate_until_oracle_support_is_evaluated() {
     assert_eq!(explanation.degraded_reason, None);
     assert_eq!(explanation.execution_mode, "message_passing_baseline");
     assert_eq!(explanation.refutation_outcome, "flip_witness_found");
-    assert!(!explanation.oracle_supported);
+    assert_eq!(explanation.oracle_supported, None);
     assert!(explanation.oracle_assessment_eligible);
     assert!(explanation.witness_count > 0);
     assert!(explanation.certificate_count > 0);
