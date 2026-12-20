@@ -613,10 +613,23 @@ pub(crate) fn render_main_rs() -> String {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The request comes from the operator, e.g. `cargo run -- "read Cargo.toml"`.
+    let request = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    if request.trim().is_empty() {
+        anyhow::bail!("usage: cargo run -- \"read <relative-path>\"");
+    }
     let config = format!("{}/aidens.toml", env!("CARGO_MANIFEST_DIR"));
     let app = AiDENsApp::from_config(config).build().await?;
-    let output = app.run_once("read README").await?;
+    let output = app.run_once(request).await?;
     println!("{}", output.text);
+    // A refused or failed turn (absent file, path outside the sandbox, blocked tool)
+    // must not look like success to the operator or to a calling script.
+    if output.turn_receipt.final_state != TurnFinalStateV1::FinalOutput {
+        anyhow::bail!(
+            "run did not complete ({:?}); see receipts under target/aidens-receipts",
+            output.turn_receipt.final_state
+        );
+    }
     Ok(())
 }
 "#
@@ -624,16 +637,14 @@ async fn main() -> anyhow::Result<()> {
 }
 
 pub(crate) fn render_coding_agent_mock_response() -> String {
+    // The fixture names the path the operator asked for (grammar: `read <path>`);
+    // the registered repo-read tool and its sandbox decide whether it is readable.
+    let tool_call = format!(
+        r#"{{"tool_call":{{"tool_id":"aidens:repo-read:1","input":{{"path":{}}}}}}}"#,
+        aidens_provider_kit::MOCK_REQUEST_PATH_JSON_PLACEHOLDER
+    );
     format!(
-        "{}{}{}",
-        serde_json::json!({
-            "tool_call": {
-                "tool_id": "aidens:repo-read:1",
-                "input": {"path": "README.md"},
-            }
-        }),
-        TEST_AGENT_MOCK_RESPONSE_DELIMITER,
-        "README evidence summary:\n{{last_tool_content}}"
+        "{tool_call}{TEST_AGENT_MOCK_RESPONSE_DELIMITER}Read evidence:\n{{{{last_tool_content}}}}"
     )
 }
 
@@ -689,7 +700,9 @@ pub(crate) fn render_generated_readme(
             cfg.provider.model.as_deref().unwrap_or("unset"),
             cfg.provider.base_url.as_deref().unwrap_or("unset")
         ),
-        "mock" => "explicit mock fixture. It replays a scripted answer; no model is called. \
+        "mock" => "explicit mock fixture; no model is called. It understands exactly one request \
+form, `read <relative-path>` (for example `aidens run --config aidens.toml \"read Cargo.toml\"`), \
+reads that file through the repository-read tool, and refuses anything else without a tool call. \
 Regenerate with `aidens new ... --ollama-model <model>` or edit `[provider]` for a real local model."
             .to_string(),
         _ => "disabled. Nothing answers until you set `[provider]` (for example \

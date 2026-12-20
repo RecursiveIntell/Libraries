@@ -24,7 +24,7 @@ pub mod prelude {
         KernelSyndromeReportV1, KnownLimitationsRegisterV1, OperatorStatusReportV1,
         OracleSliceRequestV1, RegionContractV1, RegressionDebtLedgerV1, ReleaseArtifactManifestV1,
         ReleaseReadinessReportV1, RemovalFrontierV1, RiskDisclosureV1, RunReportV1,
-        SubtractionPlanV1, SupportCoreV1,
+        SubtractionPlanV1, SupportCoreV1, TurnFinalStateV1,
     };
     pub use aidens_kernel_kit::{
         CanonicalKernelAdapter, CompileOutput, CompilerPolicy, ExecutionReport, OracleAssessment,
