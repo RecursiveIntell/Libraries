@@ -1110,7 +1110,11 @@ fn scaffold_path_requires_a_source_crate_and_produces_valid_toml() {
     assert!(validate_aidens_crate_root(&source).is_ok());
 
     let path_with_escapes = Path::new(r#"C:\source with spaces\a"b\aidens"#);
-    let cargo_toml = render_cargo_toml("my-agent", path_with_escapes).unwrap();
+    let cargo_toml = render_cargo_toml(
+        "my-agent",
+        &DependencySource::Path(path_with_escapes.to_path_buf()),
+    )
+    .unwrap();
     let parsed: toml::Value = toml::from_str(&cargo_toml).unwrap();
     assert_eq!(
         parsed["dependencies"]["aidens"]["path"].as_str(),
@@ -2214,4 +2218,158 @@ fn scaffolded_research_apps_start_with_network_off() {
     );
     assert!(!aidens_tool_kit::web_tool_bundles_enabled(&bundles));
     assert!(bundles.contains(&"repo-read".to_string()));
+}
+
+// ---- W-G1 clean-install: dependency source + shipped Cargo.lock ----
+
+fn wg1_git_fixture(root: &Path) -> PathBuf {
+    // A tiny git repo laid out like the Libraries/AiDENs tree: AiDENs/crates/aidens.
+    let crate_dir = root.join("AiDENs").join("crates").join("aidens");
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"aidens\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(crate_dir.join("src/lib.rs"), "// fixture\n").unwrap();
+    std::fs::write(
+        root.join("AiDENs").join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"aidens\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "wire")
+            .env("GIT_AUTHOR_EMAIL", "wire@example.invalid")
+            .env("GIT_COMMITTER_NAME", "wire")
+            .env("GIT_COMMITTER_EMAIL", "wire@example.invalid")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "fixture"]);
+    crate_dir
+}
+
+#[test]
+fn git_dependency_source_renders_explicit_url_and_exact_rev() {
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let source = DependencySource::Git {
+        url: "file:///tmp/wire-g1-remote.git".into(),
+        rev: rev.into(),
+    };
+    let cargo_toml = render_cargo_toml("my-agent", &source).unwrap();
+    let parsed: toml::Value = toml::from_str(&cargo_toml).unwrap();
+    let dep = &parsed["dependencies"]["aidens"];
+    assert_eq!(dep["git"].as_str(), Some("file:///tmp/wire-g1-remote.git"));
+    assert_eq!(dep["rev"].as_str(), Some(rev));
+    assert!(
+        dep.get("path").is_none(),
+        "git source must not carry a path"
+    );
+}
+
+#[test]
+fn path_dependency_source_still_renders_absolute_path() {
+    let path = Path::new("/abs/AiDENs/crates/aidens");
+    let cargo_toml = render_cargo_toml("my-agent", &DependencySource::Path(path.into())).unwrap();
+    let parsed: toml::Value = toml::from_str(&cargo_toml).unwrap();
+    assert_eq!(
+        parsed["dependencies"]["aidens"]["path"].as_str(),
+        path.to_str()
+    );
+    assert!(parsed["dependencies"]["aidens"].get("git").is_none());
+}
+
+#[test]
+fn git_source_resolution_pins_head_commit_and_seed_lock() {
+    let root = temp_root();
+    let crate_dir = wg1_git_fixture(&root);
+    let resolved = resolve_git_checkout(&crate_dir, "file:///tmp/remote.git").unwrap();
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap().trim().to_string();
+    assert_eq!(
+        resolved.rev, head,
+        "rev must be the checkout HEAD, never guessed"
+    );
+    assert_eq!(resolved.rev.len(), 40);
+    assert!(String::from_utf8_lossy(&resolved.seed_lock).contains("name = \"aidens\""));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_source_resolution_refuses_dirty_checkout() {
+    let root = temp_root();
+    let crate_dir = wg1_git_fixture(&root);
+    std::fs::write(crate_dir.join("src/lib.rs"), "// edited, uncommitted\n").unwrap();
+    let error = resolve_git_checkout(&crate_dir, "file:///tmp/remote.git").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("uncommitted"),
+        "expected typed uncommitted-changes refusal, got: {error:#}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_source_resolution_refuses_non_repository() {
+    let root = temp_root();
+    let crate_dir = root.join("AiDENs").join("crates").join("aidens");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"aidens\"\n",
+    )
+    .unwrap();
+    assert!(resolve_git_checkout(&crate_dir, "file:///tmp/remote.git").is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lock_pin_verification_rejects_lock_without_aidens_pin() {
+    let lock = "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n";
+    let source = DependencySource::Path(PathBuf::from("/abs/aidens"));
+    assert!(verify_lock_pins_aidens(lock, &source).is_err());
+}
+
+#[test]
+fn lock_pin_verification_accepts_matching_git_pin() {
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let url = "file:///tmp/remote.git";
+    let lock = format!(
+        "version = 3\n\n[[package]]\nname = \"aidens\"\nversion = \"0.1.0\"\nsource = \"git+{url}?rev={rev}#{rev}\"\n"
+    );
+    let source = DependencySource::Git {
+        url: url.into(),
+        rev: rev.into(),
+    };
+    assert!(verify_lock_pins_aidens(&lock, &source).is_ok());
+    let other = DependencySource::Git {
+        url: url.into(),
+        rev: "ffffffffffffffffffffffffffffffffffffffff".into(),
+    };
+    assert!(verify_lock_pins_aidens(&lock, &other).is_err());
+}
+
+#[test]
+fn new_app_scaffold_ships_cargo_lock_pinned_to_source_lock() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let summary = scaffold_project(AiDENsProfile::CodingAgent, "Locked Agent", &root).unwrap();
+    let lock_path = summary.app_dir.join("Cargo.lock");
+    assert!(lock_path.is_file(), "generated app must ship Cargo.lock");
+    assert!(summary.files.iter().any(|file| file == "Cargo.lock"));
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(lock.contains("name = \"aidens\""));
+    assert!(lock.contains("name = \"locked-agent\""));
+    let _ = std::fs::remove_dir_all(&root);
 }

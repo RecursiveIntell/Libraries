@@ -60,6 +60,7 @@ pub(crate) fn scaffold_project_inner(
     let files = vec![
         "aidens-scaffold-manifest.json".to_string(),
         "Cargo.toml".to_string(),
+        "Cargo.lock".to_string(),
         "aidens.toml".to_string(),
         "README.md".to_string(),
         "AGENT.md".to_string(),
@@ -69,14 +70,16 @@ pub(crate) fn scaffold_project_inner(
         "src/main.rs".to_string(),
         "tests/smoke.rs".to_string(),
     ];
-    let aidens_source = workspace_aidens_crate_path()?;
-    let cargo_toml = render_cargo_toml(&package_name, &aidens_source)?;
+    let dep_source = scaffold_dependency_source()?;
+    let cargo_toml = render_cargo_toml(&package_name, &dep_source)?;
+    let cargo_lock = scaffold_cargo_lock(&dep_source, &cargo_toml)?;
     let payloads = vec![
         (
             "aidens-scaffold-manifest.json",
             render_scaffold_manifest(profile, &package_name, &files)?,
         ),
         ("Cargo.toml", cargo_toml),
+        ("Cargo.lock", cargo_lock),
         ("aidens.toml", cfg.to_toml_string()?),
         ("README.md", render_generated_readme(&package_name)),
         ("AGENT.md", render_generated_agent_doc(&package_name)),
@@ -295,11 +298,207 @@ pub(crate) fn validate_aidens_crate_root(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn render_cargo_toml(package_name: &str, aidens_path: &Path) -> Result<String> {
-    let path = aidens_path
-        .to_str()
-        .ok_or_else(|| anyhow!("AiDENs source path is not UTF-8"))?;
-    let path_value = toml::Value::String(path.to_owned());
+/// Where the generated app obtains the `aidens` crate.
+///
+/// `Path` is the development default (an absolute checkout path). `Git` pins an
+/// exact commit of an explicit remote, so the app no longer depends on the
+/// checkout's location once it is generated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencySource {
+    Path(PathBuf),
+    Git { url: String, rev: String },
+}
+
+/// A git checkout resolved to an exact commit, with its lock file captured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGitCheckout {
+    pub rev: String,
+    pub seed_lock: Vec<u8>,
+}
+
+/// Select the dependency source from the environment.
+///
+/// `AIDENS_GIT_URL` (with an exact `AIDENS_GIT_REV`) selects `Git`; `AIDENS_SOURCE_DIR`
+/// (or the sibling crate) selects `Path`. Nothing is guessed: a git URL without a
+/// revision is a typed error.
+pub(crate) fn scaffold_dependency_source() -> Result<DependencySource> {
+    if let Some(url) = std::env::var_os("AIDENS_GIT_URL") {
+        let url = url
+            .into_string()
+            .map_err(|_| anyhow!("AIDENS_GIT_URL is not UTF-8"))?;
+        let rev = std::env::var("AIDENS_GIT_REV")
+            .map_err(|_| anyhow!("AIDENS_GIT_URL requires AIDENS_GIT_REV (exact commit)"))?;
+        let crate_path = workspace_aidens_crate_path()?;
+        let resolved = resolve_git_checkout(&crate_path, &url)?;
+        if resolved.rev != rev {
+            bail!(
+                "AIDENS_GIT_REV {rev} does not match the source checkout HEAD {}",
+                resolved.rev
+            );
+        }
+        return Ok(DependencySource::Git {
+            url,
+            rev: resolved.rev,
+        });
+    }
+    Ok(DependencySource::Path(workspace_aidens_crate_path()?))
+}
+
+/// Resolve the exact HEAD commit of the AiDENs checkout that contains `crate_dir`.
+/// Refuses a non-repository or a dirty tree: the pinned commit must be the source.
+pub(crate) fn resolve_git_checkout(crate_dir: &Path, url: &str) -> Result<ResolvedGitCheckout> {
+    if url.is_empty() {
+        bail!("git dependency url must not be empty");
+    }
+    let git = |args: &[&str]| -> Result<std::process::Output> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(crate_dir)
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to run git {args:?}"))?;
+        if !output.status.success() {
+            bail!(
+                "git {args:?} failed in {}: {}",
+                crate_dir.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(output)
+    };
+    let head = git(&["rev-parse", "--verify", "HEAD"])
+        .context("AiDENs source is not a git checkout; cannot pin a git dependency")?;
+    let rev = String::from_utf8(head.stdout)
+        .context("git HEAD is not UTF-8")?
+        .trim()
+        .to_string();
+    let status = git(&["status", "--porcelain", "--untracked-files=no"])?;
+    if !status.stdout.is_empty() {
+        bail!("source checkout has uncommitted changes; commit them before pinning a git revision");
+    }
+    let lock_path = crate_dir
+        .ancestors()
+        .find(|dir| dir.join("Cargo.lock").is_file())
+        .map(|dir| dir.join("Cargo.lock"))
+        .ok_or_else(|| anyhow!("no Cargo.lock found above {}", crate_dir.display()))?;
+    let seed_lock = std::fs::read(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    Ok(ResolvedGitCheckout { rev, seed_lock })
+}
+
+/// The `Cargo.lock` shipped with a generated app.
+///
+/// The lock is derived, not copied: the checkout lock seeds a resolution of the generated
+/// manifest (`cargo metadata` rewrites it for the app's dependency graph), and the result
+/// must pin `aidens` to the requested source. A copied workspace lock fails `--locked`
+/// because it contains entries the app does not use (see W-G1 report).
+pub(crate) fn scaffold_cargo_lock(source: &DependencySource, cargo_toml: &str) -> Result<String> {
+    let checkout_dir = match source {
+        DependencySource::Path(path) => path.clone(),
+        DependencySource::Git { .. } => workspace_aidens_crate_path()?,
+    };
+    if let DependencySource::Git { url, rev } = source {
+        let resolved = resolve_git_checkout(&checkout_dir, url)?;
+        if resolved.rev != *rev {
+            bail!(
+                "git rev {rev} is not the source checkout HEAD {}",
+                resolved.rev
+            );
+        }
+    }
+    let seed = read_checkout_lock(&checkout_dir)?;
+    let lock = derive_cargo_lock(cargo_toml, &seed)?;
+    verify_lock_pins_aidens(&lock, source)?;
+    Ok(lock)
+}
+
+/// Run `cargo metadata` on a temporary copy of the generated manifest, seeded with
+/// `seed_lock`, and return the lock cargo wrote. The temporary tree is always removed.
+pub(crate) fn derive_cargo_lock(cargo_toml: &str, seed_lock: &str) -> Result<String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("aidens-lock-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src"))
+        .with_context(|| format!("failed to create {}", dir.display()))?;
+    let result = (|| -> Result<String> {
+        std::fs::write(dir.join("Cargo.toml"), cargo_toml)?;
+        std::fs::write(dir.join("src").join("main.rs"), "fn main() {}\n")?;
+        std::fs::write(dir.join("Cargo.lock"), seed_lock)?;
+        let output = std::process::Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--manifest-path"])
+            .arg(dir.join("Cargo.toml"))
+            .stdout(std::process::Stdio::null())
+            .output()
+            .context("failed to run cargo to derive Cargo.lock (is cargo on PATH?)")?;
+        if !output.status.success() {
+            bail!(
+                "cargo could not resolve the generated app: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        std::fs::read_to_string(dir.join("Cargo.lock")).context("cargo wrote no Cargo.lock")
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn read_checkout_lock(crate_dir: &Path) -> Result<String> {
+    let lock_path = crate_dir
+        .ancestors()
+        .find(|dir| dir.join("Cargo.lock").is_file())
+        .map(|dir| dir.join("Cargo.lock"))
+        .ok_or_else(|| anyhow!("no Cargo.lock found above {}", crate_dir.display()))?;
+    std::fs::read_to_string(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))
+}
+
+/// Check that a lock file pins `aidens` to the requested source.
+pub(crate) fn verify_lock_pins_aidens(lock: &str, source: &DependencySource) -> Result<()> {
+    let parsed: toml::Value = toml::from_str(lock).context("Cargo.lock is not valid TOML")?;
+    let packages = parsed
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| anyhow!("Cargo.lock has no [[package]] entries"))?;
+    let entry = packages
+        .iter()
+        .find(|package| package.get("name").and_then(toml::Value::as_str) == Some("aidens"))
+        .ok_or_else(|| anyhow!("Cargo.lock does not pin the aidens crate"))?;
+    let source_field = entry.get("source").and_then(toml::Value::as_str);
+    match source {
+        DependencySource::Path(_) => {
+            if source_field.is_some() {
+                bail!("Cargo.lock pins aidens to a registry/git source, not the path source");
+            }
+        }
+        DependencySource::Git { url, rev } => {
+            let expected = format!("git+{url}?rev={rev}#{rev}");
+            if source_field != Some(expected.as_str()) {
+                bail!(
+                    "Cargo.lock aidens source {:?} does not match the requested git pin {expected}",
+                    source_field
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn render_cargo_toml(package_name: &str, source: &DependencySource) -> Result<String> {
+    let aidens_dep = match source {
+        DependencySource::Path(path) => {
+            let path = path
+                .to_str()
+                .ok_or_else(|| anyhow!("AiDENs source path is not UTF-8"))?;
+            format!("{{ path = {} }}", toml::Value::String(path.to_owned()))
+        }
+        DependencySource::Git { url, rev } => format!(
+            "{{ git = {}, rev = {} }}",
+            toml::Value::String(url.clone()),
+            toml::Value::String(rev.clone())
+        ),
+    };
     Ok(format!(
         r#"[package]
 name = "{package_name}"
@@ -309,7 +508,7 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-aidens = {{ path = {path_value} }}
+aidens = {aidens_dep}
 anyhow = "1"
 tokio = {{ version = "1", features = ["rt-multi-thread", "macros"] }}
 "#
