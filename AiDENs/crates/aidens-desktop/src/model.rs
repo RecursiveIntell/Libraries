@@ -84,6 +84,10 @@ pub struct RunDetailV1 {
     pub approvals: Vec<ApprovalRowV1>,
     pub tools: Vec<ToolRowV1>,
     pub permit_uses: Vec<PermitUseRowV1>,
+    /// Memory grounding receipts for this run (D-G3): the durable-root
+    /// injected/refused outcome, as recorded by the runner. Empty when the
+    /// run report is unreadable.
+    pub memory_grounding: Vec<String>,
     pub receipts: Vec<ReceiptRowV1>,
     pub warnings: Vec<String>,
 }
@@ -198,6 +202,12 @@ fn permit_use_row(report: &PermitUseReportV1) -> PermitUseRowV1 {
 pub fn run_detail(run: &LoadedRunV1, logged: &[ApprovalDecisionV1]) -> RunDetailV1 {
     let row = run_row(run, logged);
     let approvals = approval_rows(run, logged);
+    // Memory outcome is recorded in the run bundle (typed receipt strings from
+    // the runner: durable-root / injected hit ids / refused reason).
+    let memory_grounding = match &run.bundle {
+        Some(Ok(bundle)) => bundle.memory_grounding_receipts.clone(),
+        _ => Vec::new(),
+    };
     let (tools, permit_uses, warnings) = match &run.report {
         Ok(report) => (
             report
@@ -272,6 +282,7 @@ pub fn run_detail(run: &LoadedRunV1, logged: &[ApprovalDecisionV1]) -> RunDetail
         approvals,
         tools,
         permit_uses,
+        memory_grounding,
         receipts,
         warnings,
     }
@@ -677,9 +688,9 @@ mod tests {
             "/ws/sandbox",
             "side-effect tool requires explicit scoped permit",
         );
-        let approval = build_decision(&request, OperatorChoiceV1::Approve, "josh")?;
+        let approval = build_decision(&request, OperatorChoiceV1::Approve, "josh", 900)?;
         assert_eq!(permit_options(std::slice::from_ref(&approval)).len(), 1);
-        let mut denial = build_decision(&request, OperatorChoiceV1::Deny, "josh")?;
+        let mut denial = build_decision(&request, OperatorChoiceV1::Deny, "josh", 900)?;
         denial.decided_at = approval.decided_at + chrono::Duration::seconds(1);
         assert!(permit_options(&[approval, denial]).is_empty());
         Ok(())

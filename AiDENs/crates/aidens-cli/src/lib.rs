@@ -574,23 +574,7 @@ pub enum AgentCommand {
         #[arg(long)]
         spec: String,
     },
-    Run {
-        #[arg(long)]
-        spec: String,
-        #[arg(long)]
-        task: String,
-        #[arg(long)]
-        out: String,
-        #[arg(long)]
-        sandbox_root: Option<String>,
-        #[arg(long)]
-        permit_json: Option<String>,
-        #[arg(long)]
-        mock_response: Option<String>,
-        /// Operator-owned durable memory root for canonical-seam grounding.
-        #[arg(long)]
-        memory_store_root: Option<String>,
-    },
+    Run(Box<AgentRunArgsV1>),
     Inspect {
         #[arg(long)]
         run: String,
@@ -601,6 +585,40 @@ pub enum AgentCommand {
         #[arg(long)]
         out: String,
     },
+}
+
+/// Arguments of `agent run`. Boxed in the enum so the subcommand enum stays
+/// uniformly sized (clippy::large_enum_variant). The clap flags are unchanged.
+#[derive(Debug, clap::Args)]
+pub struct AgentRunArgsV1 {
+    #[arg(long)]
+    pub spec: String,
+    #[arg(long)]
+    pub task: String,
+    #[arg(long)]
+    pub out: String,
+    #[arg(long)]
+    pub sandbox_root: Option<String>,
+    #[arg(long)]
+    pub permit_json: Option<String>,
+    #[arg(long)]
+    pub mock_response: Option<String>,
+    /// Operator-owned durable memory root for canonical-seam grounding.
+    #[arg(long)]
+    pub memory_store_root: Option<String>,
+    /// Explicit local Ollama model for a `provider = local` spec (G5, D-G2).
+    /// Requires --ollama-base-url. Never guessed; no mock substitution.
+    #[arg(long, requires = "ollama_base_url")]
+    pub ollama_model: Option<String>,
+    /// Explicit Ollama base URL, e.g. http://127.0.0.1:11434.
+    #[arg(long, requires = "ollama_model")]
+    pub ollama_base_url: Option<String>,
+    /// Native tool-calling probe receipt for --ollama-model (JSON).
+    #[arg(long, requires = "ollama_model")]
+    pub probe_receipt: Option<String>,
+    /// Append-only revocation records (PermitRevocationV1 JSON array).
+    #[arg(long)]
+    pub revocation_json: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1803,23 +1821,47 @@ pub fn agent_command(command: AgentCommand) -> Result<String> {
     match command {
         AgentCommand::Validate { spec } => agent_validate_command(&spec),
         AgentCommand::Doctor { spec } => agent_doctor_command(&spec),
-        AgentCommand::Run {
-            spec,
-            task,
-            out,
-            sandbox_root,
-            permit_json,
-            mock_response,
-            memory_store_root,
-        } => agent_run_command(
-            &spec,
-            &task,
-            &out,
-            sandbox_root,
-            permit_json,
-            mock_response,
-            memory_store_root,
-        ),
+        AgentCommand::Run(args) => {
+            let AgentRunArgsV1 {
+                spec,
+                task,
+                out,
+                sandbox_root,
+                permit_json,
+                mock_response,
+                memory_store_root,
+                ollama_model,
+                ollama_base_url,
+                probe_receipt,
+                revocation_json,
+            } = *args;
+            let ollama = match (ollama_model, ollama_base_url) {
+                (Some(model), Some(base_url)) => Some(AgentOllamaRouteV1 {
+                    model,
+                    base_url,
+                    probe_receipt,
+                }),
+                _ => None,
+            };
+            let revocations = revocation_json
+                .as_deref()
+                .map(revocations_from_json)
+                .transpose()?
+                .unwrap_or_default();
+            agent_run_with_options(
+                &spec,
+                &task,
+                &out,
+                AgentRunOptionsV1 {
+                    sandbox_root,
+                    permit_json,
+                    mock_response,
+                    memory_store_root,
+                    ollama,
+                    revocations,
+                },
+            )
+        }
         AgentCommand::Inspect { run } => inspect_run_bundle_command(&run),
         AgentCommand::New { template, out } => agent_new_command(&template, &out),
     }

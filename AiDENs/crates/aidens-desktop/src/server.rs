@@ -10,10 +10,10 @@
 //! - every post carries a second per-launch form token;
 //! - pages run no scripts and the content security policy allows none.
 
-use crate::approvals::{decide_and_record, OperatorChoiceV1};
+use crate::approvals::{decide_and_record, revoke_and_record, DecisionErrorV1, OperatorChoiceV1};
 use crate::html::{self, Frame, StartFormV1};
 use crate::model::{self, ApprovalRowV1};
-use crate::runs::{new_agent_from_template, start_run, RunRequestV1};
+use crate::runs::{new_agent_from_template, start_run, RunRequestV1, RunRouteV1};
 use crate::workspace::{
     list_agents, list_run_dirs, list_schedules, load_decisions, load_run, read_queue,
     DesktopWorkspaceV1, LoadedRunV1,
@@ -42,6 +42,12 @@ pub struct DesktopConfigV1 {
     pub allowed_hosts: Vec<String>,
     pub session_token: String,
     pub form_token: String,
+    /// Provider and memory route for runs started from this desktop (D-G2/D-G3).
+    /// Default is no Ollama route and no memory root: a `local` agent then
+    /// abstains with a typed reason instead of silently mocking.
+    pub run_route: RunRouteV1,
+    /// TTL for permits approved from this desktop, in seconds (D-G4 default 900).
+    pub permit_ttl_seconds: i64,
 }
 
 pub struct AppState {
@@ -85,6 +91,7 @@ pub fn router(config: DesktopConfigV1) -> Router {
         .route("/approvals", get(approvals_page))
         .route("/approvals/{run}/{request}", get(approval_page))
         .route("/approvals/{run}/{request}/decide", post(decide_post))
+        .route("/approvals/{run}/{request}/revoke", post(revoke_post))
         .route("/queue", get(queue_page))
         .route("/profiles", get(profiles_page))
         .route("/profiles/select", post(select_profile_post))
@@ -521,7 +528,12 @@ async fn approval_page(
             .into_iter()
             .find(|row| row.request.request_id.as_str() == request)
             .ok_or_else(|| anyhow!("no approval request {request} in run {run}"))?;
-        let body = html::approval_review(&row, &state.config.form_token, &state.config.operator);
+        let body = html::approval_review(
+            &row,
+            &state.config.form_token,
+            &state.config.operator,
+            state.config.permit_ttl_seconds,
+        );
         Ok(render(
             &state,
             Some(&snap),
@@ -557,6 +569,7 @@ async fn decide_post(
         &request,
         choice,
         &state.config.operator,
+        state.config.permit_ttl_seconds,
     ) {
         Ok(_) => redirect(&format!(
             "/approvals/{}/{}?done={}",
@@ -567,7 +580,59 @@ async fn decide_post(
                 OperatorChoiceV1::Deny => "denied",
             }
         )),
-        Err(error) => failure(&state, &error),
+        Err(error) => decision_failure(&state, &error),
+    }
+}
+
+/// Typed mapping: an already-decided request is a 409 Conflict, not a 500.
+fn decision_failure(state: &AppState, error: &DecisionErrorV1) -> Response {
+    match error {
+        DecisionErrorV1::AlreadyDecided { .. }
+        | DecisionErrorV1::AlreadyRevoked { .. }
+        | DecisionErrorV1::NotApproved { .. } => {
+            let message = error.to_string();
+            let workspace = state.config.workspace.root.display().to_string();
+            let page = html::page(
+                &Frame {
+                    title: "Conflict",
+                    active: "",
+                    workspace: &workspace,
+                    pending_approvals: 0,
+                    operator: &state.config.operator,
+                    notice: None,
+                    refresh_seconds: None,
+                },
+                &html::error_page(&message),
+            );
+            html_response(StatusCode::CONFLICT, page)
+        }
+        DecisionErrorV1::NotFound(_) => failure(state, &anyhow::anyhow!("{error}")),
+        DecisionErrorV1::Invalid(_) => plain(StatusCode::BAD_REQUEST, &error.to_string()),
+        DecisionErrorV1::Store(inner) => failure(state, inner),
+    }
+}
+
+async fn revoke_post(
+    State(state): State<Arc<AppState>>,
+    Path((run, request)): Path<(String, String)>,
+    body: String,
+) -> Response {
+    let pairs = parse_form(&body);
+    if let Some(response) = check_form_token(&state, &pairs) {
+        return response;
+    }
+    match revoke_and_record(
+        &state.config.workspace,
+        &run,
+        &request,
+        &state.config.operator,
+    ) {
+        Ok(_) => redirect(&format!(
+            "/approvals/{}/{}?done=revoked",
+            html::url_part(&run),
+            html::url_part(&request)
+        )),
+        Err(error) => decision_failure(&state, &error),
     }
 }
 
@@ -650,6 +715,7 @@ async fn start_page(State(state): State<Arc<AppState>>, RawQuery(query): RawQuer
             agents: &agents,
             permits: &permits,
             selected_profile: selected.id(),
+            route_summary: &route_summary(&state.config.run_route),
             preset_agent: preset_agent.as_deref(),
             preset_task: preset_task.as_deref(),
             preset_permits: &preset_permits,
@@ -668,6 +734,22 @@ async fn start_page(State(state): State<Arc<AppState>>, RawQuery(query): RawQuer
         ))
     })();
     result.unwrap_or_else(|error| failure(&state, &error))
+}
+
+/// Human-readable route for the start page. Names exactly what is configured;
+/// with no route it says so, rather than claiming a provider.
+fn route_summary(route: &RunRouteV1) -> String {
+    let provider = match &route.ollama {
+        Some(ollama) => format!(
+            "local Ollama, model {} at {}",
+            ollama.model, ollama.base_url
+        ),
+        None => "no provider route configured (a local agent abstains; no mock)".to_string(),
+    };
+    match &route.memory_store_root {
+        Some(root) => format!("{provider}; durable memory root {root}"),
+        None => format!("{provider}; no durable memory root configured"),
+    }
 }
 
 /// The agent a run came from, matched by its sandbox root under `agents/`.
@@ -693,7 +775,13 @@ async fn start_run_post(State(state): State<Arc<AppState>>, body: String) -> Res
         task: first(&pairs, "task").unwrap_or("").to_string(),
         permit_decision_ids: all(&pairs, "permit"),
     };
-    match start_run(state.config.workspace.clone(), request).await {
+    match start_run(
+        state.config.workspace.clone(),
+        request,
+        state.config.run_route.clone(),
+    )
+    .await
+    {
         Ok(started) => redirect(&format!(
             "/runs/{}?done=started",
             html::url_part(&started.run_dir_name)

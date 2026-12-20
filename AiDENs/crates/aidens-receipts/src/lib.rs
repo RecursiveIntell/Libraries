@@ -440,6 +440,17 @@ pub enum CanonicalEventLogError {
     DuplicateReceiptId(String),
 }
 
+/// Failure of [`CanonicalEventLog::append_json_checked`]: either the caller's
+/// check refused (typed by the caller, nothing written) or the log itself
+/// failed.
+#[derive(Debug, Error)]
+pub enum CheckedAppendError<E> {
+    #[error("refused by the check under the log lock: {0}")]
+    Refused(E),
+    #[error(transparent)]
+    Log(#[from] CanonicalEventLogError),
+}
+
 #[derive(Debug, Clone)]
 pub struct CanonicalEventLog {
     config: CanonicalEventLogConfig,
@@ -538,6 +549,57 @@ impl CanonicalEventLog {
         let records = read_records(&self.config.records_path)?;
         if records.iter().any(|record| record.receipt_id == receipt_id) {
             return Err(CanonicalEventLogError::DuplicateReceiptId(receipt_id));
+        }
+        let sequence_number = records
+            .last()
+            .map(|record| record.sequence_number + 1)
+            .unwrap_or(0);
+        let previous_record_digest = records
+            .last()
+            .and_then(|record| record.record_digest.clone());
+        let record = CanonicalEventLogEntry::new_with_chain(
+            owner_crate,
+            schema_name,
+            receipt_id,
+            body,
+            sequence_number,
+            previous_record_digest,
+        )?;
+        self.append_record_locked(&record)?;
+        Ok(record)
+    }
+
+    /// Check-then-append under ONE exclusive lock (D-G5).
+    ///
+    /// `decide` receives the records as they are while the lock is held. It
+    /// either refuses with a caller-typed error (returned as
+    /// [`CheckedAppendError::Refused`], nothing is written) or returns the
+    /// receipt ID and body to append. Because the read, the check and the
+    /// append share one lock, two callers racing on the same log are
+    /// serialised: the second one observes the first one's record.
+    pub fn append_json_checked<E, F>(
+        &self,
+        owner_crate: impl Into<String>,
+        schema_name: impl Into<String>,
+        decide: F,
+    ) -> Result<CanonicalEventLogEntry, CheckedAppendError<E>>
+    where
+        F: FnOnce(&[CanonicalEventLogEntry]) -> Result<(String, Value), E>,
+    {
+        let owner_crate = owner_crate.into();
+        let schema_name = schema_name.into();
+        let _lock = acquire_exclusive_lock(&self.config.records_path).map_err(|source| {
+            CheckedAppendError::Log(CanonicalEventLogError::Io {
+                path: lock_path_for(&self.config.records_path),
+                source,
+            })
+        })?;
+        let records = read_records(&self.config.records_path)?;
+        let (receipt_id, body) = decide(&records).map_err(CheckedAppendError::Refused)?;
+        if records.iter().any(|record| record.receipt_id == receipt_id) {
+            return Err(CheckedAppendError::Log(
+                CanonicalEventLogError::DuplicateReceiptId(receipt_id),
+            ));
         }
         let sequence_number = records
             .last()

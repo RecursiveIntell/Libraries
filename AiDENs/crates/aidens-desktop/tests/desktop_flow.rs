@@ -35,6 +35,8 @@ fn app(root: &std::path::Path) -> Result<(Router, DesktopWorkspaceV1)> {
         allowed_hosts: vec![HOST.into()],
         session_token: SESSION.into(),
         form_token: FORM.into(),
+        run_route: Default::default(),
+        permit_ttl_seconds: 900,
     };
     Ok((router(config), workspace))
 }
@@ -298,7 +300,8 @@ async fn approve_through_the_app_then_run_with_the_permit() -> Result<()> {
         post(&decide, &format!("form_token={FORM}&choice=deny"))?,
     )
     .await?;
-    assert_eq!(again.status, StatusCode::INTERNAL_SERVER_ERROR);
+    // D-G5: an already-decided request is a typed conflict, not a 500.
+    assert_eq!(again.status, StatusCode::CONFLICT);
     assert!(again.body.contains("already decided"));
     assert_eq!(load_decisions(&workspace)?.decisions.len(), 1);
 
@@ -388,6 +391,198 @@ async fn queue_and_schedules_are_read_from_the_daemon_queue() -> Result<()> {
     assert!(page.body.contains("every 86400s"));
     assert!(page.body.contains("cannot parse"));
 
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// D-G5 revoke route: a revoke POST without a form token is refused, a
+/// cross-origin revoke is refused, and a revoke that is accepted is recorded
+/// in the owner log and refuses the permit on its next use.
+#[tokio::test]
+async fn revoke_route_is_guarded_and_a_revoked_permit_is_refused_on_next_use() -> Result<()> {
+    let root = temp_workspace("revoke")?;
+    let (app, workspace) = app(&root)?;
+    let created = send(
+        &app,
+        post("/agents", &format!("form_token={FORM}&name=local-coding"))?,
+    )
+    .await?;
+    assert_eq!(location(&created)?, "/runs/new?done=agent");
+    let spec_path = workspace.agent_dir("local-coding")?.join("agent.json");
+    let mut spec_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&spec_path)?)?;
+    spec_json["provider_policy"]["provider"] = serde_json::json!("mock");
+    std::fs::write(&spec_path, serde_json::to_string_pretty(&spec_json)?)?;
+
+    let started = send(
+        &app,
+        post(
+            "/runs",
+            &format!(
+                "form_token={FORM}&agent=local-coding&task={}",
+                enc("Apply a bounded patch to README.md")
+            ),
+        )?,
+    )
+    .await?;
+    let run_url = location(&started)?;
+    let run_dir = run_url
+        .trim_start_matches("/runs/")
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let run_dir = aidens_desktop::html::url_part(&run_dir);
+    let _ = run_dir;
+    let approvals = send(&app, get("/approvals")?).await?;
+    let link = approvals
+        .body
+        .match_indices("href=\"/approvals/")
+        .filter_map(|(index, _)| approvals.body[index + 6..].split('"').next())
+        .find(|link| link.contains("/approvals/") && !link.ends_with("/decide"))
+        .ok_or_else(|| anyhow!("no approval link"))?
+        .to_string();
+    let approved = send(
+        &app,
+        post(
+            &format!("{link}/decide"),
+            &format!("form_token={FORM}&choice=approve"),
+        )?,
+    )
+    .await?;
+    assert_eq!(location(&approved)?, format!("{link}?done=approved"));
+    let decision = load_decisions(&workspace)?
+        .decisions
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no decision recorded"))?;
+    let grant = decision
+        .permit_grant
+        .clone()
+        .ok_or_else(|| anyhow!("approval without grant"))?;
+    assert!(
+        grant.expires_at.is_some(),
+        "desktop permits must expire (D-G4)"
+    );
+
+    // Guard: revoke without the form token is refused.
+    let no_token = send(&app, post(&format!("{link}/revoke"), "choice=revoke")?).await?;
+    assert_eq!(no_token.status, StatusCode::FORBIDDEN);
+    // Guard: cross-origin revoke is refused.
+    let cross = Request::post(format!("{link}/revoke"))
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, "http://attacker.example")
+        .header(header::COOKIE, format!("aidens_session={SESSION}"))
+        .body(Body::from(format!("form_token={FORM}")))?;
+    assert_eq!(send(&app, cross).await?.status, StatusCode::FORBIDDEN);
+    assert!(
+        load_revocations_count(&workspace)? == 0,
+        "guarded calls must not revoke"
+    );
+
+    // Accepted revoke.
+    let revoked = send(
+        &app,
+        post(&format!("{link}/revoke"), &format!("form_token={FORM}"))?,
+    )
+    .await?;
+    assert_eq!(location(&revoked)?, format!("{link}?done=revoked"));
+    assert_eq!(load_revocations_count(&workspace)?, 1);
+
+    // A second revoke of the same permit is a typed conflict.
+    let again = send(
+        &app,
+        post(&format!("{link}/revoke"), &format!("form_token={FORM}"))?,
+    )
+    .await?;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+    assert_eq!(load_revocations_count(&workspace)?, 1);
+
+    // The revoked permit is refused on its next use.
+    let next = send(
+        &app,
+        post(
+            "/runs",
+            &format!(
+                "form_token={FORM}&agent=local-coding&task={}&permit={}",
+                enc("Apply a bounded patch to README.md"),
+                enc(decision.decision_id.as_str())
+            ),
+        )?,
+    )
+    .await?;
+    let next_url = location(&next)?;
+    let next_run = send(&app, get(&next_url)?).await?;
+    assert!(
+        !next_run.body.contains("outcome-succeeded"),
+        "a revoked permit must not let the patch apply"
+    );
+
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+fn load_revocations_count(workspace: &DesktopWorkspaceV1) -> Result<usize> {
+    Ok(aidens_desktop::approvals::load_revocations(workspace)?.len())
+}
+
+/// D-G5 atomic decide, through the HTTP surface: a second decision on a
+/// request that is already decided is a 409 and adds no decision.
+#[tokio::test]
+async fn approval_replay_is_a_typed_conflict_and_adds_no_decision() -> Result<()> {
+    let root = temp_workspace("replay")?;
+    let (app, workspace) = app(&root)?;
+    let created = send(
+        &app,
+        post("/agents", &format!("form_token={FORM}&name=local-coding"))?,
+    )
+    .await?;
+    assert_eq!(location(&created)?, "/runs/new?done=agent");
+    let spec_path = workspace.agent_dir("local-coding")?.join("agent.json");
+    let mut spec_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&spec_path)?)?;
+    spec_json["provider_policy"]["provider"] = serde_json::json!("mock");
+    std::fs::write(&spec_path, serde_json::to_string_pretty(&spec_json)?)?;
+    let started = send(
+        &app,
+        post(
+            "/runs",
+            &format!(
+                "form_token={FORM}&agent=local-coding&task={}",
+                enc("Apply a bounded patch to README.md")
+            ),
+        )?,
+    )
+    .await?;
+    let run_url = location(&started)?;
+    let _ = send(&app, get(&run_url)?).await?;
+    let approvals = send(&app, get("/approvals")?).await?;
+    let link = approvals
+        .body
+        .match_indices("href=\"/approvals/")
+        .filter_map(|(index, _)| approvals.body[index + 6..].split('"').next())
+        .find(|link| !link.ends_with("/decide"))
+        .ok_or_else(|| anyhow!("no approval link"))?
+        .to_string();
+    let first = send(
+        &app,
+        post(
+            &format!("{link}/decide"),
+            &format!("form_token={FORM}&choice=approve"),
+        )?,
+    )
+    .await?;
+    assert_eq!(location(&first)?, format!("{link}?done=approved"));
+    let second = send(
+        &app,
+        post(
+            &format!("{link}/decide"),
+            &format!("form_token={FORM}&choice=deny"),
+        )?,
+    )
+    .await?;
+    assert_eq!(second.status, StatusCode::CONFLICT);
+    assert_eq!(load_decisions(&workspace)?.decisions.len(), 1);
     std::fs::remove_dir_all(&root)?;
     Ok(())
 }
