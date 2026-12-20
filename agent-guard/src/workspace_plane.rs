@@ -1,9 +1,14 @@
-//! Concrete workspace-confinement and effect-signature control plane implementing [`ControlPlane`].
+//! Workspace policy decision plane implementing [`ControlPlane`].
 //!
-//! Enforces fail-closed path confinement inside an admitted workspace root, blocks sensitive host
-//! and repository paths (`.ssh`, `/etc/shadow`, `/etc/passwd`, `.git/hooks`, `.git/config`), gates
-//! write/execute/network/process actions according to a typed [`WorkspaceGuardPolicy`], and binds
-//! every decision ID to a deterministic [`effect_signature::EffectSignature`] BLAKE3 hash.
+//! Evaluates a typed [`WorkspaceGuardPolicy`] against a [`Subject`] and [`Action`]: path resources
+//! must resolve inside the initialized workspace root without traversing symlinks, sensitive host
+//! and repository paths (`.ssh`, `/etc/shadow`, `/etc/passwd`, `.git/hooks`, `.git/config`) are
+//! denied, and write/execute/network/process actions are gated by the policy.
+//!
+//! This is a **policy decision plane, not an OS sandbox**: it installs no Landlock, seccomp,
+//! cgroup, BPF-LSM or eBPF enforcement, and decisions record no such mechanism. Decisions are
+//! one-shot authorization records bound to the issued subject/action, expire after a short TTL,
+//! and cannot be fabricated, altered or replayed through [`ControlPlane::enforce`].
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +19,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::control_plane::ControlPlane;
 use crate::error::{Error, Result};
-use crate::receipt::{Action, ActionType, SecurityDecision, SecurityMechanism, Subject};
+use crate::receipt::{Action, ActionType, SecurityDecision, Subject};
+
+/// Lifetime of an issued decision: it must be enforced promptly after evaluation.
+const DECISION_TTL_SECONDS: i64 = 300;
+/// Maximum tolerated clock skew for a decision timestamp in the future.
+const MAX_FUTURE_SKEW_SECONDS: i64 = 30;
 
 /// Sensitive path substrings unconditionally denied by default.
 const DEFAULT_FORBIDDEN_COMPONENTS: &[&str] = &[
@@ -75,14 +85,21 @@ impl WorkspaceGuardPolicy {
     }
 }
 
-/// Concrete [`ControlPlane`] enforcing [`WorkspaceGuardPolicy`] and recording effect-signature
-/// bound [`SecurityDecision`] receipts.
+/// Concrete [`ControlPlane`] evaluating [`WorkspaceGuardPolicy`] and recording effect-signature
+/// bound [`SecurityDecision`] records.
+///
+/// It is a decision plane: no kernel enforcement is installed and issued decisions carry an empty
+/// mechanism list.
 #[derive(Debug)]
 pub struct WorkspacePolicyControlPlane {
     policy: WorkspaceGuardPolicy,
     initialized: bool,
+    /// Canonical workspace root after [`ControlPlane::initialize`]; lexical before initialization.
     normalized_root: PathBuf,
     audit_log: Vec<SecurityDecision>,
+    consumed_decisions: BTreeSet<String>,
+    /// Decision freshness bound in seconds (private; tests may lower it).
+    decision_ttl_seconds: i64,
 }
 
 impl WorkspacePolicyControlPlane {
@@ -94,6 +111,8 @@ impl WorkspacePolicyControlPlane {
             initialized: false,
             normalized_root,
             audit_log: Vec::new(),
+            consumed_decisions: BTreeSet::new(),
+            decision_ttl_seconds: DECISION_TTL_SECONDS,
         }
     }
 
@@ -206,15 +225,67 @@ impl WorkspacePolicyControlPlane {
         if raw_resource.trim().is_empty() {
             return Err("Empty resource path".to_string());
         }
-        let candidate = Path::new(raw_resource);
-        let combined = if candidate.is_absolute() {
-            normalize_lexical(candidate)
+        let raw = Path::new(raw_resource);
+
+        // Turn the requested resource into a relative path under the canonical root. Absolute
+        // resources must already sit under the root lexically; relative resources may not escape it
+        // with `..`.
+        let relative = if raw.is_absolute() {
+            let absolute = normalize_absolute_lexical(raw);
+            absolute
+                .strip_prefix(&self.normalized_root)
+                .map_err(|_| {
+                    format!(
+                        "Path '{}' resolves outside workspace root '{}'",
+                        raw_resource,
+                        self.normalized_root.display()
+                    )
+                })?
+                .to_path_buf()
         } else {
-            normalize_lexical(&self.normalized_root.join(candidate))
+            normalize_relative_within_root(raw)
+                .map_err(|reason| format!("Path '{}' rejected: {reason}", raw_resource))?
         };
 
-        if combined.starts_with(&self.normalized_root) {
-            Ok(combined)
+        // Walk the relative path one component at a time, refusing any symlink component. Missing
+        // trailing components are allowed (a write target may not exist yet), but every existing
+        // component must be a real, non-symlink entry under the root. The caller is responsible for
+        // re-validating at open time: this check does not bind the object identity against a
+        // concurrent swap between decision and use.
+        let mut current = self.normalized_root.clone();
+        for component in relative.components() {
+            match component {
+                Component::Normal(part) => {
+                    let next = current.join(part);
+                    match std::fs::symlink_metadata(&next) {
+                        Ok(metadata) => {
+                            if metadata.file_type().is_symlink() {
+                                return Err(format!(
+                                    "Path '{}' traverses symlink component '{}'",
+                                    raw_resource,
+                                    next.display()
+                                ));
+                            }
+                            current = next;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            current = next;
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "Path '{}' cannot be inspected at '{}': {error}",
+                                raw_resource,
+                                next.display()
+                            ));
+                        }
+                    }
+                }
+                _ => return Err(format!("Path '{}' has an invalid component", raw_resource)),
+            }
+        }
+
+        if current.starts_with(&self.normalized_root) {
+            Ok(current)
         } else {
             Err(format!(
                 "Path '{}' resolves outside workspace root '{}'",
@@ -225,6 +296,7 @@ impl WorkspacePolicyControlPlane {
     }
 }
 
+/// Lexical normalization used before initialization (the root is canonicalized in `initialize`).
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -237,6 +309,43 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Normalize an absolute path lexically (`/a/../b` -> `/b`).
+fn normalize_absolute_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Normalize a relative path, rejecting any `..` that would climb above the workspace root.
+fn normalize_relative_within_root(path: &Path) -> std::result::Result<PathBuf, &'static str> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return Err("parent-directory traversal above workspace root");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("absolute path component in relative resource");
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl ControlPlane for WorkspacePolicyControlPlane {
@@ -255,7 +364,26 @@ impl ControlPlane for WorkspacePolicyControlPlane {
                     "workspace_root must not be empty".to_string(),
                 ));
             }
-            self.normalized_root = normalize_lexical(&self.policy.workspace_root);
+            let root = std::fs::canonicalize(&self.policy.workspace_root).map_err(|error| {
+                Error::InvalidConfig(format!(
+                    "workspace_root '{}' is not an accessible directory: {error}",
+                    self.policy.workspace_root.display()
+                ))
+            })?;
+            let metadata = std::fs::metadata(&root).map_err(|error| {
+                Error::InvalidConfig(format!(
+                    "workspace_root '{}' cannot be inspected: {error}",
+                    root.display()
+                ))
+            })?;
+            if !metadata.is_dir() {
+                return Err(Error::InvalidConfig(format!(
+                    "workspace_root '{}' must be a directory",
+                    root.display()
+                )));
+            }
+            self.normalized_root = root;
+            self.consumed_decisions.clear();
             self.initialized = true;
             Ok(())
         }
@@ -280,19 +408,17 @@ impl ControlPlane for WorkspacePolicyControlPlane {
         };
         let sig_hash = effect_signature_hash(&effect_sig);
         let resource_hash = blake3::hash(action.resource.as_bytes()).to_hex();
+        let sequence = self.audit_log.len() + 1;
         let decision_id = format!(
-            "guard-v1-{}-{}-{}",
+            "guard-v1-{sequence}-{}-{}-{}",
             subject.name,
             &sig_hash[..16],
             &resource_hash.as_str()[..12]
         );
 
-        let mut mechanisms = vec![SecurityMechanism::Landlock { ruleset_id: 1 }];
-        if let Some(cgroup_path) = &subject.cgroup_path {
-            mechanisms.push(SecurityMechanism::CgroupV2 {
-                path: cgroup_path.clone(),
-            });
-        }
+        // No kernel enforcement backend is installed, so no mechanism is recorded. Recording a
+        // mechanism here would claim enforcement that did not happen.
+        let mechanisms = Vec::new();
 
         let decision = SecurityDecision {
             decision_id,
@@ -311,18 +437,292 @@ impl ControlPlane for WorkspacePolicyControlPlane {
         if !self.initialized {
             return Err(Error::NotInitialized);
         }
-        if decision.allowed {
-            Ok(())
-        } else {
-            Err(Error::SecurityOperation(format!(
+
+        // Custody: the decision must be one this plane issued, byte-for-byte as issued.
+        let recorded = self
+            .audit_log
+            .iter()
+            .rev()
+            .find(|issued| issued.decision_id == decision.decision_id)
+            .ok_or_else(|| {
+                Error::SecurityOperation(format!(
+                    "Unknown or fabricated security decision '{}'",
+                    decision.decision_id
+                ))
+            })?;
+        if recorded != decision {
+            return Err(Error::SecurityOperation(format!(
+                "Decision '{}' does not match the issued record",
+                decision.decision_id
+            )));
+        }
+
+        // Freshness: decisions expire so a stale authorization cannot be applied later.
+        let age_seconds = Utc::now()
+            .signed_duration_since(decision.timestamp)
+            .num_seconds();
+        if age_seconds > self.decision_ttl_seconds {
+            return Err(Error::SecurityOperation(format!(
+                "Decision '{}' expired ({}s old, ttl {}s)",
+                decision.decision_id, age_seconds, self.decision_ttl_seconds
+            )));
+        }
+        if age_seconds < -MAX_FUTURE_SKEW_SECONDS {
+            return Err(Error::SecurityOperation(format!(
+                "Decision '{}' is timestamped {}s in the future",
+                decision.decision_id, -age_seconds
+            )));
+        }
+
+        if !decision.allowed {
+            return Err(Error::SecurityOperation(format!(
                 "Action denied by decision {}: {}",
                 decision.decision_id, decision.reason
-            )))
+            )));
         }
+
+        // One-shot: an allowed decision cannot be replayed.
+        if !self.consumed_decisions.insert(decision.decision_id.clone()) {
+            return Err(Error::SecurityOperation(format!(
+                "Decision '{}' was already enforced",
+                decision.decision_id
+            )));
+        }
+        Ok(())
     }
 
     fn shutdown(&mut self) -> Result<()> {
         self.initialized = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("agent-guard-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plane_for(root: &Path) -> WorkspacePolicyControlPlane {
+        let policy = WorkspaceGuardPolicy::bounded_coding(
+            root.to_path_buf(),
+            vec!["/usr/bin/cargo".to_string()],
+        );
+        let mut plane = WorkspacePolicyControlPlane::new(policy);
+        plane.initialize().unwrap();
+        plane
+    }
+
+    fn subject() -> Subject {
+        Subject {
+            pid: Some(1),
+            name: "test-agent".to_string(),
+            cgroup_path: None,
+        }
+    }
+
+    fn action(kind: ActionType, resource: &str) -> Action {
+        Action {
+            action_type: kind,
+            resource: resource.to_string(),
+            metadata: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_parent_escape_is_denied() {
+        let root = temp_dir("root-parent");
+        let outside = temp_dir("outside-parent");
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let mut plane = plane_for(&root);
+        let decision = plane
+            .evaluate(&subject(), &action(ActionType::FileRead, "link/secret.txt"))
+            .unwrap();
+        assert!(!decision.allowed);
+        assert!(
+            decision.reason.contains("symlink"),
+            "reason: {}",
+            decision.reason
+        );
+        assert!(plane.enforce(&decision).is_err());
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_leaf_is_denied() {
+        let root = temp_dir("root-leaf");
+        let outside = temp_dir("outside-leaf");
+        let secret = outside.join("secret.txt");
+        fs::write(&secret, "secret").unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("file-link")).unwrap();
+
+        let mut plane = plane_for(&root);
+        let decision = plane
+            .evaluate(&subject(), &action(ActionType::FileRead, "file-link"))
+            .unwrap();
+        assert!(!decision.allowed);
+        assert!(
+            decision.reason.contains("symlink"),
+            "reason: {}",
+            decision.reason
+        );
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_traversal_and_absolute_outside_are_denied() {
+        let root = temp_dir("root-traversal");
+        let mut plane = plane_for(&root);
+
+        let traversal = plane
+            .evaluate(&subject(), &action(ActionType::FileRead, "../escape.txt"))
+            .unwrap();
+        assert!(!traversal.allowed);
+
+        let absolute = plane
+            .evaluate(&subject(), &action(ActionType::FileRead, "/etc/hostname"))
+            .unwrap();
+        assert!(!absolute.allowed);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fabricated_decision_is_rejected() {
+        let root = temp_dir("root-fabricated");
+        let mut plane = plane_for(&root);
+        let fake = SecurityDecision {
+            decision_id: "guard-v1-1-test-agent-fake-fake".to_string(),
+            subject: subject(),
+            action: action(ActionType::FileRead, "inside.txt"),
+            allowed: true,
+            reason: "allowed by caller".to_string(),
+            timestamp: Utc::now(),
+            mechanisms: Vec::new(),
+        };
+        let Err(error) = plane.enforce(&fake) else {
+            panic!("fabricated decision must be rejected");
+        };
+        assert!(
+            matches!(error, Error::SecurityOperation(_)),
+            "unexpected error: {error}"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn altered_decision_is_rejected_and_original_remains_usable() {
+        let root = temp_dir("root-altered");
+        let mut plane = plane_for(&root);
+        let issued = plane
+            .evaluate(&subject(), &action(ActionType::FileRead, "inside.txt"))
+            .unwrap();
+        assert!(issued.allowed);
+
+        let mut altered = issued.clone();
+        altered.action.resource = "other.txt".to_string();
+        assert!(plane.enforce(&altered).is_err());
+        assert!(plane.enforce(&issued).is_ok());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replay_of_allowed_decision_is_rejected() {
+        let root = temp_dir("root-replay");
+        let mut plane = plane_for(&root);
+        let issued = plane
+            .evaluate(&subject(), &action(ActionType::FileRead, "inside.txt"))
+            .unwrap();
+        assert!(issued.allowed);
+        plane.enforce(&issued).unwrap();
+        let Err(error) = plane.enforce(&issued) else {
+            panic!("replay must be rejected");
+        };
+        assert!(matches!(error, Error::SecurityOperation(_)));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn expired_decision_is_rejected() {
+        let root = temp_dir("root-expired");
+        let mut plane = plane_for(&root);
+        plane.decision_ttl_seconds = -1;
+        let issued = plane
+            .evaluate(&subject(), &action(ActionType::FileRead, "inside.txt"))
+            .unwrap();
+        let Err(error) = plane.enforce(&issued) else {
+            panic!("expired decision must be rejected");
+        };
+        assert!(error.to_string().contains("expired"), "error: {error}");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decisions_record_no_uninstalled_mechanisms() {
+        let root = temp_dir("root-mechanisms");
+        let mut plane = plane_for(&root);
+        let issued = plane
+            .evaluate(&subject(), &action(ActionType::FileRead, "inside.txt"))
+            .unwrap();
+        assert!(issued.mechanisms.is_empty());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn initialize_rejects_missing_or_non_directory_root() {
+        let missing = std::env::temp_dir().join(format!(
+            "agent-guard-missing-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut plane = WorkspacePolicyControlPlane::new(WorkspaceGuardPolicy::read_only(&missing));
+        assert!(matches!(plane.initialize(), Err(Error::InvalidConfig(_))));
+
+        let file = std::env::temp_dir().join(format!(
+            "agent-guard-file-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&file, "not a directory").unwrap();
+        let mut plane = WorkspacePolicyControlPlane::new(WorkspaceGuardPolicy::read_only(&file));
+        assert!(matches!(plane.initialize(), Err(Error::InvalidConfig(_))));
+        fs::remove_file(&file).ok();
     }
 }

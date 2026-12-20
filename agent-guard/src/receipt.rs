@@ -3,7 +3,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Represents a security decision made by the control plane.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// A decision is an authorization record, not proof of kernel enforcement. See
+/// [`SecurityDecision::mechanisms`] for the mechanisms actually installed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SecurityDecision {
     /// Unique identifier for this decision.
     pub decision_id: String,
@@ -17,12 +20,15 @@ pub struct SecurityDecision {
     pub reason: String,
     /// Timestamp of the decision.
     pub timestamp: DateTime<Utc>,
-    /// Applied security mechanisms.
+    /// Security mechanisms actually installed and verified for this decision.
+    ///
+    /// Empty for policy-only decisions. The workspace policy plane currently installs no
+    /// kernel mechanism, so it always emits an empty list.
     pub mechanisms: Vec<SecurityMechanism>,
 }
 
 /// The entity a security decision applies to.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Subject {
     /// PID of the subject (if process).
     pub pid: Option<u32>,
@@ -33,7 +39,7 @@ pub struct Subject {
 }
 
 /// An action being attempted.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Action {
     /// Type of action.
     pub action_type: ActionType,
@@ -44,7 +50,7 @@ pub struct Action {
 }
 
 /// Types of actions that can be secured.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ActionType {
     FileRead,
     FileWrite,
@@ -56,8 +62,11 @@ pub enum ActionType {
     CgroupModify,
 }
 
-/// A security mechanism that was applied.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A security mechanism that was installed and verified for a decision.
+///
+/// Declaring a mechanism is only truthful when the corresponding backend is active; a
+/// policy-only control plane must leave `SecurityDecision::mechanisms` empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SecurityMechanism {
     /// BPF LSM hook.
     BpfLsm { program: String },
