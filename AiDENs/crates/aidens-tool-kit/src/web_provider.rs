@@ -142,6 +142,9 @@ pub struct WebFetchedPage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct WebFetchResults {
     pub pages: Vec<WebFetchedPage>,
+    /// Digest over the original response bytes, when the provider can supply
+    /// them (D-G4 capture). Non-authoritative transport evidence, not identity.
+    pub fetched_bytes_digest: Option<String>,
 }
 
 /// A provider's HTTP error fields, kept as typed values.

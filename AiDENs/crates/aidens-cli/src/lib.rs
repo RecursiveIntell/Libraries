@@ -40,7 +40,7 @@ use aidens_runner::{PlanActVerifyLoopV1, PlanActVerifyLoopV1Output, PlanActVerif
 use aidens_tool_kit::{
     registry_from_enabled_bundles_with_web_provider_id, safe_coding_registry_for_current_dir,
     safe_coding_tool_declarations, web_tool_declarations, ToolDispatcher, ToolExposurePolicyV1,
-    ToolInvocationError, ToolInvocationOutcome, ToolRegistryV1,
+    ToolInvocationError, ToolInvocationOutcome, ToolRegistryV1, WebSearchProvider,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -49,6 +49,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod agent;
@@ -196,6 +197,16 @@ pub enum Command {
         /// Native tool-calling probe receipt (JSON) for the configured Ollama model.
         #[arg(long)]
         probe_receipt: Option<String>,
+        /// Permit grants (PermitGrantV1 or approved ApprovalDecisionV1 JSON).
+        /// Same semantics as `agent run --permit-json`. Without it, side-effect
+        /// and network tools stay blocked (D-G4).
+        #[arg(long)]
+        permit_json: Option<String>,
+        /// Append-only revocation records (PermitRevocationV1 JSON array), as
+        /// produced by `permit revoke`. A revoked grant is refused even if it
+        /// is still inside its expiry (D-G4).
+        #[arg(long)]
+        revocation_json: Option<String>,
         prompt: Vec<String>,
     },
     RunTestAgent {
@@ -757,8 +768,10 @@ pub fn run(cli: Cli) -> Result<String> {
         Command::Run {
             config,
             probe_receipt,
+            permit_json,
+            revocation_json,
             prompt,
-        } => run_once_command(config, probe_receipt, prompt),
+        } => run_once_command_full(config, prompt, permit_json, revocation_json, probe_receipt),
         Command::RunTestAgent {
             config,
             prompt,
@@ -1045,9 +1058,28 @@ pub fn permit_command(command: PermitCommand) -> Result<String> {
             decided_by,
         } => {
             let risk = parse_risk_class(&risk)?;
-            let grant = PermitGrantV1::scoped(risk, tool_id, sandbox_root, decided_by.clone());
-            let decision =
-                ApprovalDecisionV1::approved(ArtifactId::new(request_id), grant, decided_by);
+            // Build the request with the owner, then approve it through the
+            // owner's approve_request so the grant gets the bounded default
+            // expiry (D-G4). The request ID must match its content, so it is
+            // re-derived rather than trusted from the operator.
+            let request = ApprovalRequestV1::scoped(
+                tool_id,
+                risk,
+                sandbox_root,
+                "side-effect tool requires explicit scoped permit",
+            );
+            let _ = request_id;
+            // The operator's request ID must be the content-derived ID of the
+            // request it names; a mismatch is refused, never silently replaced.
+            if request.request_id.as_str() != request_id {
+                bail!(
+                    "permit approve refused: request id {request_id} does not match the content-derived request id {}",
+                    request.request_id.as_str()
+                );
+            }
+            let decision = PermitPolicyV1::default()
+                .approve_request(&request, decided_by)
+                .map_err(|error| anyhow!("permit approve refused: {error}"))?;
             Ok(serde_json::to_string_pretty(&decision)?)
         }
         PermitCommand::Deny {
@@ -1066,14 +1098,42 @@ pub fn permit_command(command: PermitCommand) -> Result<String> {
             sandbox_root,
             reason,
         } => {
+            let risk = parse_risk_class(&risk)?;
+            // The revocation names a grant by its content-derived permit_id.
+            // Rebuild that grant from the same fields and refuse a mismatch, so
+            // an operator cannot revoke an ID that does not describe this scope.
+            let grant = PermitGrantV1::scoped(
+                risk.clone(),
+                tool_id.clone(),
+                sandbox_root.clone(),
+                "operator".to_string(),
+            );
+            if grant.permit_id.as_str() != permit_id {
+                bail!(
+                    "permit revoke refused: permit id {permit_id} does not match scope {tool_id}/{risk}/{sandbox_root} ({})",
+                    grant.permit_id.as_str()
+                );
+            }
+            let revocation = aidens_permit_kit::PermitRevocationV1::for_grant(
+                &grant,
+                "operator",
+                format!("operator-revoked:{reason}"),
+                chrono::Utc::now(),
+            );
             let receipt = PermitUseReportV1::denied(
                 ArtifactId::new(permit_id),
                 tool_id,
-                parse_risk_class(&risk)?,
+                risk,
                 sandbox_root,
                 format!("permit-revoked:{reason}"),
             );
-            Ok(serde_json::to_string_pretty(&receipt)?)
+            // Keep the top-level PermitUseReportV1 shape (existing contract),
+            // and add the durable owner record under `revocation`.
+            let mut value = serde_json::to_value(&receipt)?;
+            if let serde_json::Value::Object(map) = &mut value {
+                map.insert("revocation".into(), serde_json::to_value(&revocation)?);
+            }
+            Ok(serde_json::to_string_pretty(&value)?)
         }
     }
 }
@@ -1873,14 +1933,148 @@ pub fn list_capabilities() -> Result<String> {
     Ok(serde_json::to_string_pretty(&report)?)
 }
 
+/// Everything `aidens run` can be given beyond the config file and prompt.
+/// One options struct so provider probe (G2) and permit/revocation/web seams
+/// (G4) share a single execution path instead of parallel entry points.
+#[derive(Default)]
+pub struct RunOnceOptions {
+    pub permit_json: Option<String>,
+    pub revocations: Option<Vec<aidens_permit_kit::PermitRevocationV1>>,
+    pub web_provider: Option<Arc<dyn WebSearchProvider>>,
+    pub probe_receipt: Option<String>,
+}
+
+/// `aidens run [--probe-receipt]` without permits.
 pub fn run_once_command(
     config: Option<String>,
     probe_receipt: Option<String>,
     prompt: Vec<String>,
 ) -> Result<String> {
+    run_once_with_options(
+        config,
+        prompt,
+        RunOnceOptions {
+            probe_receipt,
+            ..RunOnceOptions::default()
+        },
+    )
+}
+
+/// `aidens run [--permit-json]`: the permit is parsed with the same strict
+/// parser as `agent run` and handed to the runner's dispatcher (D-G4).
+pub fn run_once_command_with_permit(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+) -> Result<String> {
+    run_once_with_web_provider(config, prompt, permit_json, None)
+}
+
+/// Full CLI surface of `aidens run`: permits, revocations and probe receipt.
+pub fn run_once_command_full(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+    revocation_json: Option<String>,
+    probe_receipt: Option<String>,
+) -> Result<String> {
+    let revocations = revocation_json
+        .as_deref()
+        .map(revocations_from_json)
+        .transpose()?
+        .unwrap_or_default();
+    run_once_with_options(
+        config,
+        prompt,
+        RunOnceOptions {
+            permit_json,
+            revocations: Some(revocations),
+            web_provider: None,
+            probe_receipt,
+        },
+    )
+}
+
+/// `aidens run` with optional revocation records (D-G4).
+pub fn run_once_command_with_revocations(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+    revocation_json: Option<String>,
+) -> Result<String> {
+    run_once_command_full(config, prompt, permit_json, revocation_json, None)
+}
+
+/// Parse an append-only revocation array with the strict parser.
+fn revocations_from_json(input: &str) -> Result<Vec<aidens_permit_kit::PermitRevocationV1>> {
+    let value = parse_strict_json(input).context("failed strict-parse revocation JSON")?;
+    serde_json::from_value(value)
+        .context("--revocation-json must be an array of PermitRevocationV1 records")
+}
+
+/// Testable core of `aidens run`. `web_provider` replaces the config- or
+/// environment-selected provider for the web tools; production callers pass
+/// `None`. Tests pass a mock transport here so no live provider is contacted.
+pub fn run_once_with_web_provider(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+    web_provider: Option<Arc<dyn WebSearchProvider>>,
+) -> Result<String> {
+    run_once_with_options(
+        config,
+        prompt,
+        RunOnceOptions {
+            permit_json,
+            web_provider,
+            ..RunOnceOptions::default()
+        },
+    )
+}
+
+/// Testable core with revocation records. See [`run_once_with_web_provider`].
+pub fn run_once_with_web_provider_and_revocations(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+    revocations: Option<Vec<aidens_permit_kit::PermitRevocationV1>>,
+    web_provider: Option<Arc<dyn WebSearchProvider>>,
+) -> Result<String> {
+    run_once_with_options(
+        config,
+        prompt,
+        RunOnceOptions {
+            permit_json,
+            revocations,
+            web_provider,
+            probe_receipt: None,
+        },
+    )
+}
+
+/// The single implementation behind every `aidens run` entry point.
+pub fn run_once_with_options(
+    config: Option<String>,
+    prompt: Vec<String>,
+    options: RunOnceOptions,
+) -> Result<String> {
     let prompt = prompt.join(" ");
     if prompt.trim().is_empty() {
         bail!("run requires a prompt")
+    }
+    let RunOnceOptions {
+        permit_json,
+        revocations,
+        web_provider,
+        probe_receipt,
+    } = options;
+    let mut permit_policy = permit_json
+        .as_deref()
+        .map(permit_policy_from_json)
+        .transpose()?
+        .unwrap_or_default();
+    for revocation in revocations.unwrap_or_default() {
+        permit_policy = permit_policy.with_revocation(revocation);
     }
     let path = config.unwrap_or_else(|| "aidens.toml".into());
     let probe = probe_receipt
@@ -1894,9 +2088,12 @@ pub fn run_once_command(
         .transpose()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let output = runtime.block_on(async {
-        let mut builder = AiDENsApp::from_config(path);
+        let mut builder = AiDENsApp::from_config(path).permit_policy(permit_policy);
         if let Some(receipt) = probe {
             builder = builder.native_tool_probe(receipt);
+        }
+        if let Some(provider) = web_provider {
+            builder = builder.web_provider(provider);
         }
         let app = builder.build().await?;
         app.run_once(prompt).await
@@ -2207,3 +2404,5 @@ fn provider_spec_from_config(provider: &ProviderConfigV1) -> ProviderSpecV1 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod web_permit_run_tests;

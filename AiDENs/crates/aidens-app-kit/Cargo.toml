@@ -13,6 +13,7 @@ workspace = true
 aidens-runner = { path = "../aidens-runner" }
 aidens-contracts = { path = "../aidens-contracts" }
 aidens-config = { path = "../aidens-config" }
+aidens-permit-kit = { path = "../aidens-permit-kit" }
 aidens-plan-kit = { path = "../aidens-plan-kit" }
 aidens-profile-coding = { path = "../aidens-profile-coding" }
 aidens-profile-daemon = { path = "../aidens-profile-daemon" }

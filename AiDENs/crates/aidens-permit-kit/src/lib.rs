@@ -4,10 +4,44 @@ use aidens_contracts::{
     ApprovalDecisionV1, ApprovalRequestV1, ArtifactId, CanonicalToolSideEffectClass, PermitGrantV1,
     PermitUseReportV1,
 };
+use chrono::{DateTime, Duration, Utc};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
 const UNKNOWN_PERMIT_SCOPE_TOKEN: &str = "unknown";
+
+/// Default lifetime of a grant created by a CLI or desktop approval (D-G4).
+/// Replay is not single-use: a grant stays valid for its declared scope until
+/// this expiry or until it is revoked. Explicit overrides are allowed.
+pub const DEFAULT_APPROVAL_TTL_SECONDS: i64 = 15 * 60;
+
+/// Append-only owner-side record that revokes one permit (D-G4).
+///
+/// Stored by `permit_id`, checked by [`PermitPolicyV1::grant_for_context`].
+/// Revocation never mutates a grant; it only adds a record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PermitRevocationV1 {
+    pub permit_id: ArtifactId,
+    pub revoked_by: String,
+    pub reason: String,
+    pub revoked_at: DateTime<Utc>,
+}
+
+impl PermitRevocationV1 {
+    pub fn for_grant(
+        grant: &PermitGrantV1,
+        revoked_by: impl Into<String>,
+        reason: impl Into<String>,
+        revoked_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            permit_id: grant.permit_id.clone(),
+            revoked_by: revoked_by.into(),
+            reason: reason.into(),
+            revoked_at,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermitDecisionV1 {
@@ -57,6 +91,7 @@ impl PermitCheckContextV1 {
 pub struct PermitPolicyV1 {
     granted_risks: BTreeSet<CanonicalToolSideEffectClass>,
     grants: Vec<PermitGrantV1>,
+    revocations: Vec<PermitRevocationV1>,
 }
 
 impl PermitPolicyV1 {
@@ -70,6 +105,22 @@ impl PermitPolicyV1 {
         self.granted_risks.insert(grant.risk_class.clone());
         self.grants.push(grant);
         self
+    }
+
+    /// Append a revocation record. Existing grants are never edited.
+    pub fn with_revocation(mut self, revocation: PermitRevocationV1) -> Self {
+        self.revocations.push(revocation);
+        self
+    }
+
+    pub fn revocations(&self) -> &[PermitRevocationV1] {
+        &self.revocations
+    }
+
+    fn is_revoked(&self, permit_id: &ArtifactId) -> bool {
+        self.revocations
+            .iter()
+            .any(|revocation| &revocation.permit_id == permit_id)
     }
 
     pub fn decision_for_risk(&self, risk: &CanonicalToolSideEffectClass) -> PermitDecisionV1 {
@@ -105,7 +156,7 @@ impl PermitPolicyV1 {
                 &context.sandbox_root,
                 context.run_id.as_ref(),
                 context.attempt_id.as_ref(),
-            )
+            ) && !self.is_revoked(&grant.permit_id)
         })
     }
 
@@ -190,18 +241,47 @@ impl PermitPolicyV1 {
     /// Approve one request with a permit scoped to exactly its tool, risk
     /// class and sandbox root.
     ///
-    /// Refuses a request whose ID does not match its content, a request
-    /// without one named tool, and an unnamed operator. The built grant is
-    /// checked to allow the request's own context and not the same risk with
-    /// another tool or sandbox root.
+    /// The grant expires after [`DEFAULT_APPROVAL_TTL_SECONDS`]. Use
+    /// [`Self::approve_request_with_expiry`] for an explicit expiry.
     pub fn approve_request(
         &self,
         request: &ApprovalRequestV1,
         decided_by: impl Into<String>,
     ) -> Result<ApprovalDecisionV1, PermitApprovalError> {
+        let now = Utc::now();
+        let expires_at = now + Duration::seconds(DEFAULT_APPROVAL_TTL_SECONDS);
+        self.approve_request_at(request, decided_by, now, expires_at)
+    }
+
+    /// Approve one request with an explicit expiry. Refuses an expiry that is
+    /// not in the future. Refuses a request whose ID does not match its
+    /// content, a request without one named tool, and an unnamed operator. The
+    /// built grant is checked to allow the request's own context and not the
+    /// same risk with another tool or sandbox root.
+    pub fn approve_request_with_expiry(
+        &self,
+        request: &ApprovalRequestV1,
+        decided_by: impl Into<String>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<ApprovalDecisionV1, PermitApprovalError> {
+        self.approve_request_at(request, decided_by, Utc::now(), expires_at)
+    }
+
+    /// Single-clock approval: `granted_at` and the expiry come from the same
+    /// `now`, so the declared TTL is exact.
+    fn approve_request_at(
+        &self,
+        request: &ApprovalRequestV1,
+        decided_by: impl Into<String>,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<ApprovalDecisionV1, PermitApprovalError> {
         let decided_by = decided_by.into();
         if decided_by.trim().is_empty() {
             return Err(PermitApprovalError::UnnamedOperator);
+        }
+        if expires_at <= now {
+            return Err(PermitApprovalError::ExpiryNotInFuture);
         }
         if request.tool_id.trim().is_empty() || request.tool_id.contains('*') {
             return Err(PermitApprovalError::NoNamedTool);
@@ -211,12 +291,14 @@ impl PermitPolicyV1 {
                 request.request_id.as_str().to_string(),
             ));
         }
-        let grant = PermitGrantV1::scoped(
+        let mut grant = PermitGrantV1::scoped(
             request.risk_class.clone(),
             request.tool_id.clone(),
             request.sandbox_root.clone(),
             decided_by.clone(),
         );
+        grant.granted_at = now;
+        grant.expires_at = Some(expires_at);
         let policy = PermitPolicyV1::default().with_grant(grant.clone());
         let own = PermitCheckContextV1::new(
             request.tool_id.clone(),
@@ -255,6 +337,8 @@ impl PermitPolicyV1 {
 pub enum PermitApprovalError {
     #[error("an approval decision needs a named operator")]
     UnnamedOperator,
+    #[error("an approval expiry must be in the future")]
+    ExpiryNotInFuture,
     #[error("refusing to approve a request without one named tool")]
     NoNamedTool,
     #[error("approval request {0} does not match its own content")]
@@ -275,6 +359,9 @@ pub fn default_decision(risk: &CanonicalToolSideEffectClass) -> PermitDecisionV1
 pub fn requires_permit(risk: &CanonicalToolSideEffectClass) -> bool {
     !matches!(risk, CanonicalToolSideEffectClass::ReadOnly)
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

@@ -45,6 +45,7 @@ version = "0.1.0"
 dependencies = [
  "aidens-config",
  "aidens-contracts",
+ "aidens-permit-kit",
  "aidens-plan-kit",
  "aidens-profile-coding",
  "aidens-profile-daemon",
@@ -114,6 +115,7 @@ dependencies = [
  "aidens-runner",
  "aidens-tool-kit",
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "contract-schema-gen",
@@ -299,6 +301,7 @@ version = "0.1.0"
 dependencies = [
  "aidens-contracts",
  "aidens-testkit",
+ "chrono",
  "serde",
  "serde_json",
  "thiserror",

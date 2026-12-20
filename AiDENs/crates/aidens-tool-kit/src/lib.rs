@@ -1195,4 +1195,6 @@ fn executor_reason_code(error: String) -> String {
 mod tests;
 
 #[cfg(test)]
+mod untrusted_tests;
+#[cfg(test)]
 mod web_tests;

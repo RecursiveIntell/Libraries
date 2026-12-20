@@ -748,8 +748,19 @@ fn permit_commands_emit_typed_approval_and_permit_artifacts() {
     let denial: ApprovalDecisionV1 = serde_json::from_str(&denial).unwrap();
     assert!(!denial.approved);
 
+    // `permit revoke` names a grant by its content-derived permit id and
+    // refuses a mismatch (D-G4). The scope below is the one granted above.
+    let scope_permit_id = PermitGrantV1::scoped(
+        CanonicalToolSideEffectClass::Write,
+        "aidens:file-write:1",
+        "/repo",
+        "operator",
+    )
+    .permit_id
+    .as_str()
+    .to_string();
     let revocation = permit_command(PermitCommand::Revoke {
-        permit_id: "permit:test".into(),
+        permit_id: scope_permit_id,
         tool_id: "aidens:file-write:1".into(),
         risk: "file-write".into(),
         sandbox_root: "/repo".into(),

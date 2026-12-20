@@ -5,16 +5,19 @@ use aidens_contracts::{
     AiDENsAppPlanV1, ApiHonestyReportV1, ConfigApplyReportDraftV1, ConfigApplyReportV1,
     MemoryModeV1, ReportLevelV1,
 };
+use aidens_permit_kit::PermitPolicyV1;
 use aidens_plan_kit::{assemble_execution_plan, ExecutionPlanAssemblyInputV1};
 use aidens_provider_kit::{provider_readiness_for_spec, ProviderSpecV1};
 use aidens_receipts::CanonicalEventLogConfig;
 use aidens_runner::{AiDENsRunInput, AiDENsRunner};
 use aidens_tool_kit::{
-    registry_from_enabled_bundles, registry_from_enabled_bundles_with_web_provider_id,
-    ToolExposurePolicyV1, ToolRegistryV1,
+    registry_from_enabled_bundles, registry_from_enabled_bundles_with_web_provider,
+    registry_from_enabled_bundles_with_web_provider_id, ToolExposurePolicyV1, ToolRegistryV1,
+    WebSearchProvider,
 };
 use anyhow::bail;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiDENsProfile {
@@ -246,6 +249,8 @@ pub struct AiDENsAppBuilder {
     config_file: Option<String>,
     tools: Option<ToolRegistryV1>,
     native_tool_probe: Option<aidens_provider_kit::NativeToolProbeReceiptV1>,
+    permit_policy: PermitPolicyV1,
+    web_provider: Option<Arc<dyn WebSearchProvider>>,
 }
 
 impl Default for AiDENsAppBuilder {
@@ -256,6 +261,8 @@ impl Default for AiDENsAppBuilder {
             config_file: None,
             native_tool_probe: None,
             tools: None,
+            permit_policy: PermitPolicyV1::default(),
+            web_provider: None,
         }
     }
 }
@@ -288,6 +295,24 @@ impl AiDENsAppBuilder {
 
     pub fn tools(mut self, tools: ToolRegistryV1) -> Self {
         self.tools = Some(tools);
+        self
+    }
+
+    /// Permits the runner's dispatcher checks before any side-effect or
+    /// network tool runs (D-G4). `aidens run --permit-json` sets this. The
+    /// default is the empty policy, so a web tool stays blocked until a grant
+    /// scoped to its provider endpoint is supplied.
+    pub fn permit_policy(mut self, permit_policy: PermitPolicyV1) -> Self {
+        self.permit_policy = permit_policy;
+        self
+    }
+
+    /// Use this web provider for `web-search` and `web-fetch` instead of the
+    /// one named by config or environment. The provider still has to pass
+    /// `validate_web_provider` and still needs a permit for its origin. This
+    /// is the injection point for mock transports in tests.
+    pub fn web_provider(mut self, provider: Arc<dyn WebSearchProvider>) -> Self {
+        self.web_provider = Some(provider);
         self
     }
 
@@ -331,6 +356,12 @@ impl AiDENsAppBuilder {
                     vec!["custom-tool-registry".into()],
                     vec!["custom-tool-registry".into()],
                 ));
+            } else if let Some(provider) = self.web_provider.clone() {
+                tools = Some(registry_from_enabled_bundles_with_web_provider(
+                    &loaded.config.tools.enabled_bundles,
+                    loaded.config.tools.sandbox_root.as_deref(),
+                    provider,
+                )?);
             } else {
                 tools = Some(registry_from_enabled_bundles_with_web_provider_id(
                     &loaded.config.tools.enabled_bundles,
@@ -350,6 +381,7 @@ impl AiDENsAppBuilder {
         });
         runner = runner
             .tools(final_tools.clone())
+            .permit_policy(self.permit_policy.clone())
             .receipt_level(plan.receipt_level.clone());
         if let Some(root) = receipt_store_root.clone() {
             runner = runner.canonical_receipt_log_config(CanonicalEventLogConfig::for_root(root));
