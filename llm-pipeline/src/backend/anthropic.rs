@@ -475,10 +475,15 @@ mod tests {
 
     #[test]
     fn nonfinite_or_out_of_range_temperature_is_rejected() {
-        let mut config = LlmConfig::default();
-        config.temperature = f64::NAN;
+        let config = LlmConfig {
+            temperature: f64::NAN,
+            ..LlmConfig::default()
+        };
         assert!(AnthropicBackend::validate_temperature(&config).is_err());
-        config.temperature = 1.5;
+        let config = LlmConfig {
+            temperature: 1.5,
+            ..LlmConfig::default()
+        };
         assert!(AnthropicBackend::validate_temperature(&config).is_err());
     }
 
