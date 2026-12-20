@@ -16,7 +16,10 @@ pub mod receipts;
 pub mod store;
 
 #[cfg(feature = "fibquant-adapter")]
-pub use attention::PreparedQ8FibAttentionIndex;
+pub use attention::{
+    DecodedKeyFibAttentionSelection, PreparedDecodedKeyFibAttentionIndex,
+    PreparedQ8FibAttentionIndex,
+};
 pub use codecs::key::KeyCodec;
 pub use codecs::q8_keys::{Q8KeyBlock, Q8KeyCodec};
 pub use codecs::raw_exact::{ExactFallback, ExactFallbackRef, ExactKvBlock, RawExactCodec};
@@ -37,6 +40,8 @@ pub use receipts::{
     FallbackReceiptV1, PoolBuildReceiptV1, ReaderInjectionReceiptV1,
     COMPRESSED_ATTENTION_SELECTION_RECEIPT_SCHEMA,
 };
+#[cfg(feature = "fibquant-adapter")]
+pub use receipts::{DecodedKeyFibAttentionReceipt, DECODED_KEY_FIB_ATTENTION_RECEIPT_SCHEMA};
 #[cfg(feature = "fibquant-adapter")]
 pub use store::decode_fibquant_pool_bundle;
 pub use store::{
