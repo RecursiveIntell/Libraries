@@ -150,10 +150,9 @@ impl PermitPolicyV1 {
 
     /// A grant for `risk` that is usable at `now`: it carries an expiry that
     /// has not passed, and it is not revoked. A grant with no expiry is NOT
-    /// live here: this is the gate for work admitted on a risk class alone
-    /// (the unattended queue worker, which has no tool or sandbox scope to
-    /// match), and that authority must be bounded in time. Such callers must
-    /// use this, never [`Self::grant_for_risk`], which ignores the lifecycle.
+    /// live here: this helper is only for callers whose authorization is
+    /// intentionally risk-class-wide. Queue workers must use
+    /// [`Self::grant_for_context`] to enforce each job's tool and sandbox scope.
     pub fn live_grant_for_risk(
         &self,
         risk: &CanonicalToolSideEffectClass,

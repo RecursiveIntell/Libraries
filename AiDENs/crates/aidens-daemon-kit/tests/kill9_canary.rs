@@ -26,11 +26,15 @@ const CANARY_ENV: &str = "KILL9_CANARY_FILE";
 const TOKEN_ENV: &str = "KILL9_TOKEN";
 const TTL_SECONDS: i64 = 2;
 
+const JOB_TOOL: &str = "aidens:kill9-canary:1";
+const JOB_ROOT: &str = "/tmp/aidens-worker-kill9";
+
 fn permit() -> PermitPolicyV1 {
     // Unattended work needs a bounded permit; an hour covers this test.
-    let mut grant = PermitGrantV1::new(
+    let mut grant = PermitGrantV1::scoped(
         CanonicalToolSideEffectClass::Write,
-        "kill9-scope",
+        JOB_TOOL,
+        JOB_ROOT,
         "operator-test",
     );
     grant.expires_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
@@ -96,15 +100,18 @@ fn kill9_mid_effect_does_not_reexecute_effect() {
     let ns = namespace(&root);
     let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
     let job = daemon
-        .enqueue_job(JobV1::new(
-            ns.namespace_id.clone(),
-            "job:kill9-write",
-            "manual",
-            serde_json::json!({"write": "canary"}),
-            CanonicalToolSideEffectClass::Write,
-            None,
-            None,
-        ))
+        .enqueue_job(
+            JobV1::new(
+                ns.namespace_id.clone(),
+                "job:kill9-write",
+                "manual",
+                serde_json::json!({"write": "canary"}),
+                CanonicalToolSideEffectClass::Write,
+                None,
+                None,
+            )
+            .with_effect_scope(JOB_TOOL, JOB_ROOT),
+        )
         .unwrap()
         .job
         .unwrap();

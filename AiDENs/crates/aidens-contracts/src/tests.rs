@@ -1475,6 +1475,8 @@ fn p11_golden_fixtures_deserialize() {
     let job = include_str!("../../../tests/fixtures/p11/job_v1.json");
     let job: JobV1 = serde_json::from_str(job).unwrap();
     assert_eq!(job.kind, ArtifactKindV1::Job);
+    assert!(job.tool_id.is_empty());
+    assert!(job.sandbox_root.is_empty());
 
     let lease = include_str!("../../../tests/fixtures/p11/queue_lease_v1.json");
     let lease: QueueLeaseV1 = serde_json::from_str(lease).unwrap();

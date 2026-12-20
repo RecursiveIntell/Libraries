@@ -17,7 +17,16 @@ fn ns(root: &std::path::Path) -> DaemonNamespaceV1 {
     DaemonControllerV1::namespace(root, "g6", "daemon-a")
 }
 
-fn job(ns: &DaemonNamespaceV1, key: &str, risk: CanonicalToolSideEffectClass) -> JobV1 {
+const JOB_TOOL: &str = "aidens:worker-test:1";
+const JOB_ROOT: &str = "/tmp/aidens-worker-test";
+
+fn job_with_scope(
+    ns: &DaemonNamespaceV1,
+    key: &str,
+    risk: CanonicalToolSideEffectClass,
+    tool_id: &str,
+    sandbox_root: &str,
+) -> JobV1 {
     JobV1::new(
         ns.namespace_id.clone(),
         key,
@@ -27,16 +36,26 @@ fn job(ns: &DaemonNamespaceV1, key: &str, risk: CanonicalToolSideEffectClass) ->
         None,
         None,
     )
+    .with_effect_scope(tool_id, sandbox_root)
 }
 
-fn write_permit() -> PermitPolicyV1 {
-    let mut grant = PermitGrantV1::new(
+fn job(ns: &DaemonNamespaceV1, key: &str, risk: CanonicalToolSideEffectClass) -> JobV1 {
+    job_with_scope(ns, key, risk, JOB_TOOL, JOB_ROOT)
+}
+
+fn scoped_write_permit(tool_id: &str, sandbox_root: &str) -> PermitPolicyV1 {
+    let mut grant = PermitGrantV1::scoped(
         CanonicalToolSideEffectClass::Write,
-        "worker-test-scope",
+        tool_id,
+        sandbox_root,
         "operator-test",
     );
     grant.expires_at = Some(chrono::Utc::now() + chrono::Duration::minutes(15));
     PermitPolicyV1::default().with_grant(grant)
+}
+
+fn write_permit() -> PermitPolicyV1 {
+    scoped_write_permit(JOB_TOOL, JOB_ROOT)
 }
 
 #[test]
@@ -208,6 +227,52 @@ fn tick_risky_job_with_preissued_permit_runs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn tick_live_permit_for_another_tool_or_root_does_not_admit_job() {
+    for (case, job_tool, job_root, grant_tool, grant_root) in [
+        ("wrong-tool", "tool-a", "/scope/a", "tool-b", "/scope/a"),
+        ("wrong-root", "tool-a", "/scope/a", "tool-a", "/scope/b"),
+    ] {
+        let root = temp_root(case);
+        let namespace = ns(&root);
+        let daemon = DaemonControllerV1::open(&root, namespace.clone(), "daemon-a").unwrap();
+        let risky = daemon
+            .enqueue_job(job_with_scope(
+                &namespace,
+                &format!("job:{case}"),
+                CanonicalToolSideEffectClass::Write,
+                job_tool,
+                job_root,
+            ))
+            .unwrap()
+            .job
+            .unwrap();
+        let permits = scoped_write_permit(grant_tool, grant_root);
+        let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+        let mut calls = 0u32;
+        let tick = daemon
+            .tick("daemon-a", 60, &permits, &mut budget, &mut |_| {
+                calls += 1;
+                EffectResultV1::Succeeded
+            })
+            .unwrap();
+        assert_eq!(
+            tick,
+            WorkerTickV1::BlockedByPermit {
+                refused_job_ids: vec![risky.job_id.clone()],
+            },
+            "a live grant with a mismatched {case} must be refused"
+        );
+        assert_eq!(calls, 0, "effect must not run for mismatched {case}");
+        assert_eq!(budget.remaining_runs, 5);
+        assert_eq!(
+            daemon.snapshot().unwrap().job(&risky.job_id).unwrap().state,
+            JobStateV1::Queued
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// Entering safe mode quarantines existing risky jobs (queue-kit owner
 /// semantics). The worker then has nothing to run and must not run anything.
 #[test]
@@ -288,9 +353,10 @@ fn tick_expired_permit_does_not_admit_risky_job() {
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap();
-    let mut grant = PermitGrantV1::new(
+    let mut grant = PermitGrantV1::scoped(
         CanonicalToolSideEffectClass::Write,
-        "worker-test-scope",
+        JOB_TOOL,
+        JOB_ROOT,
         "operator-test",
     );
     grant.expires_at = Some(chrono::Utc::now() - chrono::Duration::seconds(60));
@@ -325,9 +391,10 @@ fn tick_revoked_permit_does_not_admit_risky_job() {
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap();
-    let grant = PermitGrantV1::new(
+    let grant = PermitGrantV1::scoped(
         CanonicalToolSideEffectClass::Write,
-        "worker-test-scope",
+        JOB_TOOL,
+        JOB_ROOT,
         "operator-test",
     );
     let revocation = aidens_permit_kit::PermitRevocationV1::for_grant(
@@ -369,9 +436,10 @@ fn tick_permit_without_expiry_does_not_admit_unattended_risky_job() {
             CanonicalToolSideEffectClass::Write,
         ))
         .unwrap();
-    let permits = PermitPolicyV1::default().with_grant(PermitGrantV1::new(
+    let permits = PermitPolicyV1::default().with_grant(PermitGrantV1::scoped(
         CanonicalToolSideEffectClass::Write,
-        "worker-test-scope",
+        JOB_TOOL,
+        JOB_ROOT,
         "operator-test",
     ));
     let mut budget = WorkerBudgetV1 { remaining_runs: 5 };

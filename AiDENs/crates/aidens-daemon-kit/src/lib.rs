@@ -4,6 +4,7 @@ use aidens_contracts::{
     ArtifactId, CanonicalToolSideEffectClass, DaemonNamespaceV1, JobStateV1, JobV1,
     QueueHopReportV1, QueueLeaseV1, SafeModeReportV1,
 };
+use aidens_permit_kit::PermitCheckContextV1;
 use aidens_queue_kit::{
     DurableQueueLogV1, EffectOutcomeKindV1, QueueEnqueueOutcomeV1, QueueError, QueueLeaseOutcomeV1,
     QueueSnapshotV1,
@@ -221,7 +222,15 @@ impl DaemonControllerV1 {
         let now = Utc::now();
         let admit = |job: &JobV1| {
             job.risk == CanonicalToolSideEffectClass::ReadOnly
-                || permits.live_grant_for_risk(&job.risk, now).is_some()
+                || permits
+                    .grant_for_context(&PermitCheckContextV1::new(
+                        job.tool_id.clone(),
+                        job.risk.clone(),
+                        job.sandbox_root.clone(),
+                    ))
+                    .is_some_and(|grant| {
+                        grant.expires_at.is_some_and(|expires_at| expires_at > now)
+                    })
         };
         let outcome = self
             .queue
