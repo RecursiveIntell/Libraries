@@ -93,7 +93,16 @@ pub fn predict_with_evidence(
     let mut signature_confidences = Vec::new();
 
     for signature in signatures {
-        let matches = resolve_signature_matches(signature, graph, config.fuzzy_top_k);
+        // A node without observed, positive-weight edges is not evidence.
+        let matches: Vec<_> = resolve_signature_matches(signature, graph, config.fuzzy_top_k)
+            .into_iter()
+            .filter(|candidate| {
+                graph
+                    .outgoing_edges(candidate.node_index)
+                    .iter()
+                    .any(|(_, edge)| edge.weight > 0.0 && edge.stats.observations > 0)
+            })
+            .collect();
         let signature_coverage = matches
             .iter()
             .map(|candidate| candidate.coverage_weight)
@@ -167,7 +176,10 @@ pub fn predict_with_evidence(
     } else {
         (positive / total_signal).clamp(0.0, 1.0)
     };
-    let blended_correctness = modeled_correctness;
+    // Unknown or only partially matched signatures contribute the neutral prior.
+    // Do not extrapolate a well-supported subset to the whole patch.
+    let blended_correctness =
+        coverage_fraction * modeled_correctness + (1.0 - coverage_fraction) * 0.5;
     let signature_confidence = if signature_confidences.is_empty() {
         0.0
     } else {
@@ -175,7 +187,7 @@ pub fn predict_with_evidence(
     };
     let confidence = calibration::advisory_confidence(
         signature_confidence,
-        1.0,
+        coverage_fraction,
         sample_evidence,
         signatures.len(),
         config.min_samples_per_signature,
@@ -289,7 +301,7 @@ fn resolve_signature_matches(
 }
 
 fn heuristic_similarity(left: &EditOpSignature, right: &EditOpSignature) -> f64 {
-    let mut score = 0.0;
+    let mut score = 0.0_f64;
     let mut max_score = 0.0;
 
     max_score += 3.0;
@@ -313,17 +325,14 @@ fn heuristic_similarity(left: &EditOpSignature, right: &EditOpSignature) -> f64 
     }
 
     max_score += 2.0;
-    score += shared_prefix_ratio(&left.context_hash, &right.context_hash) * 2.0;
+    // Cryptographic digest prefixes have no semantic similarity meaning.
+    if left.context_hash == right.context_hash && !left.context_hash.is_empty() {
+        score += 2.0;
+    }
 
     (score / max_score).clamp(0.0, 1.0)
 }
 
-fn shared_prefix_ratio(left: &str, right: &str) -> f64 {
-    let max_len = left.len().min(right.len()).max(1) as f64;
-    let shared = left
-        .chars()
-        .zip(right.chars())
-        .take_while(|(left, right)| left == right)
-        .count() as f64;
-    shared / max_len
-}
+#[cfg(test)]
+#[path = "predict_tests.rs"]
+mod evidence_coverage_tests;
