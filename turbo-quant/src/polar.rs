@@ -352,7 +352,16 @@ impl PolarQuantizer {
         let query_norm_sq: f32 = query.iter().map(|x| x * x).sum();
         let code_norm_sq: f32 = code.radii.iter().map(|r| r * r).sum();
 
-        Ok((query_norm_sq + code_norm_sq - 2.0 * ip).max(0.0))
+        let distance = (query_norm_sq + code_norm_sq - 2.0 * ip).max(0.0);
+        // A finite inner product can still pair with overflowed squared norms,
+        // producing Ok(inf). Fail closed with the crate's existing typed error
+        // instead of returning a non-finite distance as a valid result (M-17).
+        if !distance.is_finite() {
+            return Err(TurboQuantError::MalformedCode {
+                reason: "polar squared distance is not finite".into(),
+            });
+        }
+        Ok(distance)
     }
 
     fn check_input_dim(&self, got: usize) -> Result<()> {
