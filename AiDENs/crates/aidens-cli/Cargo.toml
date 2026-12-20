@@ -9,8 +9,15 @@ license.workspace = true
 [lints]
 workspace = true
 
+# `aidens-cli` (src/main.rs, auto-discovered) stays the documented binary.
+# `aidens` is the short name for the same entry point.
+[[bin]]
+name = "aidens"
+path = "src/bin/aidens.rs"
+
 [dependencies]
 aidens-app-kit = { path = "../aidens-app-kit" }
+check-runner = { path = "../../../Primitives/check-runner" }
 aidens-budget-kit = { path = "../aidens-budget-kit" }
 aidens-boundary-kit = { path = "../aidens-boundary-kit" }
 aidens-capability-kit = { path = "../aidens-capability-kit" }
@@ -32,3 +39,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

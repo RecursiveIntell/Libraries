@@ -27,13 +27,18 @@ pub mod canonical_stack;
 mod descriptors;
 mod executors;
 mod exposure;
+mod patch_verify;
 mod web;
 mod web_provider;
 
 pub use descriptors::*;
 use executors::*;
+pub use patch_verify::PatchVerifier;
 pub use web::*;
 pub use web_provider::*;
+
+#[cfg(test)]
+mod patch_verify_tests;
 
 // Delegate tool-runtime types to the canonical llm_tool_runtime crate.
 pub use llm_tool_runtime;
@@ -70,6 +75,10 @@ enum ToolExecutorV1 {
     },
     RunChecks {
         sandbox_root: PathBuf,
+    },
+    PatchVerify {
+        sandbox_root: PathBuf,
+        verifier: PatchVerifier,
     },
     WebSearch {
         provider: Arc<dyn WebSearchProvider>,
@@ -258,6 +267,32 @@ impl ToolRegistryV1 {
         let sandbox_root = canonical_sandbox_root(sandbox_root.as_ref())?;
         self.sandbox_root = Some(sandbox_root.clone());
         self.executors.insert(tool_id, executor(sandbox_root));
+        Ok(true)
+    }
+
+    /// Register `aidens:patch-verify:1` explicitly. It is deliberately not part
+    /// of the safe-coding plan: it executes model-authored checks, so a caller
+    /// must choose a [`PatchVerifier`] configuration and the descriptor stays
+    /// admin-class (permit-gated). The default verifier refuses to execute.
+    pub fn register_patch_verify(
+        &mut self,
+        sandbox_root: impl AsRef<Path>,
+        verifier: PatchVerifier,
+    ) -> anyhow::Result<bool> {
+        let descriptor = patch_verify_descriptor();
+        let tool_id = descriptor.tool_id();
+        if !self.register_enabled(descriptor, true) {
+            return Ok(false);
+        }
+        let sandbox_root = canonical_sandbox_root(sandbox_root.as_ref())?;
+        self.sandbox_root = Some(sandbox_root.clone());
+        self.executors.insert(
+            tool_id,
+            ToolExecutorV1::PatchVerify {
+                sandbox_root,
+                verifier,
+            },
+        );
         Ok(true)
     }
 
@@ -947,6 +982,13 @@ impl ToolDispatcher {
                     run_checks(sandbox_root, &input, permit_grant_id, permit_use_receipt_id)
                 })
             }
+            ToolExecutorV1::PatchVerify {
+                sandbox_root,
+                verifier,
+            } => {
+                let result = patch_verify::patch_verify(sandbox_root, verifier, &input).await;
+                self.finish_invocation(tool_id, receipt, permit_use_receipt, result)
+            }
             ToolExecutorV1::WebSearch { provider } => {
                 network_executor_guard(tool_id, descriptor, &receipt)?;
                 let result = web_search(provider.as_ref(), &input).await;
@@ -1043,7 +1085,10 @@ impl ToolDispatcher {
                 | ToolExecutorV1::RepoSearch { sandbox_root }
                 | ToolExecutorV1::PatchPropose { sandbox_root }
                 | ToolExecutorV1::PatchApply { sandbox_root }
-                | ToolExecutorV1::RunChecks { sandbox_root } => sandbox_root.display().to_string(),
+                | ToolExecutorV1::RunChecks { sandbox_root }
+                | ToolExecutorV1::PatchVerify { sandbox_root, .. } => {
+                    sandbox_root.display().to_string()
+                }
                 ToolExecutorV1::WebSearch { provider } | ToolExecutorV1::WebFetch { provider } => {
                     provider.permit_scope()
                 }
@@ -1194,5 +1239,7 @@ fn executor_reason_code(error: String) -> String {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod untrusted_tests;
 #[cfg(test)]
 mod web_tests;

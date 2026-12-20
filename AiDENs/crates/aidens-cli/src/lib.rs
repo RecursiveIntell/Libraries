@@ -40,7 +40,7 @@ use aidens_runner::{PlanActVerifyLoopV1, PlanActVerifyLoopV1Output, PlanActVerif
 use aidens_tool_kit::{
     registry_from_enabled_bundles_with_web_provider_id, safe_coding_registry_for_current_dir,
     safe_coding_tool_declarations, web_tool_declarations, ToolDispatcher, ToolExposurePolicyV1,
-    ToolInvocationError, ToolInvocationOutcome, ToolRegistryV1,
+    ToolInvocationError, ToolInvocationOutcome, ToolRegistryV1, WebSearchProvider,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -49,6 +49,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod agent;
@@ -193,6 +194,23 @@ pub enum Command {
     Run {
         #[arg(long)]
         config: Option<String>,
+        /// Native tool-calling probe receipt (JSON) for the configured Ollama model.
+        #[arg(long)]
+        probe_receipt: Option<String>,
+        /// Embedder for run-path memory grounding. `mock` is exact-text only
+        /// and is labelled as such in the receipts.
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        memory_embedder: MemoryEmbedderArg,
+        /// Permit grants (PermitGrantV1 or approved ApprovalDecisionV1 JSON).
+        /// Same semantics as `agent run --permit-json`. Without it, side-effect
+        /// and network tools stay blocked.
+        #[arg(long)]
+        permit_json: Option<String>,
+        /// Append-only revocation records (PermitRevocationV1 JSON array), as
+        /// produced by `permit revoke`. A revoked grant is refused even if it
+        /// is still inside its expiry.
+        #[arg(long)]
+        revocation_json: Option<String>,
         prompt: Vec<String>,
     },
     RunTestAgent {
@@ -216,6 +234,13 @@ pub enum Command {
     New {
         profile: String,
         destination: String,
+        /// Generate the app wired to this local Ollama model instead of the
+        /// mock fixture / disabled provider.
+        #[arg(long)]
+        ollama_model: Option<String>,
+        /// Loopback Ollama endpoint (default http://127.0.0.1:11434).
+        #[arg(long, requires = "ollama_model")]
+        ollama_base_url: Option<String>,
     },
 }
 
@@ -305,6 +330,72 @@ pub enum MemoryCommand {
         #[arg(long)]
         out: Option<String>,
     },
+    /// Durable, operator-owned memory root. Non-authoritative `add_fact`.
+    /// Give `--root` and `--ns`, or `--config` to use the app's
+    /// `[memory].store_root` and its app id as the namespace (the same
+    /// target `aidens run --config` reads).
+    Add {
+        #[arg(long, required_unless_present = "config")]
+        root: Option<String>,
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        embedder: MemoryEmbedderArg,
+        #[arg(long, required_unless_present = "config")]
+        ns: Option<String>,
+        /// App config file; supplies the root and namespace.
+        #[arg(long, conflicts_with_all = ["root", "ns"])]
+        config: Option<String>,
+        content: String,
+    },
+    /// Namespace-scoped search over the durable root.
+    Search {
+        #[arg(long, required_unless_present = "config")]
+        root: Option<String>,
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        embedder: MemoryEmbedderArg,
+        #[arg(long, required_unless_present = "config")]
+        ns: Option<String>,
+        /// App config file; supplies the root and namespace.
+        #[arg(long, conflicts_with_all = ["root", "ns"])]
+        config: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+        query: String,
+    },
+    /// Valid-time query. Plain add_fact rows are returned but disclosed as
+    /// degraded (temporal-downgrade); they are never presented as exact.
+    AsOf {
+        #[arg(long)]
+        root: String,
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        embedder: MemoryEmbedderArg,
+        #[arg(long)]
+        ns: String,
+        #[arg(long = "valid-at")]
+        valid_at: String,
+        #[arg(long = "recorded-before")]
+        recorded_before: String,
+        query: String,
+    },
+    /// Governed supersede. Refused: AiDENs cannot mint an owner permit.
+    Supersede {
+        #[arg(long)]
+        root: String,
+        #[arg(long, value_enum, default_value_t = MemoryEmbedderArg::Ollama)]
+        embedder: MemoryEmbedderArg,
+        #[arg(long)]
+        ns: String,
+        #[arg(long = "fact-id")]
+        fact_id: String,
+        content: String,
+    },
+}
+
+/// Explicit embedder choice. Default is production Ollama nomic-embed-text;
+/// `mock` is identity/count-only and must be named explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MemoryEmbedderArg {
+    Ollama,
+    Mock,
 }
 
 #[derive(Debug, Subcommand)]
@@ -437,6 +528,23 @@ pub enum CodingCommand {
         #[arg(long)]
         permit_json: String,
     },
+    /// Validate a patch through the verdict-revalidation owner. Default
+    /// `--execution refuse` runs nothing. `--execution container` needs a
+    /// usable container runtime and otherwise fails closed.
+    PatchVerify {
+        #[arg(long, default_value = ".")]
+        sandbox_root: String,
+        /// Path to a file containing the raw patch JSON.
+        #[arg(long)]
+        patch_file: String,
+        #[arg(long, default_value = "refuse")]
+        execution: String,
+        /// Container image for `--execution container`. Required there; never defaulted.
+        #[arg(long, default_value = "")]
+        container_image: String,
+        #[arg(long)]
+        permit_json: String,
+    },
     SandboxTruth {
         #[arg(long, default_value = ".")]
         sandbox_root: String,
@@ -473,20 +581,7 @@ pub enum AgentCommand {
         #[arg(long)]
         spec: String,
     },
-    Run {
-        #[arg(long)]
-        spec: String,
-        #[arg(long)]
-        task: String,
-        #[arg(long)]
-        out: String,
-        #[arg(long)]
-        sandbox_root: Option<String>,
-        #[arg(long)]
-        permit_json: Option<String>,
-        #[arg(long)]
-        mock_response: Option<String>,
-    },
+    Run(Box<AgentRunArgsV1>),
     Inspect {
         #[arg(long)]
         run: String,
@@ -497,6 +592,40 @@ pub enum AgentCommand {
         #[arg(long)]
         out: String,
     },
+}
+
+/// Arguments of `agent run`. Boxed in the enum so the subcommand enum stays
+/// uniformly sized (clippy::large_enum_variant). The clap flags are unchanged.
+#[derive(Debug, clap::Args)]
+pub struct AgentRunArgsV1 {
+    #[arg(long)]
+    pub spec: String,
+    #[arg(long)]
+    pub task: String,
+    #[arg(long)]
+    pub out: String,
+    #[arg(long)]
+    pub sandbox_root: Option<String>,
+    #[arg(long)]
+    pub permit_json: Option<String>,
+    #[arg(long)]
+    pub mock_response: Option<String>,
+    /// Operator-owned durable memory root for canonical-seam grounding.
+    #[arg(long)]
+    pub memory_store_root: Option<String>,
+    /// Explicit local Ollama model for a `provider = local` spec.
+    /// Requires --ollama-base-url. Never guessed; no mock substitution.
+    #[arg(long, requires = "ollama_base_url")]
+    pub ollama_model: Option<String>,
+    /// Explicit Ollama base URL, e.g. http://127.0.0.1:11434.
+    #[arg(long, requires = "ollama_model")]
+    pub ollama_base_url: Option<String>,
+    /// Native tool-calling probe receipt for --ollama-model (JSON).
+    #[arg(long, requires = "ollama_model")]
+    pub probe_receipt: Option<String>,
+    /// Append-only revocation records (PermitRevocationV1 JSON array).
+    #[arg(long)]
+    pub revocation_json: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -617,6 +746,27 @@ pub enum DaemonCommand {
         #[arg(long, default_value = "operator-drain")]
         reason: String,
     },
+    /// Run at most `--max-runs` queued jobs through the worker lifecycle.
+    /// Risky jobs run only with a pre-issued `--permit-json` grant that
+    /// carries an `expires_at` in the future and has not been revoked; a
+    /// grant with no expiry is refused for unattended work. The demo effect
+    /// appends one receipt line per job to `--effect-log`.
+    Tick {
+        #[arg(long)]
+        root: String,
+        #[arg(long, default_value = "default")]
+        name: String,
+        #[arg(long, default_value = "daemon")]
+        owner: String,
+        #[arg(long, default_value_t = 60)]
+        ttl_seconds: i64,
+        #[arg(long, default_value_t = 1)]
+        max_runs: u32,
+        #[arg(long)]
+        permit_json: Option<String>,
+        #[arg(long)]
+        effect_log: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -691,7 +841,31 @@ pub fn run(cli: Cli) -> Result<String> {
         Command::Agent { command } => agent_command(command),
         Command::ListCapabilities => list_capabilities(),
         Command::ProviderCheck { config, file } => provider_check(config.or(file)),
-        Command::Run { config, prompt } => run_once_command(config, prompt),
+        Command::Run {
+            config,
+            probe_receipt,
+            memory_embedder,
+            permit_json,
+            revocation_json,
+            prompt,
+        } => {
+            let revocations = revocation_json
+                .as_deref()
+                .map(revocations_from_json)
+                .transpose()?
+                .unwrap_or_default();
+            run_once_with_options(
+                config,
+                prompt,
+                RunOnceOptions {
+                    permit_json,
+                    revocations: Some(revocations),
+                    web_provider: None,
+                    probe_receipt,
+                    memory_mock_embedder: matches!(memory_embedder, MemoryEmbedderArg::Mock),
+                },
+            )
+        }
         Command::RunTestAgent {
             config,
             prompt,
@@ -706,7 +880,17 @@ pub fn run(cli: Cli) -> Result<String> {
         Command::New {
             profile,
             destination,
-        } => new_app(&profile, &destination),
+            ollama_model,
+            ollama_base_url,
+        } => new_app_with_model(
+            &profile,
+            &destination,
+            ollama_model.map(|model| ScaffoldModelV1 {
+                model,
+                base_url: ollama_base_url
+                    .unwrap_or_else(|| SCAFFOLD_DEFAULT_OLLAMA_BASE_URL.to_string()),
+            }),
+        ),
     }
 }
 
@@ -978,9 +1162,28 @@ pub fn permit_command(command: PermitCommand) -> Result<String> {
             decided_by,
         } => {
             let risk = parse_risk_class(&risk)?;
-            let grant = PermitGrantV1::scoped(risk, tool_id, sandbox_root, decided_by.clone());
-            let decision =
-                ApprovalDecisionV1::approved(ArtifactId::new(request_id), grant, decided_by);
+            // Build the request with the owner, then approve it through the
+            // owner's approve_request so the grant gets the bounded default
+            // expiry. The request ID must match its content, so it is
+            // re-derived rather than trusted from the operator.
+            let request = ApprovalRequestV1::scoped(
+                tool_id,
+                risk,
+                sandbox_root,
+                "side-effect tool requires explicit scoped permit",
+            );
+            let _ = request_id;
+            // The operator's request ID must be the content-derived ID of the
+            // request it names; a mismatch is refused, never silently replaced.
+            if request.request_id.as_str() != request_id {
+                bail!(
+                    "permit approve refused: request id {request_id} does not match the content-derived request id {}",
+                    request.request_id.as_str()
+                );
+            }
+            let decision = PermitPolicyV1::default()
+                .approve_request(&request, decided_by)
+                .map_err(|error| anyhow!("permit approve refused: {error}"))?;
             Ok(serde_json::to_string_pretty(&decision)?)
         }
         PermitCommand::Deny {
@@ -999,14 +1202,42 @@ pub fn permit_command(command: PermitCommand) -> Result<String> {
             sandbox_root,
             reason,
         } => {
+            let risk = parse_risk_class(&risk)?;
+            // The revocation names a grant by its content-derived permit_id.
+            // Rebuild that grant from the same fields and refuse a mismatch, so
+            // an operator cannot revoke an ID that does not describe this scope.
+            let grant = PermitGrantV1::scoped(
+                risk.clone(),
+                tool_id.clone(),
+                sandbox_root.clone(),
+                "operator".to_string(),
+            );
+            if grant.permit_id.as_str() != permit_id {
+                bail!(
+                    "permit revoke refused: permit id {permit_id} does not match scope {tool_id}/{risk}/{sandbox_root} ({})",
+                    grant.permit_id.as_str()
+                );
+            }
+            let revocation = aidens_permit_kit::PermitRevocationV1::for_grant(
+                &grant,
+                "operator",
+                format!("operator-revoked:{reason}"),
+                chrono::Utc::now(),
+            );
             let receipt = PermitUseReportV1::denied(
                 ArtifactId::new(permit_id),
                 tool_id,
-                parse_risk_class(&risk)?,
+                risk,
                 sandbox_root,
                 format!("permit-revoked:{reason}"),
             );
-            Ok(serde_json::to_string_pretty(&receipt)?)
+            // Keep the top-level PermitUseReportV1 shape (existing contract),
+            // and add the durable owner record under `revocation`.
+            let mut value = serde_json::to_value(&receipt)?;
+            if let serde_json::Value::Object(map) = &mut value {
+                map.insert("revocation".into(), serde_json::to_value(&revocation)?);
+            }
+            Ok(serde_json::to_string_pretty(&value)?)
         }
     }
 }
@@ -1086,7 +1317,183 @@ pub fn memory_command(command: MemoryCommand) -> Result<String> {
             }))?)
         }
         MemoryCommand::SeamFixture { out } => memory_seam_fixture_command(out),
+        MemoryCommand::Add {
+            root,
+            embedder,
+            ns,
+            config,
+            content,
+        } => {
+            let (root, ns) = memory_target(root, ns, config)?;
+            memory_durable_add_command(&root, embedder, &ns, &content)
+        }
+        MemoryCommand::Search {
+            root,
+            embedder,
+            ns,
+            config,
+            top_k,
+            query,
+        } => {
+            let (root, ns) = memory_target(root, ns, config)?;
+            memory_durable_search_command(&root, embedder, &ns, top_k, &query)
+        }
+        MemoryCommand::Supersede {
+            root,
+            embedder,
+            ns,
+            fact_id,
+            content,
+        } => memory_durable_supersede_command(&root, embedder, &ns, &fact_id, &content),
+        MemoryCommand::AsOf {
+            root,
+            embedder,
+            ns,
+            valid_at,
+            recorded_before,
+            query,
+        } => {
+            memory_durable_as_of_command(&root, embedder, &ns, &valid_at, &recorded_before, &query)
+        }
     }
+}
+
+fn memory_durable_as_of_command(
+    root: &str,
+    embedder: MemoryEmbedderArg,
+    ns: &str,
+    valid_at: &str,
+    recorded_before: &str,
+    query: &str,
+) -> Result<String> {
+    let store = aidens_memory_kit::durable::DurableMemoryStore::open(
+        Path::new(root),
+        durable_embedder(embedder),
+    )
+    .map_err(durable_error)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let out = runtime
+        .block_on(async { store.as_of(ns, query, valid_at, recorded_before).await })
+        .map_err(durable_error)?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "kind": "memory-as-of",
+        "namespace": ns,
+        "query": query,
+        "store_root": store.root().display().to_string(),
+        "embedder": store.embedder().label(),
+        "valid_at": out.valid_at,
+        "recorded_at_or_before": out.recorded_at_or_before,
+        "result_count": out.result_count,
+        "results": out.results,
+        "degraded": out.degraded,
+        "degradation": out.degradation,
+        "local_truth_store": false,
+    }))?)
+}
+
+fn durable_embedder(embedder: MemoryEmbedderArg) -> aidens_memory_kit::durable::EmbedderChoiceV1 {
+    match embedder {
+        MemoryEmbedderArg::Ollama => {
+            aidens_memory_kit::durable::EmbedderChoiceV1::ollama_nomic_default()
+        }
+        MemoryEmbedderArg::Mock => {
+            aidens_memory_kit::durable::EmbedderChoiceV1::MockDeterministicNotSemantic {
+                dimensions: 768,
+            }
+        }
+    }
+}
+
+/// Resolve the durable root and namespace from explicit flags or from the
+/// app config. Never guesses: with neither, it is a typed error.
+fn memory_target(
+    root: Option<String>,
+    ns: Option<String>,
+    config: Option<String>,
+) -> Result<(String, String)> {
+    match (root, ns, config) {
+        (Some(root), Some(ns), None) => Ok((root, ns)),
+        (None, None, Some(config)) => {
+            let target = aidens_app_kit::memory_target_for_config(&config)?;
+            Ok((target.store_root.display().to_string(), target.namespace))
+        }
+        _ => bail!("memory-target-ambiguous: give --root and --ns, or --config"),
+    }
+}
+
+fn durable_error(error: aidens_memory_kit::durable::DurableMemoryError) -> anyhow::Error {
+    anyhow!("{error}")
+}
+
+fn memory_durable_add_command(
+    root: &str,
+    embedder: MemoryEmbedderArg,
+    ns: &str,
+    content: &str,
+) -> Result<String> {
+    let store = aidens_memory_kit::durable::DurableMemoryStore::open(
+        Path::new(root),
+        durable_embedder(embedder),
+    )
+    .map_err(durable_error)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let fact_id = runtime
+        .block_on(async { store.add_fact(ns, content, Some("aidens-cli")).await })
+        .map_err(durable_error)?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "kind": "memory-add",
+        "fact_id": fact_id,
+        "namespace": ns,
+        "store_root": store.root().display().to_string(),
+        "embedder": store.embedder().label(),
+        "authority": "non-authoritative-add-fact",
+        "local_truth_store": false,
+    }))?)
+}
+
+fn memory_durable_search_command(
+    root: &str,
+    embedder: MemoryEmbedderArg,
+    ns: &str,
+    top_k: usize,
+    query: &str,
+) -> Result<String> {
+    let store = aidens_memory_kit::durable::DurableMemoryStore::open(
+        Path::new(root),
+        durable_embedder(embedder),
+    )
+    .map_err(durable_error)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let hits = runtime
+        .block_on(async { store.search(ns, query, top_k).await })
+        .map_err(durable_error)?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "kind": "memory-search",
+        "namespace": ns,
+        "query": query,
+        "store_root": store.root().display().to_string(),
+        "embedder": store.embedder().label(),
+        "hit_count": hits.len(),
+        "hits": hits,
+        "local_truth_store": false,
+    }))?)
+}
+
+fn memory_durable_supersede_command(
+    root: &str,
+    embedder: MemoryEmbedderArg,
+    ns: &str,
+    fact_id: &str,
+    content: &str,
+) -> Result<String> {
+    let store = aidens_memory_kit::durable::DurableMemoryStore::open(
+        Path::new(root),
+        durable_embedder(embedder),
+    )
+    .map_err(durable_error)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(async { store.supersede(ns, fact_id, content).await });
+    result.map_err(durable_error)
 }
 
 pub fn memory_seam_fixture_command(out: Option<String>) -> Result<String> {
@@ -1382,6 +1789,19 @@ pub fn coding_command(command: CodingCommand) -> Result<String> {
                 serde_json::json!({ "command": command }),
             )
         }
+        CodingCommand::PatchVerify {
+            sandbox_root,
+            patch_file,
+            execution,
+            container_image,
+            permit_json,
+        } => {
+            let permit = permit_policy_from_json(&permit_json)?;
+            let raw_patch = std::fs::read_to_string(&patch_file)
+                .with_context(|| format!("reading patch file {patch_file}"))?;
+            let verifier = patch_verifier_from_execution(&execution, &container_image)?;
+            invoke_patch_verify(&sandbox_root, permit, verifier, &raw_patch)
+        }
         CodingCommand::SandboxTruth { sandbox_root } => Ok(serde_json::to_string_pretty(
             &SandboxCapabilityTruthV1::coding_default(sandbox_root),
         )?),
@@ -1420,14 +1840,47 @@ pub fn agent_command(command: AgentCommand) -> Result<String> {
     match command {
         AgentCommand::Validate { spec } => agent_validate_command(&spec),
         AgentCommand::Doctor { spec } => agent_doctor_command(&spec),
-        AgentCommand::Run {
-            spec,
-            task,
-            out,
-            sandbox_root,
-            permit_json,
-            mock_response,
-        } => agent_run_command(&spec, &task, &out, sandbox_root, permit_json, mock_response),
+        AgentCommand::Run(args) => {
+            let AgentRunArgsV1 {
+                spec,
+                task,
+                out,
+                sandbox_root,
+                permit_json,
+                mock_response,
+                memory_store_root,
+                ollama_model,
+                ollama_base_url,
+                probe_receipt,
+                revocation_json,
+            } = *args;
+            let ollama = match (ollama_model, ollama_base_url) {
+                (Some(model), Some(base_url)) => Some(AgentOllamaRouteV1 {
+                    model,
+                    base_url,
+                    probe_receipt,
+                }),
+                _ => None,
+            };
+            let revocations = revocation_json
+                .as_deref()
+                .map(revocations_from_json)
+                .transpose()?
+                .unwrap_or_default();
+            agent_run_with_options(
+                &spec,
+                &task,
+                &out,
+                AgentRunOptionsV1 {
+                    sandbox_root,
+                    permit_json,
+                    mock_response,
+                    memory_store_root,
+                    ollama,
+                    revocations,
+                },
+            )
+        }
         AgentCommand::Inspect { run } => inspect_run_bundle_command(&run),
         AgentCommand::New { template, out } => agent_new_command(&template, &out),
     }
@@ -1549,6 +2002,41 @@ pub fn daemon_command(command: DaemonCommand) -> Result<String> {
             let daemon = daemon_controller(&root, &name, &owner)?;
             Ok(serde_json::to_string_pretty(&daemon.drain(reason)?)?)
         }
+        DaemonCommand::Tick {
+            root,
+            name,
+            owner,
+            ttl_seconds,
+            max_runs,
+            permit_json,
+            effect_log,
+        } => {
+            let daemon = daemon_controller(&root, &name, &owner)?;
+            let permits = match permit_json {
+                Some(input) => permit_policy_from_json(&input)?,
+                None => PermitPolicyV1::default(),
+            };
+            let mut budget = aidens_daemon_kit::WorkerBudgetV1 {
+                remaining_runs: max_runs,
+            };
+            let mut effect = |job: &aidens_contracts::JobV1| {
+                // Demo effect: one receipt line per job, appended to the log.
+                let line = format!("effect job={} risk={:?}\n", job.job_id.as_str(), job.risk);
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&effect_log)
+                    .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
+                {
+                    Ok(()) => aidens_daemon_kit::EffectResultV1::Succeeded,
+                    Err(error) => aidens_daemon_kit::EffectResultV1::Failed(format!(
+                        "effect-log-write-failed: {error}"
+                    )),
+                }
+            };
+            let tick = daemon.tick(owner, ttl_seconds, &permits, &mut budget, &mut effect)?;
+            Ok(serde_json::to_string_pretty(&format!("{tick:?}"))?)
+        }
     }
 }
 
@@ -1576,6 +2064,55 @@ fn invoke_coding_tool(
     let dispatcher = ToolDispatcher::new(registry).with_permit_policy(permit_policy);
     let runtime = tokio::runtime::Runtime::new()?;
     let output = runtime.block_on(async { dispatcher.invoke(tool_id, input).await })?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "output": output.output,
+        "tool_invocation_receipt": output.receipt,
+        "permit_use_receipt": output.permit_use_receipt,
+    }))?)
+}
+
+/// Map the operator's `--execution` choice to a verifier. Only `refuse` and
+/// `container` are accepted. There is no host option in the public CLI.
+fn patch_verifier_from_execution(
+    execution: &str,
+    container_image: &str,
+) -> Result<aidens_tool_kit::PatchVerifier> {
+    match execution {
+        "refuse" => Ok(aidens_tool_kit::PatchVerifier::refusing()),
+        "container" => Ok(aidens_tool_kit::PatchVerifier::container(
+            check_runner::BackendConfig {
+                mode: "sealed_local".into(),
+                execution_backend_preference: "container".into(),
+                container_runtime_preference: "podman".into(),
+                sealed_allow_host_backend: false,
+                rust_image: container_image.to_string(),
+                command_timeout_secs: 20,
+                memory_limit: "512m".into(),
+                cpu_limit: "1".into(),
+            },
+        )),
+        other => bail!("--execution must be 'refuse' or 'container', got '{other}'"),
+    }
+}
+
+fn invoke_patch_verify(
+    sandbox_root: &str,
+    permit_policy: PermitPolicyV1,
+    verifier: aidens_tool_kit::PatchVerifier,
+    raw_patch: &str,
+) -> Result<String> {
+    let mut registry = ToolRegistryV1::default();
+    registry.register_patch_verify(sandbox_root, verifier)?;
+    let dispatcher = ToolDispatcher::new(registry).with_permit_policy(permit_policy);
+    let runtime = tokio::runtime::Runtime::new()?;
+    let output = runtime.block_on(async {
+        dispatcher
+            .invoke(
+                "aidens:patch-verify:1",
+                serde_json::json!({ "raw_patch": raw_patch }),
+            )
+            .await
+    })?;
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "output": output.output,
         "tool_invocation_receipt": output.receipt,
@@ -1640,21 +2177,190 @@ fn looks_like_json(input: &str) -> bool {
         .is_some_and(|ch| matches!(ch, '{' | '['))
 }
 
+/// Shared entry point for the `aidens-cli` and `aidens` binaries.
+pub fn cli_main() -> Result<()> {
+    let cli = <Cli as clap::Parser>::parse();
+    println!("{}", run(cli)?);
+    Ok(())
+}
+
 pub fn list_capabilities() -> Result<String> {
     let cfg = AiDENsConfigV1::safe_default("aidens-cli");
     let report = doctor_report_for_config("safe default", &cfg);
     Ok(serde_json::to_string_pretty(&report)?)
 }
 
-pub fn run_once_command(config: Option<String>, prompt: Vec<String>) -> Result<String> {
+/// Everything `aidens run` can be given beyond the config file and prompt.
+/// One options struct so provider probe and permit/revocation/web seams
+/// share a single execution path instead of parallel entry points.
+#[derive(Default)]
+pub struct RunOnceOptions {
+    pub permit_json: Option<String>,
+    pub revocations: Option<Vec<aidens_permit_kit::PermitRevocationV1>>,
+    pub web_provider: Option<Arc<dyn WebSearchProvider>>,
+    pub probe_receipt: Option<String>,
+    /// Run-path memory grounding with the exact-text mock embedder.
+    pub memory_mock_embedder: bool,
+}
+
+/// `aidens run [--probe-receipt]` without permits.
+pub fn run_once_command(
+    config: Option<String>,
+    probe_receipt: Option<String>,
+    prompt: Vec<String>,
+) -> Result<String> {
+    run_once_with_options(
+        config,
+        prompt,
+        RunOnceOptions {
+            probe_receipt,
+            ..RunOnceOptions::default()
+        },
+    )
+}
+
+/// `aidens run [--permit-json]`: the permit is parsed with the same strict
+/// parser as `agent run` and handed to the runner's dispatcher.
+pub fn run_once_command_with_permit(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+) -> Result<String> {
+    run_once_with_web_provider(config, prompt, permit_json, None)
+}
+
+/// Full CLI surface of `aidens run`: permits, revocations and probe receipt.
+pub fn run_once_command_full(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+    revocation_json: Option<String>,
+    probe_receipt: Option<String>,
+) -> Result<String> {
+    let revocations = revocation_json
+        .as_deref()
+        .map(revocations_from_json)
+        .transpose()?
+        .unwrap_or_default();
+    run_once_with_options(
+        config,
+        prompt,
+        RunOnceOptions {
+            permit_json,
+            revocations: Some(revocations),
+            web_provider: None,
+            probe_receipt,
+            memory_mock_embedder: false,
+        },
+    )
+}
+
+/// `aidens run` with optional revocation records.
+pub fn run_once_command_with_revocations(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+    revocation_json: Option<String>,
+) -> Result<String> {
+    run_once_command_full(config, prompt, permit_json, revocation_json, None)
+}
+
+/// Parse an append-only revocation array with the strict parser.
+fn revocations_from_json(input: &str) -> Result<Vec<aidens_permit_kit::PermitRevocationV1>> {
+    let value = parse_strict_json(input).context("failed strict-parse revocation JSON")?;
+    serde_json::from_value(value)
+        .context("--revocation-json must be an array of PermitRevocationV1 records")
+}
+
+/// Testable core of `aidens run`. `web_provider` replaces the config- or
+/// environment-selected provider for the web tools; production callers pass
+/// `None`. Tests pass a mock transport here so no live provider is contacted.
+pub fn run_once_with_web_provider(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+    web_provider: Option<Arc<dyn WebSearchProvider>>,
+) -> Result<String> {
+    run_once_with_options(
+        config,
+        prompt,
+        RunOnceOptions {
+            permit_json,
+            web_provider,
+            ..RunOnceOptions::default()
+        },
+    )
+}
+
+/// Testable core with revocation records. See [`run_once_with_web_provider`].
+pub fn run_once_with_web_provider_and_revocations(
+    config: Option<String>,
+    prompt: Vec<String>,
+    permit_json: Option<String>,
+    revocations: Option<Vec<aidens_permit_kit::PermitRevocationV1>>,
+    web_provider: Option<Arc<dyn WebSearchProvider>>,
+) -> Result<String> {
+    run_once_with_options(
+        config,
+        prompt,
+        RunOnceOptions {
+            permit_json,
+            revocations,
+            web_provider,
+            probe_receipt: None,
+            memory_mock_embedder: false,
+        },
+    )
+}
+
+/// The single implementation behind every `aidens run` entry point.
+pub fn run_once_with_options(
+    config: Option<String>,
+    prompt: Vec<String>,
+    options: RunOnceOptions,
+) -> Result<String> {
     let prompt = prompt.join(" ");
     if prompt.trim().is_empty() {
         bail!("run requires a prompt")
     }
+    let RunOnceOptions {
+        permit_json,
+        revocations,
+        web_provider,
+        probe_receipt,
+        memory_mock_embedder,
+    } = options;
+    let mut permit_policy = permit_json
+        .as_deref()
+        .map(permit_policy_from_json)
+        .transpose()?
+        .unwrap_or_default();
+    for revocation in revocations.unwrap_or_default() {
+        permit_policy = permit_policy.with_revocation(revocation);
+    }
     let path = config.unwrap_or_else(|| "aidens.toml".into());
+    let probe = probe_receipt
+        .as_deref()
+        .map(|file| {
+            let raw = std::fs::read_to_string(file)
+                .with_context(|| format!("failed to read probe receipt {file}"))?;
+            serde_json::from_str::<aidens_provider_kit::NativeToolProbeReceiptV1>(&raw)
+                .with_context(|| format!("probe receipt {file} is not a NativeToolProbeReceiptV1"))
+        })
+        .transpose()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let output = runtime.block_on(async {
-        let app = AiDENsApp::from_config(path).build().await?;
+        let mut builder = AiDENsApp::from_config(path).permit_policy(permit_policy);
+        if let Some(receipt) = probe {
+            builder = builder.native_tool_probe(receipt);
+        }
+        if let Some(provider) = web_provider {
+            builder = builder.web_provider(provider);
+        }
+        if memory_mock_embedder {
+            builder = builder.memory_mock_embedder_not_semantic();
+        }
+        let app = builder.build().await?;
         app.run_once(prompt).await
     })?;
     Ok(output.text)
@@ -1957,8 +2663,11 @@ fn provider_spec_from_config(provider: &ProviderConfigV1) -> ProviderSpecV1 {
         api_key: provider.api_key.clone(),
         base_url: provider.base_url.clone(),
         mock_response: provider.mock_response.clone(),
+        native_tool_probe: None,
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod web_permit_run_tests;

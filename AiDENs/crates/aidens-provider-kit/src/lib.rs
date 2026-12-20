@@ -5,10 +5,14 @@ use aidens_contracts::{
     ProviderCertificationFixtureDraftV1, ProviderCertificationFixtureV1,
     ProviderReadinessReportDraftV1, ProviderReadinessReportV1, ProviderRouteKindV1,
     ProviderRouteReportDraftV2, ProviderRouteReportV1, ProviderRouteReportV2, ToolCallRequestV1,
-    ToolCallResultV1, ToolProviderSchemaV1,
+    ToolCallResultV1, ToolCallSourceV1, ToolProviderSchemaV1,
 };
 use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
+use llm_tool_runtime::{
+    McpSurfaceKind, ToolApprovalKind, ToolBackendKind, ToolDescriptor as WireToolDescriptor,
+    ToolExposureMode, ToolIdempotencyClass, ToolOutputMode, ToolSideEffectClass,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -124,6 +128,9 @@ pub struct ProviderSpecV1 {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub mock_response: Option<String>,
+    /// Probe receipt that gates native tool calling for the configured model.
+    /// Absent or non-matching means parser-fallback (the default).
+    pub native_tool_probe: Option<NativeToolProbeReceiptV1>,
 }
 
 impl ProviderSpecV1 {
@@ -144,6 +151,134 @@ pub trait AiDENsProvider: Send + Sync {
         &self,
         request: AiDENsCompletionRequestV1,
     ) -> anyhow::Result<AiDENsCompletionResponseV1>;
+}
+
+/// Tool id used by the native tool-calling probe. It is never exposed to a
+/// real turn; it exists only so a probe can prove the model emits native
+/// `message.tool_calls` for a rendered schema.
+pub const NATIVE_PROBE_TOOL_ID: &str = "aidens:native-probe:1";
+
+/// Receipt produced by [`OllamaProvider::probe_native_tool_calling`]. Native
+/// tool calling is enabled for a model only when a passing receipt for that
+/// exact model is carried in [`ProviderSpecV1::native_tool_probe`]. The
+/// receipt is evidence; an operator-set boolean is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeToolProbeReceiptV1 {
+    pub provider_kind: String,
+    pub model: String,
+    pub probe_tool_id: String,
+    pub native_tool_calling: bool,
+    pub observed_tool_name: Option<String>,
+    pub reason_codes: Vec<String>,
+}
+
+/// Ollama function names cannot carry the `:` separators of AiDENs tool ids,
+/// so the wire name replaces them. The mapping is reversed against the exposed
+/// schema list; an unexposed wire name keeps its raw name and the runner then
+/// blocks it with the existing `tool-not-exposed-this-turn` receipt.
+fn ollama_wire_name(tool_id: &str) -> String {
+    tool_id.replace(':', "_")
+}
+
+fn render_ollama_tools(schemas: &[ToolProviderSchemaV1]) -> anyhow::Result<Vec<serde_json::Value>> {
+    schemas
+        .iter()
+        .map(|schema| {
+            // `render_ollama_tool` reads only name, description and input_schema.
+            // The remaining descriptor metadata is inert for this render, so it
+            // is set to the most conservative values rather than asserted.
+            let descriptor = WireToolDescriptor {
+                name: ollama_wire_name(&schema.tool_id),
+                version: "1".into(),
+                description: Some(schema.description.clone()),
+                backend_kind: ToolBackendKind::LocalFunction,
+                input_schema: schema.input_schema.clone(),
+                output_mode: ToolOutputMode::StructuredJson,
+                read_only: false,
+                side_effect_class: ToolSideEffectClass::Admin,
+                idempotency_class: ToolIdempotencyClass::NonIdempotent,
+                approval_kind: ToolApprovalKind::PolicyRequired,
+                timeout_ms: 30_000,
+                concurrency_key: None,
+                cache_ttl_ms: None,
+                exposure_mode: ToolExposureMode::Auto,
+                mcp_surface_kind: McpSurfaceKind::Tool,
+                exposure_policy: Default::default(),
+                receipt_persistence: Default::default(),
+                output_size_limit_bytes: None,
+                provider_payload: None,
+            };
+            canonical_stack::render_ollama_tool_schema(&descriptor).map_err(|error| {
+                anyhow!("ollama provider unavailable: tool schema render failed: {error}")
+            })
+        })
+        .collect()
+}
+
+/// Parses `message.tool_calls`. A malformed entry is a typed error: it is never
+/// silently dropped (no `filter_map`), so the runner can receipt the failure.
+fn parse_native_tool_calls(
+    message: &serde_json::Value,
+    schemas: &[ToolProviderSchemaV1],
+) -> anyhow::Result<Vec<ToolCallRequestV1>> {
+    let raw = match message.get("tool_calls") {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(raw) => raw,
+    };
+    let entries = raw.as_array().ok_or_else(|| {
+        anyhow!("ollama provider unavailable: malformed tool_calls: not an array")
+    })?;
+    let mut calls = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let function = entry.get("function").ok_or_else(|| {
+            anyhow!("ollama provider unavailable: malformed tool_calls[{index}]: missing function")
+        })?;
+        let name = function
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!("ollama provider unavailable: malformed tool_calls[{index}]: missing function name")
+            })?;
+        let input = match function.get("arguments") {
+            Some(value @ serde_json::Value::Object(_)) => value.clone(),
+            Some(serde_json::Value::String(text)) => serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .filter(serde_json::Value::is_object)
+                .ok_or_else(|| {
+                    anyhow!("ollama provider unavailable: malformed tool_calls[{index}]: arguments are not a JSON object")
+                })?,
+            _ => bail!(
+                "ollama provider unavailable: malformed tool_calls[{index}]: arguments are missing or not an object"
+            ),
+        };
+        let tool_id = schemas
+            .iter()
+            .find(|schema| ollama_wire_name(&schema.tool_id) == name)
+            .map(|schema| schema.tool_id.clone())
+            .unwrap_or_else(|| name.to_string());
+        calls.push(ToolCallRequestV1::new(
+            ToolCallSourceV1::NativeProvider,
+            tool_id,
+            input,
+            Some(entry.to_string()),
+            vec!["ollama-native-tool-call".into()],
+        ));
+    }
+    Ok(calls)
+}
+
+/// True only for a passing probe receipt that names this exact configured model.
+fn ollama_native_probe_passes(spec: &ProviderSpecV1) -> bool {
+    match (spec.native_tool_probe.as_ref(), spec.model.as_deref()) {
+        (Some(probe), Some(model)) => {
+            normalized_provider_kind(&probe.provider_kind) == "ollama"
+                && probe.model == model
+                && probe.probe_tool_id == NATIVE_PROBE_TOOL_ID
+                && probe.native_tool_calling
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -286,6 +421,7 @@ pub struct OllamaProvider {
     base_url: String,
     model: String,
     client: reqwest::Client,
+    native_tool_calling: bool,
 }
 
 impl OllamaProvider {
@@ -307,6 +443,88 @@ impl OllamaProvider {
             base_url,
             model,
             client,
+            native_tool_calling: false,
+        })
+    }
+
+    /// Enables native `tools` / `message.tool_calls`. Callers must only pass
+    /// `true` from a passing probe receipt for this model.
+    pub fn with_native_tool_calling(mut self, enabled: bool) -> Self {
+        self.native_tool_calling = enabled;
+        self
+    }
+
+    async fn post_chat(&self, body: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/api/chat", self.base_url);
+        let response = self
+            .client
+            .post(url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| anyhow!("ollama provider unavailable: {error}"))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            bail!("ollama provider unavailable: returned {status}: {body}")
+        }
+
+        response
+            .json::<serde_json::Value>()
+            .await
+            .context("ollama provider unavailable: response JSON parse failed")
+    }
+
+    /// Sends one turn with a probe tool and confirms the model emits an exact
+    /// native `message.tool_calls` entry. A transport or malformed-response error
+    /// is returned as `Err` (no verdict). A clean response that makes no call is
+    /// a receipted negative (`native_tool_calling: false`).
+    pub async fn probe_native_tool_calling(&self) -> anyhow::Result<NativeToolProbeReceiptV1> {
+        let probe_schema = ToolProviderSchemaV1 {
+            tool_id: NATIVE_PROBE_TOOL_ID.into(),
+            name: "native-probe".into(),
+            description: "Echo the probe token. Call this tool exactly once.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"token": {"type": "string"}},
+                "required": ["token"]
+            }),
+            output_schema: serde_json::json!({"type": "object"}),
+            parser_fallback_hint: String::new(),
+        };
+        let body = serde_json::json!({
+            "model": self.model,
+            "messages": [{
+                "role": "user",
+                "content": "Call the native-probe tool exactly once with token \"probe\"."
+            }],
+            "tools": render_ollama_tools(std::slice::from_ref(&probe_schema))?,
+            "stream": false,
+        });
+        let json = self.post_chat(&body).await?;
+        let message = &json["message"];
+        let observed_tool_name = message
+            .get("tool_calls")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|calls| calls.first())
+            .and_then(|call| call["function"]["name"].as_str())
+            .map(str::to_string);
+        let calls = parse_native_tool_calls(message, std::slice::from_ref(&probe_schema))?;
+        let (native_tool_calling, reason_codes) = match calls.as_slice() {
+            [call] if call.tool_id == NATIVE_PROBE_TOOL_ID => {
+                (true, vec!["native-tool-probe-exact-call".to_string()])
+            }
+            [] => (false, vec!["native-tool-probe-no-tool-call".to_string()]),
+            _ => (false, vec!["native-tool-probe-unexpected-call".to_string()]),
+        };
+        Ok(NativeToolProbeReceiptV1 {
+            provider_kind: "ollama".into(),
+            model: self.model.clone(),
+            probe_tool_id: NATIVE_PROBE_TOOL_ID.into(),
+            native_tool_calling,
+            observed_tool_name,
+            reason_codes,
         })
     }
 }
@@ -324,7 +542,7 @@ impl AiDENsProvider for OllamaProvider {
     fn capabilities(&self) -> ProviderCapabilitiesV1 {
         ProviderCapabilitiesV1 {
             chat_completion: true,
-            native_tool_calling: false,
+            native_tool_calling: self.native_tool_calling,
             streaming: false,
             structured_output: false,
         }
@@ -348,36 +566,30 @@ impl AiDENsProvider for OllamaProvider {
         if let Some(temp) = request.temperature {
             options["temperature"] = serde_json::json!(temp);
         }
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.model,
             "messages": messages,
             "stream": false,
             "options": options,
         });
-        let url = format!("{}/api/chat", self.base_url);
-        let response = self
-            .client
-            .post(url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| anyhow!("ollama provider unavailable: {error}"))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            bail!("ollama provider unavailable: returned {status}: {body}")
+        // Tools are sent only when native calling is enabled. Otherwise the
+        // parser-fallback route receives the schema text, not a `tools` array.
+        if self.native_tool_calling && !request.provider_tool_schemas.is_empty() {
+            body["tools"] = serde_json::json!(render_ollama_tools(&request.provider_tool_schemas)?);
         }
-
-        let json = response
-            .json::<serde_json::Value>()
-            .await
-            .context("ollama provider unavailable: response JSON parse failed")?;
-        let text = json["message"]["content"]
-            .as_str()
-            .ok_or_else(|| anyhow!("ollama provider unavailable: missing message.content"))?
-            .to_string();
-        if text.is_empty() {
+        let json = self.post_chat(&body).await?;
+        let message = &json["message"];
+        let tool_calls = if self.native_tool_calling {
+            parse_native_tool_calls(message, &request.provider_tool_schemas)?
+        } else {
+            Vec::new()
+        };
+        let text = match message["content"].as_str() {
+            Some(text) => text.to_string(),
+            None if !tool_calls.is_empty() => String::new(),
+            None => bail!("ollama provider unavailable: missing message.content"),
+        };
+        if text.is_empty() && tool_calls.is_empty() {
             bail!("ollama provider unavailable: empty message.content")
         }
 
@@ -385,7 +597,7 @@ impl AiDENsProvider for OllamaProvider {
             text,
             provider_kind: self.provider_kind().into(),
             model: Some(self.model.clone()),
-            tool_calls: Vec::new(),
+            tool_calls,
             prompt_eval_count: json["prompt_eval_count"].as_u64(),
             eval_count: json["eval_count"].as_u64(),
         })
@@ -402,9 +614,19 @@ fn render_mock_response_template(template: &str, request: &AiDENsCompletionReque
         .and_then(|output| output.get("content"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
+    // The newest user message, exactly as the provider received it. Lets a
+    // fixture show what reached the model (prompt plus any grounding).
+    let last_user_message = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.as_str())
+        .unwrap_or_default();
     template
         .replace("{{last_tool_output_text}}", &last_tool_output_text)
         .replace("{{last_tool_content}}", last_tool_content)
+        .replace("{{last_user_message}}", last_user_message)
         .to_string()
 }
 
@@ -460,12 +682,22 @@ pub fn build_provider(spec: ProviderSpecV1) -> anyhow::Result<Arc<dyn AiDENsProv
             spec.mock_response.unwrap_or_default(),
             spec.model,
         )?),
-        "ollama" => Arc::new(OllamaProvider::new(
-            spec.base_url
-                .unwrap_or_else(|| "http://localhost:11434".into()),
-            spec.model
-                .ok_or_else(|| anyhow!("ollama provider unavailable: model is not configured"))?,
-        )?),
+        "ollama" => {
+            let mut provider = OllamaProvider::new(
+                spec.base_url
+                    .clone()
+                    .unwrap_or_else(|| "http://localhost:11434".into()),
+                spec.model.clone().ok_or_else(|| {
+                    anyhow!("ollama provider unavailable: model is not configured")
+                })?,
+            )?;
+            // Native tool calling is enabled only by a passing probe receipt for
+            // this exact model. Absent a receipt the provider stays parser-fallback.
+            if ollama_native_probe_passes(&spec) {
+                provider = provider.with_native_tool_calling(true);
+            }
+            Arc::new(provider)
+        }
         other => Arc::new(UnavailableProvider::new(
             other,
             spec.model,
@@ -879,25 +1111,36 @@ pub fn provider_readiness_receipt_for_spec(spec: &ProviderSpecV1) -> ProviderRea
             .model
             .as_deref()
             .is_some_and(|model| !model.trim().is_empty());
+        let native_ready = model_configured && ollama_native_probe_passes(spec);
         return ProviderReadinessReportV1::new(ProviderReadinessReportDraftV1 {
             provider_kind: normalized,
             model: spec.model.clone(),
             configured: model_configured,
             executable: model_configured,
-            native_tool_loop_executable: false,
+            native_tool_loop_executable: native_ready,
             route_label: if model_configured {
-                ProviderRouteKindV1::OllamaChat.to_string()
+                if native_ready {
+                    ProviderRouteKindV1::NativeOllama.to_string()
+                } else {
+                    ProviderRouteKindV1::OllamaChat.to_string()
+                }
             } else {
                 ProviderRouteKindV1::Unavailable.to_string()
             },
-            reason_codes: if model_configured {
+            reason_codes: if !model_configured {
+                vec!["ollama-model-missing".into()]
+            } else if native_ready {
+                vec![
+                    "ollama-chat-boundary-configured".into(),
+                    "ollama-local-service-required".into(),
+                    "ollama-native-tool-probe-passed".into(),
+                ]
+            } else {
                 vec![
                     "ollama-chat-boundary-configured".into(),
                     "ollama-local-service-required".into(),
                     "ollama-native-tool-loop-unimplemented".into(),
                 ]
-            } else {
-                vec!["ollama-model-missing".into()]
             },
         });
     }
@@ -989,6 +1232,7 @@ pub fn route_receipt_v2_for_spec(spec: &ProviderSpecV1) -> ProviderRouteReportV2
     } else {
         match normalized.as_str() {
             "mock" => ProviderRouteKindV1::Mock,
+            "ollama" if readiness.native_tool_loop_executable => ProviderRouteKindV1::NativeOllama,
             "ollama" => ProviderRouteKindV1::OllamaChat,
             _ if readiness.native_tool_loop_executable => resolve_provider_route(
                 &normalized,
@@ -1304,7 +1548,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept_within(&listener, std::time::Duration::from_secs(10));
             let mut request = [0_u8; 4096];
             let bytes = stream.read(&mut request).unwrap();
             let request = String::from_utf8_lossy(&request[..bytes]);
@@ -1610,5 +1854,312 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.text, "configured");
+    }
+
+    // ---- native Ollama tool calling (RED-first witnesses) ----
+
+    fn test_canary() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("CANARY-{:x}-{:x}", nanos, std::process::id())
+    }
+
+    fn repo_read_schema() -> ToolProviderSchemaV1 {
+        ToolProviderSchemaV1 {
+            tool_id: "aidens:repo-read:1".into(),
+            name: "repo-read".into(),
+            description: "Read a repository file by relative path".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }),
+            output_schema: serde_json::json!({"type": "object"}),
+            parser_fallback_hint: "Call aidens:repo-read:1 with {\"path\":\"relative/file\"}."
+                .into(),
+        }
+    }
+
+    /// Accepts one connection or fails with a clear message after `within`. A blocking
+    /// `accept()` turns a mutated/unreached path into a hang rather than a failure.
+    fn accept_within(
+        listener: &std::net::TcpListener,
+        within: std::time::Duration,
+    ) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "fixture received no HTTP request within {within:?}: the provider never reached the wire"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("fixture accept failed: {error}"),
+            }
+        }
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).unwrap();
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if let Some(header_end) = find_subslice(&buf, b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= header_end + 4 + length {
+                    break;
+                }
+            }
+        }
+        buf
+    }
+
+    /// Serves one canned `/api/chat` response per entry and records each parsed
+    /// request body in arrival order. The recorded bodies are the wire truth.
+    fn spawn_ollama_fixture(
+        responses: Vec<String>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        let handle = std::thread::spawn(move || {
+            for body in responses {
+                let mut stream = accept_within(&listener, std::time::Duration::from_secs(10));
+                let raw = read_http_request(&mut stream);
+                let split = find_subslice(&raw, b"\r\n\r\n").unwrap() + 4;
+                let json: serde_json::Value = serde_json::from_slice(&raw[split..]).unwrap();
+                sink.lock().unwrap().push(json);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        (base_url, recorded, handle)
+    }
+
+    #[tokio::test]
+    async fn ollama_native_tool_canary_round_trip() {
+        let canary = test_canary();
+        let turn1 = serde_json::json!({
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "function": {
+                        "name": "aidens_repo-read_1",
+                        "arguments": {"path": "README.md"}
+                    }
+                }]
+            },
+            "prompt_eval_count": 4,
+            "eval_count": 2
+        })
+        .to_string();
+        let turn2 =
+            serde_json::json!({"message": {"role": "assistant", "content": "done"}}).to_string();
+        let (base_url, bodies, server) = spawn_ollama_fixture(vec![turn1, turn2]);
+
+        let provider = OllamaProvider::new(base_url, "qwen3.5:2b")
+            .unwrap()
+            .with_native_tool_calling(true);
+        assert!(provider.capabilities().native_tool_calling);
+
+        let mut first = AiDENsCompletionRequestV1::single_user("read README.md");
+        first.provider_tool_schemas = vec![repo_read_schema()];
+        let response1 = provider.complete(first).await.unwrap();
+
+        assert_eq!(response1.tool_calls.len(), 1);
+        assert_eq!(response1.tool_calls[0].tool_id, "aidens:repo-read:1");
+        assert_eq!(
+            response1.tool_calls[0].source,
+            aidens_contracts::ToolCallSourceV1::NativeProvider
+        );
+        assert_eq!(
+            response1.tool_calls[0].input,
+            serde_json::json!({"path": "README.md"})
+        );
+
+        let mut second = AiDENsCompletionRequestV1::single_user("read README.md");
+        second.provider_tool_schemas = vec![repo_read_schema()];
+        second.messages.push(AiDENsChatMessageV1 {
+            role: "tool".into(),
+            content: format!("{{\"content\":\"{canary}\"}}"),
+        });
+        provider.complete(second).await.unwrap();
+        server.join().unwrap();
+
+        let recorded = bodies.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let tools = recorded[0]["tools"].as_array().expect("turn1 sends tools");
+        assert_eq!(tools[0]["function"]["name"], "aidens_repo-read_1");
+        assert!(!recorded[0].to_string().contains(&canary));
+        let tool_message = recorded[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .expect("turn2 carries a tool-role message");
+        assert!(tool_message["content"].as_str().unwrap().contains(&canary));
+        assert!(recorded[1]["tools"].as_array().is_some());
+    }
+
+    #[tokio::test]
+    async fn ollama_native_tool_canary_absent_without_exposed_tools() {
+        let canary = test_canary();
+        let (base_url, bodies, server) = spawn_ollama_fixture(vec![serde_json::json!({
+            "message": {"role": "assistant", "content": "no tools here"}
+        })
+        .to_string()]);
+        let provider = OllamaProvider::new(base_url, "qwen3.5:2b")
+            .unwrap()
+            .with_native_tool_calling(true);
+        let response = provider
+            .complete(AiDENsCompletionRequestV1::single_user("hello"))
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(response.text, "no tools here");
+        let recorded = bodies.lock().unwrap();
+        assert!(recorded[0].get("tools").is_none());
+        assert!(!recorded[0].to_string().contains(&canary));
+    }
+
+    #[tokio::test]
+    async fn ollama_native_tool_calls_reject_malformed_entries_typed() {
+        let (base_url, _bodies, server) = spawn_ollama_fixture(vec![serde_json::json!({
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"arguments": {"path": "x"}}}]
+            }
+        })
+        .to_string()]);
+        let provider = OllamaProvider::new(base_url, "qwen3.5:2b")
+            .unwrap()
+            .with_native_tool_calling(true);
+        let mut request = AiDENsCompletionRequestV1::single_user("hello");
+        request.provider_tool_schemas = vec![repo_read_schema()];
+        let error = provider.complete(request).await.unwrap_err();
+        server.join().unwrap();
+
+        assert!(
+            error.to_string().contains("malformed tool_calls"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn ollama_native_tool_calling_is_off_by_default() {
+        let provider = OllamaProvider::new("http://127.0.0.1:9", "qwen3.5:2b").unwrap();
+        assert!(!provider.capabilities().native_tool_calling);
+    }
+
+    #[tokio::test]
+    async fn ollama_native_probe_passes_only_on_exact_tool_call() {
+        let probe_call = serde_json::json!({
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {
+                    "name": "aidens_native-probe_1",
+                    "arguments": {"token": "probe"}
+                }}]
+            }
+        })
+        .to_string();
+        let (base_url, bodies, server) = spawn_ollama_fixture(vec![probe_call]);
+        let provider = OllamaProvider::new(base_url, "qwen3.5:2b").unwrap();
+        let receipt = provider.probe_native_tool_calling().await.unwrap();
+        server.join().unwrap();
+        assert!(receipt.native_tool_calling);
+        assert_eq!(receipt.model, "qwen3.5:2b");
+        assert_eq!(receipt.provider_kind, "ollama");
+        assert_eq!(
+            receipt.observed_tool_name.as_deref(),
+            Some("aidens_native-probe_1")
+        );
+        assert!(bodies.lock().unwrap()[0]["tools"].as_array().is_some());
+
+        let (base_url, _bodies, server) = spawn_ollama_fixture(vec![serde_json::json!({
+            "message": {"role": "assistant", "content": "I cannot call tools"}
+        })
+        .to_string()]);
+        let provider = OllamaProvider::new(base_url, "qwen3:0.6b").unwrap();
+        let receipt = provider.probe_native_tool_calling().await.unwrap();
+        server.join().unwrap();
+        assert!(!receipt.native_tool_calling);
+        assert!(receipt
+            .reason_codes
+            .contains(&"native-tool-probe-no-tool-call".into()));
+    }
+
+    #[tokio::test]
+    async fn ollama_probe_receipt_gates_native_flag_for_configured_model_only() {
+        let passing = NativeToolProbeReceiptV1 {
+            provider_kind: "ollama".into(),
+            model: "qwen3.5:2b".into(),
+            probe_tool_id: "aidens:native-probe:1".into(),
+            native_tool_calling: true,
+            observed_tool_name: Some("aidens_native-probe_1".into()),
+            reason_codes: vec!["native-tool-probe-exact-call".into()],
+        };
+        let mut matching = ProviderSpecV1::new("ollama");
+        matching.model = Some("qwen3.5:2b".into());
+        matching.base_url = Some("http://127.0.0.1:9".into());
+        matching.native_tool_probe = Some(passing.clone());
+        let provider = build_provider(matching).unwrap();
+        assert!(provider.capabilities().native_tool_calling);
+        assert_eq!(
+            route_receipt_v2_for_spec(&{
+                let mut spec = ProviderSpecV1::new("ollama");
+                spec.model = Some("qwen3.5:2b".into());
+                spec.base_url = Some("http://127.0.0.1:9".into());
+                spec.native_tool_probe = Some(passing.clone());
+                spec
+            })
+            .route,
+            ProviderRouteKindV1::NativeOllama
+        );
+
+        let mut other_model = ProviderSpecV1::new("ollama");
+        other_model.model = Some("qwen3:0.6b".into());
+        other_model.base_url = Some("http://127.0.0.1:9".into());
+        other_model.native_tool_probe = Some(passing);
+        let provider = build_provider(other_model).unwrap();
+        assert!(!provider.capabilities().native_tool_calling);
     }
 }

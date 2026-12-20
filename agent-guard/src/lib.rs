@@ -1,11 +1,17 @@
-//! AgentGuard - Linux control plane for AI agent security.
+//! AgentGuard — policy decision types and a workspace policy evaluation plane.
 //!
-//! This crate provides security mechanisms for AI agents running on Linux.
-//! It supports BPF LSM, cgroup v2, Landlock, seccomp, and eBPF.
+//! The crate provides typed subjects, actions and decisions plus the concrete
+//! [`WorkspacePolicyControlPlane`] policy evaluation plane (path confinement in an admitted
+//! workspace root, allowlisted binaries, loopback-network gate, sensitive-path denial).
 //!
-//! # Linux Only
+//! It is **not an operating-system sandbox**. No Landlock, seccomp, cgroup v2, BPF LSM or eBPF
+//! enforcement is installed, and issued [`SecurityDecision`] records carry an empty `mechanisms`
+//! list. Decisions are one-shot authorization records bound to the issued subject/action and
+//! expire after a short TTL.
 //!
-//! This crate is only available on Linux. It will not compile on other systems.
+//! # Linux only
+//!
+//! Workspace-policy initialization requires Linux and an existing workspace directory.
 //!
 //! # Example
 //!
@@ -63,15 +69,13 @@ impl AgentGuard {
         }
     }
 
-    /// Initialize the security control plane.
+    /// Mark the guard ready for policy evaluation.
     ///
-    /// On Linux, this sets up the security mechanisms.
-    /// On other platforms, this returns an error.
+    /// This installs no kernel security mechanism; it only flips the readiness flag. On
+    /// non-Linux platforms it returns an error.
     pub fn initialize(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
-            // Linux-specific initialization would go here
-            // For now, mark as initialized
             self.initialized.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -179,8 +183,17 @@ mod tests {
         let mut guard = AgentGuard::new();
         guard.initialize().unwrap();
 
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace_root = std::env::temp_dir().join(format!(
+            "agent-guard-lib-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&workspace_root).unwrap();
         let policy = WorkspaceGuardPolicy::bounded_coding(
-            "/workspace/project",
+            workspace_root.clone(),
             vec!["/usr/bin/cargo".to_string()],
         );
         let mut plane = WorkspacePolicyControlPlane::new(policy);
@@ -240,6 +253,7 @@ mod tests {
             .enforce_with(&mut plane, &subject, &bash_exec)
             .is_err());
         assert_eq!(plane.audit_log().len(), 5);
+        std::fs::remove_dir_all(&workspace_root).ok();
     }
 
     #[test]

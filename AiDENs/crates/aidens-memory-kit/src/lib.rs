@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
 
+pub mod durable;
+
 pub mod canonical_stack {
     pub use forge_memory_bridge::{
         transform_envelope_v3, BridgeError, ProjectionImportBatchV3,

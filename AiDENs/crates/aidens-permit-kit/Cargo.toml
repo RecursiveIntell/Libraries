@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 aidens-contracts = { path = "../aidens-contracts" }
+chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

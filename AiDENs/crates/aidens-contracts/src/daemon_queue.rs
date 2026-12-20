@@ -14,6 +14,10 @@ pub enum JobStateV1 {
     Retrying,
     Cancelled,
     Poisoned,
+    /// Quarantine: an effect started under a lease that expired without a
+    /// recorded outcome. The effect may or may not have happened. Never
+    /// re-leased; only an operator action (cancel) leaves this state.
+    OutcomeUnknown,
 }
 
 impl JobStateV1 {
@@ -35,6 +39,14 @@ pub enum QueueHopKindV1 {
     SafeModeBlocked,
     Drained,
     Poisoned,
+    /// The effect for the leased attempt was marked started (before execution).
+    EffectStarted,
+    /// The effect for the leased attempt recorded a success outcome.
+    EffectSucceeded,
+    /// The effect for the leased attempt recorded a failure outcome.
+    EffectFailed,
+    /// A started effect's lease expired with no outcome: quarantined.
+    OutcomeUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -59,8 +71,17 @@ pub struct JobV1 {
     pub payload: serde_json::Value,
     pub payload_digest: String,
     pub risk: CanonicalToolSideEffectClass,
+    /// Exact scope required to authorize a queued side effect. Empty defaults
+    /// preserve decoding of older records but never match a scoped permit.
+    #[serde(default)]
+    pub tool_id: String,
+    #[serde(default)]
+    pub sandbox_root: String,
     pub state: JobStateV1,
     pub lease_id: Option<ArtifactId>,
+    /// Number of leases granted for this job. Used for the attempt cap.
+    #[serde(default)]
+    pub attempt_count: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reason_codes: Vec<String>,
     pub created_at: DateTime<Utc>,
@@ -102,13 +123,41 @@ impl JobV1 {
             payload,
             payload_digest,
             risk,
+            tool_id: String::new(),
+            sandbox_root: String::new(),
             state: JobStateV1::Queued,
             lease_id: None,
+            attempt_count: 0,
             reason_codes: Vec::new(),
             created_at: now,
             updated_at: now,
             cancelled_at: None,
         }
+    }
+
+    /// Set the exact tool and sandbox scope a worker must match before an
+    /// unattended side effect can be admitted.
+    pub fn with_effect_scope(
+        mut self,
+        tool_id: impl Into<String>,
+        sandbox_root: impl Into<String>,
+    ) -> Self {
+        self.tool_id = tool_id.into();
+        self.sandbox_root = sandbox_root.into();
+        let identity_material = format!(
+            "{}|{}|{}|{}|{}",
+            self.namespace_id.as_str(),
+            self.idempotency_key,
+            self.payload_digest,
+            self.tool_id,
+            self.sandbox_root
+        );
+        self.job_id = local_artifact_id_from_stack_digest("job", &identity_material);
+        self.attempt_family_id = local_artifact_id_from_stack_digest(
+            "attempt-family",
+            &format!("job-attempt-family|{identity_material}"),
+        );
+        self
     }
 
     pub fn with_state(

@@ -36,9 +36,18 @@ endpoints, free with an hourly cap per IP address. A free key raises that to
 `KEENABLE_API_KEY` environment variable, never in `aidens.toml`. The key goes
 only into the `X-API-Key` request header; it is redacted from debug output and
 never written to tool output or receipts. Web results are leads to read, not
-verified citations. The CLI `run` command does not load permits yet, so web
-calls there stop at the approval request; apps that pass a `PermitPolicyV1`
-with a scoped grant can run them.
+verified citations. `aidens run --permit-json <grant>` loads scoped grants
+(the same JSON as `agent run --permit-json`) and hands them to the runner's
+dispatcher. Without a grant for the provider endpoint, web calls stop at the
+approval request. This is covered by tests with a mock transport, not by a
+live network check. A grant is reusable within its declared
+scope until it expires or is revoked; it is not single-use. Grants from
+`permit approve` expire after 15 minutes by default. `permit revoke` produces
+an append-only revocation record; pass the record to `aidens run
+--revocation-json` and a revoked grant is refused even inside its expiry.
+Fetched page text is wrapped in an explicit untrusted-data marker. The marker
+labels the text for the model; it is not a guarantee against prompt injection. `agent run` stays safe-coding only: it does not
+register web tools, so its `--permit-json` applies to write and shell tools.
 
 Keenable is the default provider, not a fixed part of the tools. Both tools
 call a `WebSearchProvider` trait (`aidens-tool-kit/src/web_provider.rs`):

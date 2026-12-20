@@ -1,4 +1,5 @@
 use super::*;
+use aidens_contracts::AgentProviderModeV1;
 
 pub fn agent_validate_command(spec: &str) -> Result<String> {
     let (spec_path, spec_value, agent_spec) = load_agent_spec_file(spec)?;
@@ -155,6 +156,29 @@ pub fn agent_new_command(template: &str, out: &str) -> Result<String> {
     ))
 }
 
+/// Explicit local Ollama route for `agent run`. Both the model and
+/// the base URL are required: nothing is guessed or defaulted. The optional
+/// probe receipt gates native tool calling for that exact model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentOllamaRouteV1 {
+    pub model: String,
+    pub base_url: String,
+    pub probe_receipt: Option<String>,
+}
+
+/// Everything `agent run` takes. One entry point serves the CLI and the
+/// desktop app, so there is no desktop-only route.
+#[derive(Debug, Clone, Default)]
+pub struct AgentRunOptionsV1 {
+    pub sandbox_root: Option<String>,
+    pub permit_json: Option<String>,
+    pub mock_response: Option<String>,
+    pub memory_store_root: Option<String>,
+    pub ollama: Option<AgentOllamaRouteV1>,
+    /// Append-only revocation records, checked by the permit owner on every use.
+    pub revocations: Vec<aidens_permit_kit::PermitRevocationV1>,
+}
+
 pub fn agent_run_command(
     spec: &str,
     task: &str,
@@ -162,7 +186,43 @@ pub fn agent_run_command(
     sandbox_root: Option<String>,
     permit_json: Option<String>,
     mock_response: Option<String>,
+    memory_store_root: Option<String>,
 ) -> Result<String> {
+    agent_run_with_options(
+        spec,
+        task,
+        out,
+        AgentRunOptionsV1 {
+            sandbox_root,
+            permit_json,
+            mock_response,
+            memory_store_root,
+            ..AgentRunOptionsV1::default()
+        },
+    )
+}
+
+fn load_probe_receipt(path: &str) -> Result<aidens_provider_kit::NativeToolProbeReceiptV1> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read probe receipt {path}"))?;
+    serde_json::from_str(&raw)
+        .with_context(|| format!("probe receipt {path} is not a NativeToolProbeReceiptV1"))
+}
+
+pub fn agent_run_with_options(
+    spec: &str,
+    task: &str,
+    out: &str,
+    options: AgentRunOptionsV1,
+) -> Result<String> {
+    let AgentRunOptionsV1 {
+        sandbox_root,
+        permit_json,
+        mock_response,
+        memory_store_root,
+        ollama,
+        revocations,
+    } = options;
     let started_at = Utc::now();
     let (spec_path, spec_value, agent_spec) = load_agent_spec_file(spec)?;
     if let Err(reason_codes) = agent_spec.validate() {
@@ -190,11 +250,48 @@ pub fn agent_run_command(
         .with_context(|| "agent run sandbox_root must exist; pass --sandbox-root or create a sandbox directory next to the spec")?;
     let receipt_root = out_dir.join("receipts");
     let event_log_path = out_dir.join("event-log.ndjson");
-    let permit_policy = permit_json
+    let mut permit_policy = permit_json
         .as_deref()
         .map(permit_policy_from_json)
         .transpose()?
         .unwrap_or_default();
+    for revocation in revocations {
+        permit_policy = permit_policy.with_revocation(revocation);
+    }
+    // Typed route selection: an Ollama route is only valid for a spec whose
+    // provider policy is `local`. Mixing them is refused, never silently merged.
+    let local_provider = match &ollama {
+        None => None,
+        Some(route) => {
+            if agent_spec.provider_policy.provider != AgentProviderModeV1::Local {
+                bail!(
+                    "an Ollama route needs an AgentSpecV1 with provider_policy.provider = local; \
+                     this spec is {}",
+                    agent_spec.provider_policy.provider
+                );
+            }
+            let native_tool_probe = route
+                .probe_receipt
+                .as_deref()
+                .map(load_probe_receipt)
+                .transpose()?;
+            Some(aidens_provider_kit::ProviderSpecV1 {
+                kind: "ollama".into(),
+                model: Some(route.model.clone()),
+                api_key: None,
+                base_url: Some(route.base_url.clone()),
+                mock_response: None,
+                native_tool_probe,
+            })
+        }
+    };
+    let provider_route = if local_provider.is_some() {
+        "ollama"
+    } else if agent_spec.provider_policy.provider == AgentProviderModeV1::Mock {
+        "mock"
+    } else {
+        "local-unconfigured"
+    };
     let registry = ToolRegistryV1::safe_coding_with_dispatchers(&sandbox_root)?;
     let mock_response = mock_response.unwrap_or_else(|| {
         agent_default_mock_response(&agent_spec, &sandbox_root, &task_text)
@@ -202,14 +299,19 @@ pub fn agent_run_command(
     });
     let runtime = tokio::runtime::Runtime::new()?;
     let loop_output = runtime.block_on(async {
-        PlanActVerifyLoopV1::new(agent_spec.clone())
+        let mut loop_builder = PlanActVerifyLoopV1::new(agent_spec.clone())
             .app_id(receipt_store_segment(&agent_spec.agent_id))
             .tools(registry)
             .permit_policy(permit_policy)
             .provider_mock_response(mock_response)
-            .canonical_receipt_log_config(CanonicalEventLogConfig::for_root(&receipt_root))
-            .execute(task_text.clone())
-            .await
+            .canonical_receipt_log_config(CanonicalEventLogConfig::for_root(&receipt_root));
+        if let Some(spec) = local_provider {
+            loop_builder = loop_builder.local_provider(spec);
+        }
+        if let Some(root) = memory_store_root.as_deref() {
+            loop_builder = loop_builder.memory_store_root(root);
+        }
+        loop_builder.execute(task_text.clone()).await
     })?;
     write_agent_loop_artifacts(&out_dir, &event_log_path, &loop_output)?;
 
@@ -249,7 +351,7 @@ pub fn agent_run_command(
             .saturating_mul(1000)
     ));
     execution_context.cost_budget_units = Some(agent_spec.budget_policy.max_tool_calls.into());
-    execution_context.provider_route = Some("mock".into());
+    execution_context.provider_route = Some(provider_route.into());
     execution_context.degradation_markers = agent_degradation_markers(&loop_output);
     execution_context.dispatch_outcome =
         if matches!(loop_output.outcome, PlanActVerifyOutcomeV1::Success) {

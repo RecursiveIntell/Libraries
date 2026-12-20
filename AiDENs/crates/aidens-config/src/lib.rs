@@ -59,8 +59,30 @@ pub struct AiDENsConfigV1 {
     pub receipts: EventLogConfigV1,
     #[serde(default, skip_serializing_if = "MemoryConfigV1::is_empty")]
     pub memory: MemoryConfigV1,
+    #[serde(default, skip_serializing_if = "BudgetConfigV1::is_empty")]
+    pub budget: BudgetConfigV1,
     pub memory_mode: MemoryModeV1,
     pub receipt_level: ReportLevelV1,
+}
+
+/// Largest turn deadline a config may ask for. A turn is one prompt through
+/// to its answer, including every provider call and tool round trip.
+pub const MAX_TURN_DEADLINE_SECONDS: u64 = 3_600;
+
+/// Per-turn limits. Every field is optional; an absent field keeps the
+/// runner default. Values are bounded so a config cannot remove the limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BudgetConfigV1 {
+    /// Wall-clock limit for one turn, in seconds (1..=3600). Local models
+    /// that reason before answering usually need more than the 30 s default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_deadline_seconds: Option<u64>,
+}
+
+impl BudgetConfigV1 {
+    pub fn is_empty(&self) -> bool {
+        self.turn_deadline_seconds.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +201,7 @@ impl AiDENsConfigV1 {
             security: SecurityConfigV1::default(),
             receipts: EventLogConfigV1::default(),
             memory: MemoryConfigV1::default(),
+            budget: BudgetConfigV1::default(),
             memory_mode: MemoryModeV1::Disabled,
             receipt_level: ReportLevelV1::Standard,
         }
@@ -206,6 +229,16 @@ impl AiDENsConfigV1 {
             validate_provider_base_url(base_url)?;
         }
         validate_security_defaults(self)?;
+        if let Some(seconds) = self.budget.turn_deadline_seconds {
+            if seconds == 0 || seconds > MAX_TURN_DEADLINE_SECONDS {
+                return Err(ConfigError::DangerousField {
+                    path: "budget.turn_deadline_seconds".into(),
+                    reason: format!(
+                        "turn deadline must be between 1 and {MAX_TURN_DEADLINE_SECONDS} seconds"
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -465,6 +498,7 @@ mod tests {
             security: SecurityConfigV1::default(),
             receipts: EventLogConfigV1::default(),
             memory: MemoryConfigV1::default(),
+            budget: BudgetConfigV1::default(),
             memory_mode: MemoryModeV1::Disabled,
             receipt_level: ReportLevelV1::Full,
         };
@@ -490,6 +524,7 @@ mod tests {
             security: SecurityConfigV1::default(),
             receipts: EventLogConfigV1::default(),
             memory: MemoryConfigV1::default(),
+            budget: BudgetConfigV1::default(),
             memory_mode: MemoryModeV1::Disabled,
             receipt_level: ReportLevelV1::Full,
         };
@@ -560,6 +595,7 @@ mod tests {
             memory: MemoryConfigV1 {
                 store_root: Some("target/aidens-memory/agent".into()),
             },
+            budget: BudgetConfigV1::default(),
             memory_mode: MemoryModeV1::Optional,
             receipt_level: ReportLevelV1::Full,
         };
@@ -737,5 +773,34 @@ mock_response = "ok"
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+    }
+
+    #[test]
+    fn budget_turn_deadline_is_optional_and_round_trips() {
+        let mut cfg = AiDENsConfigV1::safe_default("budget-app");
+        assert!(cfg.budget.is_empty());
+        assert!(!cfg.to_toml_string().unwrap().contains("[budget]"));
+        cfg.budget.turn_deadline_seconds = Some(180);
+        cfg.validate().unwrap();
+        let text = cfg.to_toml_string().unwrap();
+        assert!(text.contains("turn_deadline_seconds = 180"), "{text}");
+        let parsed: AiDENsConfigV1 = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.budget.turn_deadline_seconds, Some(180));
+    }
+
+    #[test]
+    fn budget_turn_deadline_outside_bounds_is_refused() {
+        for bad in [0, MAX_TURN_DEADLINE_SECONDS + 1] {
+            let mut cfg = AiDENsConfigV1::safe_default("budget-app");
+            cfg.budget.turn_deadline_seconds = Some(bad);
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::DangerousField { path, .. } if path == "budget.turn_deadline_seconds"),
+                "{bad}: {err:?}"
+            );
+        }
+        let mut cfg = AiDENsConfigV1::safe_default("budget-app");
+        cfg.budget.turn_deadline_seconds = Some(MAX_TURN_DEADLINE_SECONDS);
+        cfg.validate().unwrap();
     }
 }

@@ -45,6 +45,7 @@ mod provider_tool;
 mod receipts;
 mod replay;
 
+pub use execution::RunMemoryGroundingV1;
 use execution::*;
 use finalization::*;
 use provider_tool::*;
@@ -58,12 +59,23 @@ pub struct PlanActVerifyLoopV1 {
     tools: ToolRegistryV1,
     permit_policy: PermitPolicyV1,
     provider_mock_response: Option<String>,
+    /// Explicit local-service route for `AgentProviderModeV1::Local`. Never a mock.
+    local_provider: Option<ProviderSpecV1>,
     canonical_receipt_log_config: Option<CanonicalEventLogConfig>,
     budget_retries: u32,
     run_reports: RunReportLedger,
     receipt_level: ReportLevelV1,
     agency_policy: AgencyPolicyEngineV1,
     agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    /// Operator-owned durable memory root. When set, canonical-seam grounding
+    /// queries this root instead of any per-run store.
+    memory_store_root: Option<std::path::PathBuf>,
+    /// Embedder for durable grounding. Production default is the local Ollama
+    /// `nomic-embed-text`; the labelled mock is for tests.
+    memory_embedder: aidens_memory_kit::durable::EmbedderChoiceV1,
+    /// Test-only: route grounding through the temp-dir fixture path. Never set
+    /// by the CLI or app builder.
+    fixture_grounding_for_tests: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +92,12 @@ impl AiDENsRunInput {
 }
 
 impl PlanActVerifyLoopV1 {
+    /// Explicit Ollama route for `Local` provider policy (config-sourced).
+    pub fn local_provider(mut self, spec: ProviderSpecV1) -> Self {
+        self.local_provider = Some(spec);
+        self
+    }
+
     pub fn new(spec: AgentSpecV1) -> Self {
         Self {
             app_id: "aidens-plan-act-loop".into(),
@@ -87,12 +105,16 @@ impl PlanActVerifyLoopV1 {
             tools: safe_coding_registry_for_current_dir(),
             permit_policy: PermitPolicyV1::default(),
             provider_mock_response: None,
+            local_provider: None,
             canonical_receipt_log_config: Some(default_plan_act_verify_receipt_log_config()),
             budget_retries: 2,
             run_reports: RunReportLedger::default(),
             receipt_level: ReportLevelV1::Full,
             agency_policy: AgencyPolicyEngineV1::default(),
             agency_nudges: Arc::new(Mutex::new(NudgeLedgerV1::default())),
+            memory_store_root: None,
+            memory_embedder: aidens_memory_kit::durable::EmbedderChoiceV1::ollama_nomic_default(),
+            fixture_grounding_for_tests: false,
         }
     }
 
@@ -113,6 +135,28 @@ impl PlanActVerifyLoopV1 {
 
     pub fn provider_mock_response(mut self, response: impl Into<String>) -> Self {
         self.provider_mock_response = Some(response.into());
+        self
+    }
+
+    /// Operator-owned durable memory root for canonical-seam grounding.
+    pub fn memory_store_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.memory_store_root = Some(root.into());
+        self
+    }
+
+    /// Use the deterministic hash embedder for durable grounding. Exact-text
+    /// matching only, labelled `mock-deterministic-not-semantic` in receipts.
+    pub fn memory_mock_embedder_not_semantic(mut self) -> Self {
+        self.memory_embedder =
+            aidens_memory_kit::durable::EmbedderChoiceV1::MockDeterministicNotSemantic {
+                dimensions: 64,
+            };
+        self
+    }
+
+    /// Test-only: opt into the temp-dir fixture grounding path.
+    pub fn fixture_grounding_for_tests(mut self) -> Self {
+        self.fixture_grounding_for_tests = true;
         self
     }
 
@@ -165,7 +209,22 @@ impl PlanActVerifyLoopV1 {
         if self.spec.memory_policy.enabled
             && self.spec.memory_policy.mode == AgentMemoryModeV1::CanonicalSeam
         {
-            match run_canonical_memory_grounding(&self.spec, &prompt).await {
+            let grounding = match &self.memory_store_root {
+                Some(root) => {
+                    run_durable_memory_grounding(
+                        &self.spec,
+                        &prompt,
+                        root,
+                        self.memory_embedder.clone(),
+                    )
+                    .await
+                }
+                None if self.fixture_grounding_for_tests => {
+                    run_canonical_memory_grounding_fixture(&self.spec, &prompt).await
+                }
+                None => Err(anyhow::anyhow!("durable-memory-store-root-not-configured")),
+            };
+            match grounding {
                 Ok(receipts) => {
                     memory_grounding_receipts = receipts;
                 }
@@ -283,15 +342,14 @@ impl PlanActVerifyLoopV1 {
             reason_codes: vec!["agent-spec-valid".into(), "tool-policy-authorized".into()],
         }
         .with_scoped_id(&scope);
-        let local_policy_uses_mock_fixture =
-            self.spec.provider_policy.provider == AgentProviderModeV1::Local;
         let route_receipt = ToolRouteReceiptV1 {
             receipt_id: unset_record_id(),
             plan_id: plan.plan_id.clone(),
             step: 1,
             requested_tool_ids: mapped_tools.canonical.clone(),
             exposed_tool_ids: mapped_tools.canonical.clone(),
-            reason_codes: if local_policy_uses_mock_fixture {
+            // Disclose the explicit mock fixture route only when it is actually used.
+            reason_codes: if self.spec.provider_policy.provider == AgentProviderModeV1::Mock {
                 vec!["provider-policy-local-routed-to-explicit-mock-fixture".into()]
             } else {
                 Vec::new()
@@ -299,16 +357,32 @@ impl PlanActVerifyLoopV1 {
         }
         .with_scoped_id(&scope);
 
-        let provider_spec = ProviderSpecV1 {
-            kind: match self.spec.provider_policy.provider {
-                AgentProviderModeV1::Mock | AgentProviderModeV1::Local => "mock".into(),
+        // `Local` is a real local-service route (explicit config), never the mock.
+        // `Mock` keeps the explicit fixture route. Neither falls back to the other.
+        let provider_spec = match self.spec.provider_policy.provider {
+            AgentProviderModeV1::Mock => ProviderSpecV1 {
+                kind: "mock".into(),
+                model: None,
+                api_key: None,
+                base_url: None,
+                mock_response: self.provider_mock_response.clone(),
+                native_tool_probe: None,
             },
-            model: None,
-            api_key: None,
-            base_url: None,
-            mock_response: self.provider_mock_response.clone(),
+            AgentProviderModeV1::Local => match self.local_provider.clone() {
+                Some(spec) => spec,
+                None => {
+                    let mut output = PlanActVerifyLoopV1Output::abstention(
+                        &self.spec,
+                        1,
+                        "local-provider-boundary-unavailable",
+                    );
+                    output.memory_grounding_receipts = memory_grounding_receipts;
+                    return Ok(output);
+                }
+            },
         };
-        if provider_spec.mock_response.as_deref().is_none() {
+        let provider_is_mock = provider_spec.kind == "mock";
+        if provider_is_mock && provider_spec.mock_response.as_deref().is_none() {
             let mut output = PlanActVerifyLoopV1Output::abstention(
                 &self.spec,
                 1,
@@ -566,7 +640,7 @@ impl PlanActVerifyLoopV1 {
                         final_state: "FinalOutput".into(),
                         blocked: false,
                         support_label: self.spec.support_label.to_string(),
-                        reason_codes: if local_policy_uses_mock_fixture {
+                        reason_codes: if provider_is_mock {
                             vec!["provider-policy-local-routed-to-explicit-mock-fixture".into()]
                         } else {
                             Vec::new()
@@ -768,6 +842,7 @@ pub struct AiDENsRunner {
     canonical_receipts: Option<CanonicalEventLog>,
     agency_policy: AgencyPolicyEngineV1,
     agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    memory_grounding: Option<RunMemoryGroundingV1>,
 }
 
 impl std::fmt::Debug for AiDENsRunner {
@@ -822,6 +897,7 @@ impl AiDENsRunner {
             canonical_receipts: self.canonical_receipts.clone(),
             agency_policy: self.agency_policy.clone(),
             agency_nudges: self.agency_nudges.clone(),
+            memory_grounding: self.memory_grounding.clone(),
         })
         .execute_with_tool_policy(input, tool_exposure_policy)
         .await
@@ -839,6 +915,11 @@ impl AiDENsRunner {
         self.canonical_receipts
             .as_ref()
             .map(CanonicalEventLog::config)
+    }
+
+    /// The turn deadline this runner enforces, in milliseconds.
+    pub fn max_turn_millis(&self) -> u64 {
+        self.budget.max_turn_millis
     }
 
     pub fn provider_route(&self) -> ProviderRouteReportV1 {
@@ -884,6 +965,7 @@ pub struct TurnExecutorV1 {
     canonical_receipts: Option<CanonicalEventLog>,
     agency_policy: AgencyPolicyEngineV1,
     agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    memory_grounding: Option<RunMemoryGroundingV1>,
 }
 
 #[derive(Clone)]
@@ -898,6 +980,9 @@ pub struct TurnExecutorConfigV1 {
     pub canonical_receipts: Option<CanonicalEventLog>,
     pub agency_policy: AgencyPolicyEngineV1,
     pub agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    /// Durable-memory grounding for the run path; `None` leaves the prompt
+    /// untouched.
+    pub memory_grounding: Option<RunMemoryGroundingV1>,
 }
 
 impl std::fmt::Debug for TurnExecutorV1 {
@@ -927,6 +1012,7 @@ impl TurnExecutorV1 {
             canonical_receipts: config.canonical_receipts,
             agency_policy: config.agency_policy,
             agency_nudges: config.agency_nudges,
+            memory_grounding: config.memory_grounding,
         }
     }
 
@@ -1025,6 +1111,54 @@ impl TurnExecutorV1 {
                 "provider unavailable: {}",
                 provider_route.reason_codes.join(",")
             ));
+        }
+
+        let mut input = input;
+        if let Some(grounding) = &self.memory_grounding {
+            match ground_run_prompt(grounding, &input.prompt).await {
+                Ok(outcome) => {
+                    run_receipt.warnings.extend(outcome.receipts);
+                    if let Some(block) = outcome.block {
+                        input.prompt = format!("{}\n\n{block}", input.prompt);
+                    }
+                }
+                Err(error) if grounding.required => {
+                    let reason_codes = vec![
+                        "memory-grounding-required-failed".to_string(),
+                        format!("memory-grounding:{error}"),
+                    ];
+                    run_receipt.warnings.extend(reason_codes.clone());
+                    let completed_turn = turn_receipt.complete(TurnFinalStateV1::StopRuleTriggered);
+                    run_receipt.turn_receipts.push(completed_turn);
+                    let completed = run_receipt.complete();
+                    let control_records = self.failure_control_records(
+                        &ctx,
+                        "memory-grounding",
+                        &reason_codes,
+                        serde_json::json!({
+                            "store_root": grounding.store_root.display().to_string(),
+                            "namespace": grounding.namespace.clone(),
+                            "required": true,
+                        }),
+                    )?;
+                    self.persist_completed_with_records(
+                        completed,
+                        &tool_exposure,
+                        control_records,
+                    )?;
+                    return Err(anyhow!("memory-grounding-required-failed: {error}"));
+                }
+                Err(error) => {
+                    // Optional memory: say exactly what was not used and go on
+                    // without remembered context.
+                    run_receipt
+                        .warnings
+                        .push(format!("memory-grounding:{error}"));
+                    run_receipt
+                        .warnings
+                        .push("memory-grounding:durable-injected:none".into());
+                }
+            }
         }
 
         let mut tool_results = Vec::<ToolCallResultV1>::new();
@@ -1917,6 +2051,7 @@ pub struct AiDENsRunnerBuilder {
     canonical_receipt_log_config: Option<CanonicalEventLogConfig>,
     agency_policy: AgencyPolicyEngineV1,
     agency_nudges: Arc<Mutex<NudgeLedgerV1>>,
+    memory_grounding: Option<RunMemoryGroundingV1>,
 }
 
 impl Default for AiDENsRunnerBuilder {
@@ -1933,6 +2068,7 @@ impl Default for AiDENsRunnerBuilder {
             canonical_receipt_log_config: None,
             agency_policy: AgencyPolicyEngineV1::default(),
             agency_nudges: Arc::new(Mutex::new(NudgeLedgerV1::default())),
+            memory_grounding: None,
         }
     }
 }
@@ -2000,6 +2136,21 @@ impl AiDENsRunnerBuilder {
         self
     }
 
+    /// Ground each run in the app's durable memory root before the model is
+    /// called. Off by default.
+    pub fn memory_grounding(mut self, grounding: RunMemoryGroundingV1) -> Self {
+        self.memory_grounding = Some(grounding);
+        self
+    }
+
+    /// Set only the per-turn wall-clock limit, keeping the other budget
+    /// limits. Zero is refused at `build()` by the config layer; here it is
+    /// clamped to one millisecond so a turn can never be unbounded.
+    pub fn max_turn_millis(mut self, max_turn_millis: u64) -> Self {
+        self.budget.max_turn_millis = max_turn_millis.max(1);
+        self
+    }
+
     pub fn run_reports(mut self, reports: RunReportLedger) -> Self {
         self.run_reports = reports;
         self
@@ -2045,6 +2196,7 @@ impl AiDENsRunnerBuilder {
             canonical_receipts,
             agency_policy: self.agency_policy,
             agency_nudges: self.agency_nudges,
+            memory_grounding: self.memory_grounding,
         })
     }
 }
