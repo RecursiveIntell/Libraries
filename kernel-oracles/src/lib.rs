@@ -882,14 +882,22 @@ mod tests {
     #[test]
     fn exact_bounded_is_unsupported_when_slice_exceeds_bound() {
         let mut compiled = compiled_fixture();
-        // Slice larger than the exact bound must not report supported, even if
-        // the global graph has no degradations.
-        let big: Vec<String> = (0..9).map(|i| format!("slice-node-{i}")).collect();
-        compiled.oracle_candidates[0].node_ids = big;
-        let exact = evaluate_exact_bounded(&compiled).expect("slice");
-        assert_eq!(exact.supported, None);
-        assert!(!exact.eligible_for_bounded_assessment);
-        assert_eq!(exact.satisfied_constraint_count, None);
+        // The bound is inclusive: exactly eight selected nodes are eligible,
+        // while a ninth node must make the slice ineligible.
+        compiled.oracle_candidates[0].node_ids =
+            (0..8).map(|i| format!("slice-node-{i}")).collect();
+        let at_bound = evaluate_exact_bounded(&compiled).expect("slice");
+        assert_eq!(at_bound.supported, None);
+        assert!(at_bound.eligible_for_bounded_assessment);
+        assert_eq!(at_bound.satisfied_constraint_count, None);
+
+        compiled.oracle_candidates[0]
+            .node_ids
+            .push("slice-node-8".into());
+        let over_bound = evaluate_exact_bounded(&compiled).expect("slice");
+        assert_eq!(over_bound.supported, None);
+        assert!(!over_bound.eligible_for_bounded_assessment);
+        assert_eq!(over_bound.satisfied_constraint_count, None);
     }
 
     #[test]
