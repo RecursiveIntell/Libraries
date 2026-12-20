@@ -268,6 +268,7 @@ impl Backend for OpenAiBackend {
         base_url: &str,
         request: &LlmRequest,
     ) -> Result<LlmResponse> {
+        self.validate_request(request)?;
         let base = base_url.trim_end_matches('/');
         let url = format!("{}/v1/chat/completions", base);
         let body = Self::build_body(request, false, None);
@@ -347,6 +348,7 @@ impl Backend for OpenAiBackend {
         request: &LlmRequest,
         on_token: &mut (dyn FnMut(String) + Send),
     ) -> Result<LlmResponse> {
+        self.validate_request(request)?;
         let base = base_url.trim_end_matches('/');
         let url = format!("{}/v1/chat/completions", base);
         let body = Self::build_body(request, true, None);
@@ -382,7 +384,13 @@ impl Backend for OpenAiBackend {
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(PipelineError::Request)?;
-            for json_val in decoder.decode(&chunk) {
+            let batch = decoder.decode_with_diagnostics(&chunk);
+            if let Some(frame) = batch.malformed.first() {
+                return Err(PipelineError::InvalidConfig(format!(
+                    "malformed SSE data frame from OpenAI-compatible provider: {frame}"
+                )));
+            }
+            for json_val in batch.values {
                 let choice = json_val.get("choices").and_then(|c| c.get(0));
 
                 // Capture reasoning chunks from the delta (reasoning models like
@@ -423,7 +431,13 @@ impl Backend for OpenAiBackend {
         }
 
         // Flush remaining SSE buffer
-        for json_val in decoder.flush() {
+        let tail = decoder.flush_with_diagnostics();
+        if let Some(frame) = tail.malformed.first() {
+            return Err(PipelineError::InvalidConfig(format!(
+                "malformed trailing SSE data frame from OpenAI-compatible provider: {frame}"
+            )));
+        }
+        for json_val in tail.values {
             let choice = json_val.get("choices").and_then(|c| c.get(0));
 
             if let Some(reasoning_text) = choice
@@ -719,5 +733,23 @@ mod tests {
         assert!(!without.has_organization());
         let with = OpenAiBackend::new().with_organization("org-abc");
         assert!(with.has_organization());
+    }
+
+    #[test]
+    fn grammar_and_regex_constraints_are_rejected_not_ignored() {
+        let backend = OpenAiBackend::new();
+        let mut request = test_request();
+        request.constraint = GenerationConstraint::Grammar("start: \"yes\" | \"no\"".into());
+        let Err(error) = backend.validate_request(&request) else {
+            panic!("grammar constraint must be rejected");
+        };
+        assert!(matches!(error, PipelineError::UnsupportedConstraint { .. }));
+
+        request.constraint = GenerationConstraint::Regex("^[a-z]+$".into());
+        assert!(backend.validate_request(&request).is_err());
+
+        request.constraint =
+            GenerationConstraint::JsonSchema(serde_json::json!({"type": "object"}));
+        assert!(backend.validate_request(&request).is_ok());
     }
 }
