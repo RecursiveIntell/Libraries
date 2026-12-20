@@ -46,15 +46,23 @@ fn validate_scaffold_model(model: &ScaffoldModelV1) -> Result<()> {
     if model.model.trim().is_empty() {
         bail!("--ollama-model must not be empty");
     }
-    let host = model
+    // Authority is everything up to the first '/', '?' or '#'. Userinfo is
+    // refused outright: `http://localhost:x@evil.example` has host
+    // `evil.example`, not `localhost`.
+    let rest = model
         .base_url
         .strip_prefix("http://")
         .or_else(|| model.base_url.strip_prefix("https://"))
-        .and_then(|rest| rest.split(['/', ':']).next())
         .unwrap_or_default();
-    if !matches!(host, "127.0.0.1" | "localhost") {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some(_) => "",
+        None => authority,
+    };
+    if authority.contains('@') || !matches!(host, "127.0.0.1" | "localhost") {
         bail!(
-            "generated apps only accept a loopback model endpoint (127.0.0.1 or localhost); got {}. Edit aidens.toml deliberately for anything else",
+            "generated apps only accept a loopback model endpoint (http://127.0.0.1[:port] or http://localhost[:port]); got {}. Edit aidens.toml deliberately for anything else",
             model.base_url
         );
     }

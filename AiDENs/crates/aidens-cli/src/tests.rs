@@ -2480,13 +2480,37 @@ fn scaffold_without_a_model_never_guesses_a_provider() {
 fn scaffold_refuses_a_non_loopback_model_endpoint() {
     let root = temp_root();
     std::fs::create_dir_all(&root).unwrap();
-    let model = ScaffoldModelV1 {
-        model: "qwen3.5:4b".into(),
-        base_url: "http://example.com:11434".into(),
-    };
-    let error = scaffold_project_with_model(AiDENsProfile::ChatOnly, &root.join("x"), Some(&model))
-        .unwrap_err();
-    assert!(error.to_string().contains("loopback"), "{error}");
-    assert!(!root.join("x").exists());
+    for bad in [
+        "http://example.com:11434",
+        "http://localhost:x@evil.example",
+        "http://localhost@evil.example",
+        "http://127.0.0.1.evil.example",
+        "http://127.0.0.1:11434@evil.example/",
+        "http://localhost:notaport",
+        "ftp://127.0.0.1",
+        "127.0.0.1:11434",
+    ] {
+        let model = ScaffoldModelV1 {
+            model: "qwen3.5:4b".into(),
+            base_url: bad.into(),
+        };
+        let error =
+            scaffold_project_with_model(AiDENsProfile::ChatOnly, &root.join("x"), Some(&model))
+                .unwrap_err();
+        assert!(error.to_string().contains("loopback"), "{bad}: {error}");
+        assert!(!root.join("x").exists(), "{bad}");
+    }
+    for good in [
+        "http://127.0.0.1:11434",
+        "http://localhost:11434/",
+        "http://127.0.0.1",
+    ] {
+        let model = ScaffoldModelV1 {
+            model: "qwen3.5:4b".into(),
+            base_url: good.into(),
+        };
+        let app = root.join(format!("ok-{}", good.len()));
+        scaffold_project_with_model(AiDENsProfile::ChatOnly, &app, Some(&model)).unwrap();
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
