@@ -59,8 +59,17 @@ impl Canonicalizer {
     }
 
     fn write_number(&self, out: &mut String, n: &Number) {
-        // RFC 8785 §2.3: Numbers are serialized without whitespace,
-        // using the shortest representation that preserves values.
+        // RFC 8785 §2.3 / §3.2.2.3: numbers use ECMAScript Number::toString
+        // (via ryu-js), so integral floats serialize without a trailing `.0`
+        // (`5.0` -> `5`, `1e2` -> `100`). serde_json's Display kept `.0`.
+        // Integers outside the exactly representable f64 range keep their
+        // exact decimal form rather than being rounded through f64.
+        if n.is_f64() {
+            if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                out.push_str(ryu_js::Buffer::new().format_finite(f));
+                return;
+            }
+        }
         out.push_str(&n.to_string());
     }
 

@@ -142,11 +142,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> WorkspaceResult<()> {
         return Ok(());
     }
 
-    for entry in walkdir::WalkDir::new(src)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-    {
+    for entry in walkdir::WalkDir::new(src).follow_links(false).into_iter() {
+        let entry = entry.map_err(|error| {
+            WorkspaceError::Io(std::io::Error::other(format!(
+                "workspace staging traversal failed: {error}"
+            )))
+        })?;
         if entry.file_type().is_symlink() {
             continue;
         }
@@ -355,5 +356,33 @@ mod tests {
                 Err(WorkspaceError::Policy(_))
             ));
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unreadable_tree_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn prepare_workspace_propagates_traversal_errors() {
+        if std::env::var("USER").as_deref() == Ok("root") {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let blocked = fixture.path().join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("file.txt"), "data").unwrap();
+        let mut permissions = std::fs::metadata(&blocked).unwrap().permissions();
+        permissions.set_mode(0o000);
+        std::fs::set_permissions(&blocked, permissions).unwrap();
+
+        let result = prepare_workspace(fixture.path());
+
+        let mut restore = std::fs::metadata(&blocked).unwrap().permissions();
+        restore.set_mode(0o755);
+        std::fs::set_permissions(&blocked, restore).unwrap();
+
+        assert!(matches!(result, Err(WorkspaceError::Io(_))));
     }
 }

@@ -108,9 +108,10 @@ Workspace membership, default members, the supported lane, and published package
 Start with focused tests for the component you change. The repository exposes additional checks through its [Makefile](Makefile):
 
 ```bash
-# Documentation and repository-pack consistency.
+# Documentation, claims-manifest, and repository-pack consistency.
 bash scripts/check_doc_truth.sh
 bash scripts/check_pack_truth.sh
+python3 scripts/check_claims_manifest.py
 
 # Format, strict Clippy, and tests for the supported lane.
 make release-lane
@@ -119,7 +120,9 @@ make release-lane
 make gate
 ```
 
-`make gate` is a read-only evidence verifier. It does not run the full test suite or create fresh evidence. It can reject stale receipts, changed source, shallow history, or a different toolchain/platform. Evidence recording is a separate workflow in [scripts/record_release_evidence.py](scripts/record_release_evidence.py); a failed verification should be investigated rather than relabeled as a pass.
+`make gate` is a read-only evidence verifier. It does not run the full test suite or create fresh evidence. It checks that `STATUS_EVIDENCE_MANIFEST.json` matches the source commit/tree, `Cargo.lock`, workspace inventory, toolchain and platform recorded in its `source_binding` block. It can reject stale receipts, changed source, shallow history, or a different toolchain/platform. Evidence recording is a separate workflow in [scripts/record_release_evidence.py](scripts/record_release_evidence.py); a failed verification should be investigated rather than relabeled as a pass.
+
+The checked-in manifest is a **release snapshot bound to the commit it was recorded at**; running `make gate` on a later arbitrary HEAD is expected to fail with stale-evidence findings. The CI `hardening-gate` job re-records evidence for the PR checkout before invoking `make gate` in the same job — that is an in-job refresh, not independent verification of a previously published receipt. Generation, verification, freshness and publication are separate roles; see [STATUS_DASHBOARD.md](STATUS_DASHBOARD.md) "Gate model".
 
 The [CI workflow](.github/workflows/ci.yml) also defines full-workspace format, Clippy, test, and documentation lanes, plus feature-specific checks. The root all-workspace lane includes Tauri/GTK dependencies on Linux. Consult the workflow for its system packages; a successful focused crate test does not certify every workspace or feature combination.
 
