@@ -162,8 +162,10 @@ pub fn verify_sqlite_db_identity(
         .map_err(|error| PolicyError::RefuseToOpenDb {
             reason: format!("cannot iterate tables: {error}"),
         })?
-        .filter_map(|row| row.ok())
-        .collect();
+        .collect::<std::result::Result<Vec<String>, _>>()
+        .map_err(|error| PolicyError::RefuseToOpenDb {
+            reason: format!("cannot read table names: {error}"),
+        })?;
 
     for table in spec.required_tables {
         if !existing_tables.iter().any(|existing| existing == table) {
@@ -197,43 +199,83 @@ pub fn ensure_relative_path(path: &Path) -> Result<(), PolicyError> {
 }
 
 pub fn reject_symlinks(root: &Path, relative_path: &Path) -> Result<(), PolicyError> {
+    ensure_relative_path(relative_path)?;
     let mut current = root.to_path_buf();
     for component in relative_path.components() {
-        current.push(component);
-        if current.exists() {
-            let metadata = std::fs::symlink_metadata(&current)?;
-            if metadata.file_type().is_symlink() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => current.push(part),
+            _ => {
+                return Err(PolicyError::InvalidPath(format!(
+                    "path '{}' has an unsupported component",
+                    relative_path.display()
+                )));
+            }
+        }
+        // Use symlink_metadata so dangling symlinks are detected (Path::exists follows links).
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(PolicyError::InvalidPath(format!(
                     "symlink detected at {}",
                     current.display()
                 )));
             }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(PolicyError::Io(error)),
         }
     }
     Ok(())
 }
 
+/// Resolve `relative_path` under `root` without traversing symlink components.
+///
+/// The root is canonicalized and the result is rebuilt component-by-component from it using
+/// `symlink_metadata`, so a lexically valid path can never be redirected through a symlink.
+/// This remains a check-then-use API: callers that allow concurrent mutation of the workspace
+/// must re-validate (or open with no-follow) at the point of the actual filesystem operation.
 pub fn resolve_workspace_path(root: &Path, relative_path: &Path) -> Result<PathBuf, PolicyError> {
     ensure_relative_path(relative_path)?;
-    reject_symlinks(root, relative_path)?;
-
-    let full_path = root.join(relative_path);
-    if let Ok(root_canonical) = root.canonicalize() {
-        if let Some(parent) = full_path.parent() {
-            if parent.exists() {
-                let parent_canonical = parent.canonicalize()?;
-                if !parent_canonical.starts_with(&root_canonical) {
-                    return Err(PolicyError::InvalidPath(format!(
-                        "resolved path '{}' escapes workspace '{}'",
-                        parent_canonical.display(),
-                        root_canonical.display()
-                    )));
+    let root_canonical = root.canonicalize().map_err(|error| {
+        PolicyError::InvalidPath(format!(
+            "workspace root '{}' cannot be canonicalized: {error}",
+            root.display()
+        ))
+    })?;
+    let mut current = root_canonical.clone();
+    for component in relative_path.components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => {
+                let next = current.join(part);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(PolicyError::InvalidPath(format!(
+                            "symlink detected at {}",
+                            next.display()
+                        )));
+                    }
+                    Ok(_) => current = next,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => current = next,
+                    Err(error) => return Err(PolicyError::Io(error)),
                 }
+            }
+            _ => {
+                return Err(PolicyError::InvalidPath(format!(
+                    "path '{}' has an unsupported component",
+                    relative_path.display()
+                )));
             }
         }
     }
-
-    Ok(full_path)
+    if !current.starts_with(&root_canonical) {
+        return Err(PolicyError::InvalidPath(format!(
+            "resolved path '{}' escapes workspace '{}'",
+            current.display(),
+            root_canonical.display()
+        )));
+    }
+    Ok(current)
 }
 
 pub fn validate_forbidden_paths(
@@ -434,5 +476,23 @@ mod tests {
             let path = format!("safe/{path_tail}");
             prop_assert!(ensure_relative_path(Path::new(&path)).is_ok());
         }
+    }
+}
+
+#[cfg(test)]
+mod symlink_guard_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_is_rejected_not_treated_as_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("dangling");
+        std::os::unix::fs::symlink(root.path().join("does-not-exist"), &link).unwrap();
+
+        let error = reject_symlinks(root.path(), Path::new("dangling")).unwrap_err();
+        assert!(matches!(error, PolicyError::InvalidPath(_)));
+        let error = resolve_workspace_path(root.path(), Path::new("dangling/child")).unwrap_err();
+        assert!(matches!(error, PolicyError::InvalidPath(_)));
     }
 }

@@ -695,7 +695,8 @@ impl ContainerBackend {
     fn build_run_args(
         &self,
         workspace: &Path,
-        command: &str,
+        program: &str,
+        argv: &[&str],
         env: &[(&str, &str)],
     ) -> Result<Vec<String>, RunnerError> {
         let canonical = workspace.canonicalize().map_err(|error| {
@@ -723,9 +724,16 @@ impl ContainerBackend {
             args.push(format!("{key}={value}"));
         }
         args.push(self.rust_image.clone());
+        // Preserve argv exactly: `sh -c 'exec "$@"' sh <program> <args...>` passes every
+        // argument as a positional parameter and executes the program without shell parsing.
         args.push("sh".to_string());
         args.push("-c".to_string());
-        args.push(command.to_string());
+        args.push("exec \"$@\"".to_string());
+        args.push("sh".to_string());
+        args.push(program.to_string());
+        for arg in argv {
+            args.push(arg.to_string());
+        }
         Ok(args)
     }
 }
@@ -755,12 +763,12 @@ impl ExecutionBackend for ContainerBackend {
             self.timeout_secs
         };
 
-        let full_command = if args.is_empty() {
+        let command_label = if args.is_empty() {
             program.to_string()
         } else {
             format!("{} {}", program, args.join(" "))
         };
-        let run_args = self.build_run_args(workspace, &full_command, env)?;
+        let run_args = self.build_run_args(workspace, program, args, env)?;
 
         let start = Instant::now();
         let child = tokio::process::Command::new(self.runtime.command())
@@ -791,7 +799,7 @@ impl ExecutionBackend for ContainerBackend {
                 "container command failed: {error}"
             ))),
             Err(_) => Err(RunnerError::CommandTimeout {
-                command: full_command,
+                command: command_label,
                 timeout_secs: timeout,
             }),
         }
@@ -1326,5 +1334,37 @@ mod resolve_program_tests {
             child_path_of(&built).as_deref(),
             Some(OsStr::new("/c3/override"))
         );
+    }
+}
+
+#[cfg(all(test, feature = "container"))]
+mod container_arg_tests {
+    use super::*;
+
+    fn backend() -> ContainerBackend {
+        ContainerBackend {
+            runtime: ContainerRuntime::Docker,
+            rust_image: "rust:1.75".to_string(),
+            timeout_secs: 30,
+            sealed: true,
+            memory_limit: "1g".to_string(),
+            cpu_limit: "1.0".to_string(),
+        }
+    }
+
+    #[test]
+    fn container_run_args_preserve_argv_verbatim() {
+        let temp = tempfile::tempdir().unwrap();
+        let args_to_pass = ["a b", "", "x; touch /tmp/pwned", "q'y", "$HOME"];
+        let built = backend()
+            .build_run_args(temp.path(), "cargo", &args_to_pass, &[])
+            .unwrap();
+        let tail = &built[built.len() - 5 - args_to_pass.len()..];
+        let head: Vec<&str> = tail[0..4].iter().map(String::as_str).collect();
+        assert_eq!(head, vec!["sh", "-c", "exec \"$@\"", "sh"]);
+        assert_eq!(tail[4], "cargo");
+        let passed: Vec<&str> = tail[5..].iter().map(String::as_str).collect();
+        assert_eq!(passed, args_to_pass.to_vec());
+        assert!(built.iter().all(|item| !item.contains("cargo a b")));
     }
 }
