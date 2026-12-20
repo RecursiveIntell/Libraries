@@ -155,7 +155,20 @@ impl GovernancePolicy {
     }
 
     /// Evaluate a governance request and produce a codec decision.
+    ///
+    /// Fails closed on a non-finite or out-of-range accuracy requirement. A NaN
+    /// compares false against every threshold, so without this check it would
+    /// silently select a lossy codec instead of being refused (M-05).
     pub fn evaluate(&self, request: GovernanceRequest) -> Result<CodecDecision, GovernorError> {
+        if !request.accuracy_requirement.is_finite()
+            || !(0.0..=1.0).contains(&request.accuracy_requirement)
+        {
+            return Err(GovernorError::InvalidRequest(format!(
+                "accuracy_requirement must be finite and within [0, 1], got {}",
+                request.accuracy_requirement
+            )));
+        }
+
         // Small content bypass
         if request.size_bytes <= self.small_content_threshold
             && request.admissibility != AdmissibilityClass::Critical
@@ -268,6 +281,40 @@ impl GovernancePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_or_out_of_range_accuracy_is_refused() {
+        // Use a large Text request so the request reaches codec selection. A
+        // small request is short-circuited by the bypass and would hide the bug.
+        let policy = GovernancePolicy::default();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.5] {
+            let request = GovernanceRequest {
+                content_type: ContentType::Text,
+                size_bytes: 10_000_000,
+                accuracy_requirement: bad,
+                ..GovernanceRequest::default()
+            };
+            assert!(
+                matches!(
+                    policy.evaluate(request),
+                    Err(GovernorError::InvalidRequest(_))
+                ),
+                "accuracy {bad} must be refused, not routed to a lossy codec"
+            );
+        }
+    }
+
+    #[test]
+    fn boundary_accuracy_values_are_accepted() {
+        let policy = GovernancePolicy::default();
+        for ok in [0.0, 1.0] {
+            let request = GovernanceRequest {
+                accuracy_requirement: ok,
+                ..GovernanceRequest::default()
+            };
+            assert!(policy.evaluate(request).is_ok(), "{ok} is a valid boundary");
+        }
+    }
 
     #[test]
     fn default_policy_evaluation() {
