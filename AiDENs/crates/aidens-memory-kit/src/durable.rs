@@ -72,10 +72,21 @@ pub fn canonical_memory_refusal_paths() -> Result<Vec<PathBuf>, DurableMemoryErr
     ])
 }
 
-/// Canonicalize the longest existing ancestor of `path`, then re-append the
-/// remaining components. Not-yet-existing children and symlink aliases then
-/// resolve to their real location before comparison.
+/// Most symlink hops followed while resolving one path. A longer chain is
+/// treated as a loop and refused.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Resolve `path` to the location it would really name, without requiring
+/// any part of it to exist.
+///
+/// The path is walked one component at a time and every symlink met on the
+/// way is followed, including a dangling one whose target has not been
+/// created yet. `std::fs::canonicalize` cannot do this: it fails on a
+/// dangling link, and falling back to the link's parent would compare the
+/// alias instead of its target.
 fn resolve_for_comparison(path: &Path) -> Result<PathBuf, DurableMemoryError> {
+    use std::path::Component;
+
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -83,41 +94,62 @@ fn resolve_for_comparison(path: &Path) -> Result<PathBuf, DurableMemoryError> {
             .map_err(|e| DurableMemoryError::Operation(format!("cwd:{e}")))?
             .join(path)
     };
-    let mut existing = absolute.clone();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        match existing.canonicalize() {
-            Ok(real) => {
-                let mut out = real;
-                for part in tail.iter().rev() {
-                    out.push(part);
-                }
-                return Ok(out);
+    let unresolvable =
+        || DurableMemoryError::Operation(format!("unresolvable-root:{}", absolute.display()));
+
+    // Components still to apply, last one first.
+    let mut pending: Vec<std::ffi::OsString> = absolute
+        .components()
+        .rev()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) | Some(Component::Prefix(_)) => {
+                resolved = PathBuf::from(&part);
             }
-            Err(_) => {
-                let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
-                    return Err(DurableMemoryError::Operation(format!(
-                        "unresolvable-root:{}",
-                        absolute.display()
-                    )));
-                };
-                tail.push(name);
-                if !existing.pop() {
-                    return Err(DurableMemoryError::Operation(format!(
-                        "unresolvable-root:{}",
-                        absolute.display()
-                    )));
+            Some(Component::CurDir) | None => {}
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(Component::Normal(_)) => {
+                let candidate = resolved.join(&part);
+                let is_link = std::fs::symlink_metadata(&candidate)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_link {
+                    resolved = candidate;
+                    continue;
                 }
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(unresolvable());
+                }
+                let target = std::fs::read_link(&candidate).map_err(|_| unresolvable())?;
+                // A relative target is resolved from the link's directory,
+                // which is `resolved`; an absolute one restarts from its root.
+                pending.extend(
+                    target
+                        .components()
+                        .rev()
+                        .map(|component| component.as_os_str().to_os_string()),
+                );
             }
         }
     }
+    if resolved.as_os_str().is_empty() {
+        return Err(unresolvable());
+    }
+    Ok(resolved)
 }
 
 /// Decide whether `root` may be opened as a durable AiDENs memory store.
 ///
 /// Refuses (typed, no directory is created) when the root resolves to, or lies
-/// inside, the operator's canonical memory paths. Symlinks and not-yet-existing
-/// children are resolved before the comparison.
+/// inside, the operator's canonical memory paths. Symlinks (including dangling
+/// ones) and not-yet-existing children are resolved before the comparison.
 pub fn validate_durable_root(root: &Path) -> Result<PathBuf, DurableMemoryError> {
     let resolved = resolve_for_comparison(root)?;
     for canonical in canonical_memory_refusal_paths()? {

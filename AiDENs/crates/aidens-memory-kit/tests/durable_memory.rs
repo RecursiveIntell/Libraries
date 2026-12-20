@@ -70,6 +70,60 @@ fn refuses_symlink_pointing_at_canonical_root() {
     );
 }
 
+/// The canonical store may not exist yet. A link made before it is created
+/// must still be refused, or the store would later be opened through it.
+#[test]
+fn refuses_chained_and_relative_symlinks_to_canonical_root() {
+    let tmp = temp_root("symlink-chain");
+    std::fs::create_dir_all(tmp.join("inner")).expect("mkdir");
+    let canonical = home().join(".ares").join("semantic-memory.db");
+    // alias -> inner/hop (relative) -> canonical (absolute), plus a child and `..`.
+    std::os::unix::fs::symlink(&canonical, tmp.join("inner").join("hop")).expect("symlink hop");
+    std::os::unix::fs::symlink("inner/hop", tmp.join("alias")).expect("symlink alias");
+    let cases = [
+        tmp.join("alias"),
+        tmp.join("alias").join("nested").join("new"),
+        tmp.join("inner").join("..").join("alias"),
+    ];
+    let results: Vec<_> = cases
+        .iter()
+        .map(|path| validate_durable_root(path))
+        .collect();
+    let _ = std::fs::remove_dir_all(&tmp);
+    for (path, result) in cases.iter().zip(results) {
+        assert!(
+            matches!(result, Err(DurableMemoryError::Refused { .. })),
+            "{} must be refused, got {result:?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn symlink_loop_is_an_error_not_an_accepted_root() {
+    let tmp = temp_root("symlink-loop");
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    std::os::unix::fs::symlink(tmp.join("b"), tmp.join("a")).expect("symlink a");
+    std::os::unix::fs::symlink(tmp.join("a"), tmp.join("b")).expect("symlink b");
+    let result = validate_durable_root(&tmp.join("a"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        result.is_err(),
+        "a symlink loop must not be accepted: {result:?}"
+    );
+}
+
+/// A link to an ordinary directory is still an ordinary root.
+#[test]
+fn accepts_symlink_to_an_ordinary_root() {
+    let tmp = temp_root("symlink-ok");
+    std::fs::create_dir_all(tmp.join("real")).expect("mkdir");
+    std::os::unix::fs::symlink(tmp.join("real"), tmp.join("alias")).expect("symlink");
+    let result = validate_durable_root(&tmp.join("alias"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(result.is_ok(), "{result:?}");
+}
+
 #[test]
 fn accepts_ordinary_aidens_owned_root() {
     let root = temp_root("accept");
