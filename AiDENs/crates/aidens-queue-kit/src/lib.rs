@@ -138,12 +138,15 @@ impl DurableQueueLogV1 {
         writer_owner: Option<String>,
     ) -> Result<Self, QueueError> {
         let root_path = root_path.as_ref().to_path_buf();
-        std::fs::create_dir_all(&root_path).map_err(|source| QueueError::Io {
-            path: root_path.clone(),
-            source,
-        })?;
         let log_path = root_path.join("queue.ndjson");
-        ensure_file(&log_path)?;
+        if writer_owner.is_some() {
+            ensure_file(&log_path)?;
+        } else {
+            File::open(&log_path).map_err(|source| QueueError::Io {
+                path: log_path.clone(),
+                source,
+            })?;
+        }
         Ok(Self {
             namespace,
             root_path,
@@ -332,9 +335,15 @@ impl DurableQueueLogV1 {
             .map(|lease| (lease.lease_id.clone(), lease.clone()))
             .collect::<BTreeMap<_, _>>();
 
+        let safe_mode_enabled = snapshot.safe_mode_enabled;
         let mut jobs = snapshot.jobs;
         jobs.sort_by_key(|job| (job.created_at, job.job_id.as_str().to_string()));
         for job in jobs {
+            // Admission must honor the durable mode even when a prior
+            // reconciliation did not finish. Quarantine remains separate.
+            if safe_mode_enabled && job.risk != CanonicalToolSideEffectClass::ReadOnly {
+                continue;
+            }
             let stale_lease = job
                 .lease_id
                 .as_ref()
@@ -817,6 +826,33 @@ mod tests {
     }
 
     #[test]
+    fn read_only_open_does_not_create_missing_queue() {
+        let root = temp_root("inspect-missing");
+        let result = DurableQueueLogV1::open_read_only(&root, namespace(&root));
+        assert!(matches!(
+            result,
+            Err(QueueError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn read_only_open_keeps_existing_queue_unchanged() {
+        let root = temp_root("inspect-existing");
+        let ns = namespace(&root);
+        let writer = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        let log = root.join("queue.ndjson");
+        let before = std::fs::read(&log).unwrap();
+        let reader = DurableQueueLogV1::open_read_only(&root, ns).unwrap();
+        assert_eq!(reader.snapshot().unwrap().records_seen, 0);
+        assert!(matches!(reader.ensure_writer(), Err(QueueError::ReadOnly)));
+        assert_eq!(std::fs::read(log).unwrap(), before);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn duplicate_schedule_occurrence_is_suppressed_by_idempotency_key() {
         let root = temp_root("duplicate");
         let ns = namespace(&root);
@@ -851,6 +887,35 @@ mod tests {
                 .logical_job_count_for(&occurrence.idempotency_key),
             1
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_safe_mode_excludes_non_read_only_jobs_from_leasing() {
+        let root = temp_root("effective-safe-mode");
+        let ns = namespace(&root);
+        let writer = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        for (id, risk) in [
+            ("write", CanonicalToolSideEffectClass::Write),
+            ("read", CanonicalToolSideEffectClass::ReadOnly),
+        ] {
+            writer
+                .enqueue_job(JobV1::new(
+                    ns.namespace_id.clone(),
+                    id,
+                    "manual",
+                    serde_json::json!({}),
+                    risk,
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
+        // A conservative safe-mode view also applies to already present jobs.
+        let queue = DurableQueueLogV1::open(&root, ns.with_safe_mode(true), "daemon-a").unwrap();
+        let leased = queue.acquire_next_lease("daemon-a", 30).unwrap().unwrap();
+        assert_eq!(leased.job.risk, CanonicalToolSideEffectClass::ReadOnly);
+        assert!(queue.acquire_next_lease("daemon-a", 30).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

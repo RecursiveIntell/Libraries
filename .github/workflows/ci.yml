@@ -137,6 +137,15 @@ jobs:
           python -m pip install --disable-pip-version-check ruff==0.14.0
           echo "FORGE_TEST_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
           echo "FORGE_TEST_RUFF=$(command -v ruff)" >> "$GITHUB_ENV"
+      - name: Check AiDENs release evidence semantics
+        if: matrix.workspace == 'AiDENs'
+        working-directory: AiDENs
+        run: |
+          python3 -I -B scripts/test_release_ledger_schema.py
+          python3 -I -B scripts/assert_release_ledger_schema.py .
+          python3 -I -B scripts/assert_current_run_truth.py .
+          python3 -I -B scripts/assert_release_truth_consistency.py .
+          python3 -I -B scripts/assert_support_claims_have_evidence.py .
       - name: Workspace ${{ matrix.workspace }}
         run: |
           # check-runner's Linux test-only no-socket seccomp witness links

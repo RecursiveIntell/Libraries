@@ -14,6 +14,11 @@ aidens-runner = { path = "../aidens-runner" }
 aidens-contracts = { path = "../aidens-contracts" }
 aidens-config = { path = "../aidens-config" }
 aidens-plan-kit = { path = "../aidens-plan-kit" }
+aidens-profile-coding = { path = "../aidens-profile-coding" }
+aidens-profile-daemon = { path = "../aidens-profile-daemon" }
+aidens-profile-desktop = { path = "../aidens-profile-desktop" }
+aidens-profile-memory = { path = "../aidens-profile-memory" }
+aidens-profile-research = { path = "../aidens-profile-research" }
 aidens-provider-kit = { path = "../aidens-provider-kit" }
 aidens-receipts = { path = "../aidens-receipts" }
 aidens-tool-kit = { path = "../aidens-tool-kit" }
