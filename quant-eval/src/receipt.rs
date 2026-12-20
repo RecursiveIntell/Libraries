@@ -111,17 +111,45 @@ impl BenchmarkReceipt {
         self.results.push(result);
     }
 
-    /// Compute a short hash of this receipt for quick comparison.
+    /// Compute a short identifier for this receipt, for quick comparison.
     ///
-    /// Uses only the commit hash, machine fingerprint, and result names/values.
-    /// Timestamp is excluded to allow comparing logically equivalent runs.
+    /// Binds the commit, machine fingerprint, and every measured field of each
+    /// result (name, iterations, elapsed time, ns/iter, throughput, error).
+    /// Timestamp and note are excluded so logically equivalent runs compare
+    /// equal. This is an identifier for comparing runs, not a tamper-evident
+    /// seal: it is unsigned and does not prove the receipt was not edited.
+    ///
+    /// The `v2` prefix marks a scheme that binds the measured fields; hashes
+    /// produced by earlier versions are not comparable with these.
     pub fn receipt_hash(&self) -> String {
+        fn field(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
         let mut hasher = Sha256::new();
-        hasher.update(self.commit_hash.as_bytes());
-        hasher.update(self.machine_fingerprint.as_bytes());
+        hasher.update(b"quant-eval-receipt:v2\0");
+        field(&mut hasher, self.commit_hash.as_bytes());
+        field(&mut hasher, self.machine_fingerprint.as_bytes());
+        hasher.update((self.results.len() as u64).to_le_bytes());
         for result in &self.results {
-            hasher.update(result.name.as_bytes());
+            field(&mut hasher, result.name.as_bytes());
+            hasher.update(result.iterations.to_le_bytes());
+            hasher.update(result.elapsed_ns.to_le_bytes());
             hasher.update(result.ns_per_iter.to_le_bytes());
+            match result.throughput {
+                Some(t) => {
+                    hasher.update([1u8]);
+                    hasher.update(t.to_bits().to_le_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+            match &result.error {
+                Some(e) => {
+                    hasher.update([1u8]);
+                    field(&mut hasher, e.as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
         }
         hex::encode(&hasher.finalize()[..16])
     }
@@ -213,6 +241,63 @@ mod tests {
 
     fn dummy_fingerprint() -> String {
         "0".repeat(64)
+    }
+
+    fn receipt_with(result: BenchmarkResult) -> BenchmarkReceipt {
+        let mut receipt = BenchmarkReceipt::new("abc123".to_string(), dummy_fingerprint());
+        receipt.add_result(result);
+        receipt
+    }
+
+    fn base_result() -> BenchmarkResult {
+        BenchmarkResult {
+            name: "semantic_search".to_string(),
+            iterations: 1_000,
+            elapsed_ns: 5_000_000,
+            ns_per_iter: 5_000,
+            throughput: Some(200_000.0),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn receipt_hash_binds_every_measured_field() {
+        let base = receipt_with(base_result()).receipt_hash();
+
+        let mut r = base_result();
+        r.iterations = 999;
+        assert_ne!(base, receipt_with(r).receipt_hash(), "iterations must bind");
+
+        let mut r = base_result();
+        r.elapsed_ns = 5_000_001;
+        assert_ne!(base, receipt_with(r).receipt_hash(), "elapsed_ns must bind");
+
+        let mut r = base_result();
+        r.throughput = Some(200_001.0);
+        assert_ne!(base, receipt_with(r).receipt_hash(), "throughput must bind");
+
+        let mut r = base_result();
+        r.error = Some("timed out".to_string());
+        assert_ne!(base, receipt_with(r).receipt_hash(), "error must bind");
+    }
+
+    #[test]
+    fn receipt_hash_ignores_timestamp_and_note() {
+        let a = receipt_with(base_result());
+        let mut b = receipt_with(base_result());
+        b.timestamp = a.timestamp + chrono::Duration::seconds(3600);
+        b.set_note("rerun with different note");
+        assert_eq!(
+            a.receipt_hash(),
+            b.receipt_hash(),
+            "logically equivalent runs must compare equal"
+        );
+    }
+
+    #[test]
+    fn receipt_hash_is_deterministic() {
+        let r = receipt_with(base_result());
+        assert_eq!(r.receipt_hash(), r.receipt_hash());
     }
 
     #[test]
