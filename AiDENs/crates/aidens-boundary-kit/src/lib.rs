@@ -89,6 +89,7 @@ pub fn parse_json_boundary(
     let mut request = BoundaryCompileRequestV1::new(input);
     request.allow_markdown_fence_repair = policy.allow_markdown_fence_repair;
     request.allow_json_substring_extract = policy.allow_json_substring_extract;
+    request.request_id = request.content_request_id();
 
     let outcome = compile_json_boundary(request);
     if !outcome.accepted {

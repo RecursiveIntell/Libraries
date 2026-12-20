@@ -66,3 +66,52 @@ fn invalid_code_schema_rejects() {
         Err(FibQuantError::CorruptPayload(_))
     ));
 }
+
+#[test]
+fn restored_quantizer_rejects_internally_consistent_wrong_rotation_identity() {
+    let quantizer = quantizer();
+    let mut codebook = quantizer.codebook().clone();
+    codebook.rotation_digest = fib_quant::StoredRotation::new(8, 62)
+        .unwrap()
+        .digest()
+        .unwrap();
+    // A coherently recomputed codebook digest must not vouch for the wrong matrix.
+    codebook.codebook_digest = codebook.compute_digest().unwrap();
+    assert!(matches!(
+        FibQuantizer::from_codebook(codebook),
+        Err(FibQuantError::RotationDigestMismatch { expected, actual })
+            if expected == quantizer.rotation().digest().unwrap() && actual != expected
+    ));
+}
+
+#[test]
+fn restored_quantizer_keeps_wire_identity_and_rejects_another_valid_rotation() {
+    let original = quantizer();
+    let restored = FibQuantizer::from_codebook(
+        bincode::deserialize(&bincode::serialize(original.codebook()).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let input = [0.25, 0.6, -0.1, 0.19, -0.3, 0.87, -0.2, 0.95];
+    let mut code = restored.encode(&input).unwrap();
+    let original_code = original.encode(&input).unwrap();
+    assert_eq!(
+        bincode::serialize(&code).unwrap(),
+        bincode::serialize(&original_code).unwrap()
+    );
+    assert_eq!(code.rotation_digest, restored.rotation().digest().unwrap());
+    assert_eq!(
+        restored.decode(&code).unwrap(),
+        original.decode(&original_code).unwrap()
+    );
+
+    let wrong = fib_quant::StoredRotation::new(8, 62)
+        .unwrap()
+        .digest()
+        .unwrap();
+    code.rotation_digest.clone_from(&wrong);
+    assert!(matches!(
+        restored.decode(&code),
+        Err(FibQuantError::RotationDigestMismatch { expected, actual })
+            if expected == original_code.rotation_digest && actual == wrong
+    ));
+}

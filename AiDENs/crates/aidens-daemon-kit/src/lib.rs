@@ -7,7 +7,8 @@ use aidens_contracts::{
 use aidens_queue_kit::{
     DurableQueueLogV1, QueueEnqueueOutcomeV1, QueueError, QueueLeaseOutcomeV1, QueueSnapshotV1,
 };
-use aidens_schedule_kit::{one_shot_occurrence, ScheduleError};
+use aidens_schedule_kit::{due_occurrences, one_shot_occurrence, ScheduleError};
+pub use aidens_schedule_kit::{DueOccurrencesV1, RecurrenceRuleV1, RecurringScheduleV1};
 use aidens_wake_kit::{wake_signal, WakeError};
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,18 @@ pub enum DaemonError {
     Schedule(#[from] ScheduleError),
     #[error(transparent)]
     Wake(#[from] WakeError),
+}
+
+/// What enqueueing a recurring schedule's due window did.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RecurringEnqueueReportV1 {
+    pub schedule_id: String,
+    pub window_start_exclusive: DateTime<Utc>,
+    pub window_end_inclusive: DateTime<Utc>,
+    pub enqueued: Vec<QueueEnqueueOutcomeV1>,
+    pub missed_count: u64,
+    pub missed_count_is_lower_bound: bool,
+    pub next_due_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +95,40 @@ impl DaemonControllerV1 {
             risk,
         )?;
         Ok(self.queue.enqueue_from_schedule(occurrence)?)
+    }
+
+    /// Enqueue every occurrence of a recurring schedule due in
+    /// `(window_start_exclusive, now]`. Safe to call again for an overlapping
+    /// window: occurrences share idempotency keys, so the queue drops repeats.
+    pub fn enqueue_due_recurring(
+        &self,
+        schedule: &RecurringScheduleV1,
+        window_start_exclusive: DateTime<Utc>,
+        now: DateTime<Utc>,
+        payload: serde_json::Value,
+        risk: CanonicalToolSideEffectClass,
+    ) -> Result<RecurringEnqueueReportV1, DaemonError> {
+        let due = due_occurrences(
+            self.namespace_id(),
+            schedule,
+            window_start_exclusive,
+            now,
+            payload,
+            risk,
+        )?;
+        let mut enqueued = Vec::with_capacity(due.occurrences.len());
+        for occurrence in due.occurrences {
+            enqueued.push(self.queue.enqueue_from_schedule(occurrence)?);
+        }
+        Ok(RecurringEnqueueReportV1 {
+            schedule_id: due.schedule_id,
+            window_start_exclusive: due.window_start_exclusive,
+            window_end_inclusive: due.window_end_inclusive,
+            enqueued,
+            missed_count: due.missed_count,
+            missed_count_is_lower_bound: due.missed_count_is_lower_bound,
+            next_due_at: due.next_due_at,
+        })
     }
 
     pub fn enqueue_wake_signal(
@@ -176,6 +223,50 @@ mod tests {
         assert_eq!(snapshot.jobs.len(), 1);
         assert_eq!(snapshot.jobs[0].state, JobStateV1::Cancelled);
         assert!(restarted.acquire_next("daemon-a", 30).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recurring_schedule_enqueues_due_runs_once_across_overlapping_windows() {
+        let root = temp_root("recurring");
+        let ns = DaemonControllerV1::namespace(&root, "daemon-recurring", "daemon-a");
+        let daemon = DaemonControllerV1::open(&root, ns, "daemon-a").unwrap();
+        let anchor = DateTime::parse_from_rfc3339("2026-12-17T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let schedule = RecurringScheduleV1 {
+            schedule_id: "hourly".into(),
+            rule: RecurrenceRuleV1::Interval {
+                anchor,
+                every_seconds: 3600,
+            },
+            max_catch_up: 3,
+        };
+        let now = anchor + chrono::Duration::minutes(150);
+        let first = daemon
+            .enqueue_due_recurring(
+                &schedule,
+                anchor - chrono::Duration::seconds(1),
+                now,
+                serde_json::json!({"task":"refresh"}),
+                CanonicalToolSideEffectClass::ReadOnly,
+            )
+            .unwrap();
+        assert_eq!(first.enqueued.len(), 3);
+        assert!(first.enqueued.iter().all(|outcome| outcome.enqueued));
+        assert_eq!(first.missed_count, 0);
+
+        let again = daemon
+            .enqueue_due_recurring(
+                &schedule,
+                anchor - chrono::Duration::seconds(1),
+                now,
+                serde_json::json!({"task":"refresh"}),
+                CanonicalToolSideEffectClass::ReadOnly,
+            )
+            .unwrap();
+        assert!(again.enqueued.iter().all(|outcome| !outcome.enqueued));
+        assert_eq!(daemon.snapshot().unwrap().jobs.len(), 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 

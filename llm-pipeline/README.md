@@ -33,14 +33,14 @@ Use `Chain` when the workflow is sequential. Use `agent-graph` when you need con
 
 ## Install in the workspace
 
-This crate is currently a member of the `Libraries` Rust workspace and uses local path dependencies for `llm-output-parser`, `llm-tool-runtime`, and `stack-ids`.
+This crate is currently a member of the `Libraries` Rust workspace and resolves `llm-output-parser` from the registry. The tool runtime, stack IDs, and observation contract use versioned paths so workspace callers share types and one observation sink. Published packages resolve the versions through the registry.
 
 ```bash
 cargo check -p llm-pipeline --all-targets
 cargo test -p llm-pipeline
 ```
 
-For an external consumer, use the package metadata and published source that correspond to the version you have admitted. Do not assume the repository’s path dependencies can be copied unchanged into an unrelated workspace.
+The standalone repository tracks the 0.2.1 release. Use this workspace for 0.3 development. Stage `stack-observation` and `llm-pipeline` together with `cargo package -p stack-observation -p llm-pipeline` before a release. The observation contract must be available first.
 
 ## Quick start: test without a provider
 

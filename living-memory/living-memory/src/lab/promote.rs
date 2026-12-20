@@ -414,7 +414,7 @@ fn enforce_verification_evidence(
             value: format!("{gap:?}"),
         });
     }
-    enforce_raw_artifacts_present(store, &bundle)?;
+    enforce_raw_artifact_integrity(store, &bundle)?;
     enforce_evidence_freshness(config, &evidence_created_at)?;
 
     let Some(assessment) = bundle.assessment else {
@@ -458,25 +458,35 @@ fn enforce_verification_evidence(
     Ok(())
 }
 
-/// A receipt that claims a raw artifact in the store must resolve to a stored
-/// row. Only `tool_receipts` is a store table this crate can resolve; a
-/// `StoreRow` naming any other table cannot be checked and is refused rather
-/// than assumed present. `Inline` payloads are carried by the bundle itself.
-/// `ArtifactPath` receipts are not resolved here (no operator-defined artifact
-/// root exists in this crate).
-fn enforce_raw_artifacts_present(
+/// Check raw evidence at the effectful promotion boundary. For a
+/// `tool_receipts` row the artifact is the receipt sink's `raw_payload_json`,
+/// hashed as stored, not a reconstruction or any output it references.
+/// Refuse paths without an artifact custodian rather than opening a filesystem
+/// path supplied by the evidence bundle.
+fn enforce_raw_artifact_integrity(
     store: &ForgeStore,
     bundle: &ExperimentEvidenceBundle,
 ) -> ForgeResult<()> {
     for receipt in &bundle.receipts {
-        let ReceiptStorage::StoreRow { table, key } = &receipt.storage else {
-            continue;
+        let failure = match &receipt.storage {
+            ReceiptStorage::Inline(payload) => (!receipt.verify_content(payload.as_bytes()))
+                .then_some("inline content digest mismatch"),
+            ReceiptStorage::StoreRow { table, key } if table == "tool_receipts" => {
+                match store.get_tool_receipt(key)? {
+                    Some(row) if receipt.verify_content(row.raw_payload_json.as_bytes()) => None,
+                    Some(_) => Some("store row content digest mismatch"),
+                    None => Some("store row unresolved"),
+                }
+            }
+            ReceiptStorage::StoreRow { .. } => Some("store row unresolved"),
+            ReceiptStorage::ArtifactPath(_) => {
+                Some("filesystem evidence has no artifact custodian")
+            }
         };
-        let resolved = table == "tool_receipts" && store.get_tool_receipt(key)?.is_some();
-        if !resolved {
+        if let Some(reason) = failure {
             return Err(ForgeError::PromotionFailed {
                 criterion: "raw_artifact".into(),
-                value: format!("receipt {} -> {table}:{key} unresolved", receipt.receipt_id),
+                value: format!("receipt {}: {reason}", receipt.receipt_id),
             });
         }
     }

@@ -7,7 +7,7 @@ and compaction operations return in-memory values; the separate `trust_root`
 module can load operator-provisioned public trust-root data from disk. The
 crate does not operate a search index or grant authority by itself.
 
-**Candidate crate metadata:** version `0.3.0` (unreleased on this branch), license [MIT](#license), Rust 2021
+**Source version** `0.3.0` ([migration guide](MIGRATION.md)), license [MIT](#license), Rust 2021
 edition. An MSRV is **not declared**: `Cargo.toml` has no `rust-version` field.
 
 ## Purpose and authority boundary
@@ -291,7 +291,7 @@ These are source APIs, not an installed service or release-certification claim.
 
 ## Public API
 
-This inventory describes the current source tree for the unreleased `0.3.0` candidate; it is not a compatibility or release statement. The crate root re-exports the common
+This inventory describes the current source tree for the `0.3.0` source; it is not a compatibility or release statement. The crate root re-exports the common
 surface; the public modules (`budget`, `candidate`, `envelope`, `error`, `ids`, `ledger`,
 `receipt`, `trust_root`, `types`, and `v2_admission`) also expose their module-level public items.
 
