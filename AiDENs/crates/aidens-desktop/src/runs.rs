@@ -1,13 +1,25 @@
 //! Start an agent run in-process with the same function `aidens-cli agent
 //! run` uses, so a desktop run writes the same run directory, run bundle and
-//! receipts as a command-line run.
+//! receipts as a command-line run. There is no desktop-only provider route:
+//! the Ollama route, the probe receipt and the durable memory root are passed
+//! through the CLI's `agent_run_with_options`.
 
-use crate::approvals::approved_decisions;
+use crate::approvals::{approved_decisions, load_revocations};
 use crate::workspace::DesktopWorkspaceV1;
+use aidens_cli::{AgentOllamaRouteV1, AgentRunOptionsV1};
 use aidens_contracts::{ApprovalDecisionV1, RecordIdMaterial};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use std::path::PathBuf;
+
+/// The provider and memory route this desktop was started with. Explicit
+/// config only: an empty route means the agent spec's own policy decides, and
+/// a `local` agent with no Ollama route abstains (typed), never mocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunRouteV1 {
+    pub ollama: Option<AgentOllamaRouteV1>,
+    pub memory_store_root: Option<String>,
+}
 
 /// What the operator asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,9 +81,11 @@ pub fn prepare_run(
 pub fn start_run_blocking(
     workspace: &DesktopWorkspaceV1,
     request: &RunRequestV1,
+    route: &RunRouteV1,
     started_at: DateTime<Utc>,
 ) -> Result<StartedRunV1> {
     let (spec_path, permits) = prepare_run(workspace, request)?;
+    let revocations = load_revocations(workspace)?;
     let run_dir_name = run_dir_name(request, started_at);
     let run_dir = workspace.run_dir(&run_dir_name)?;
     if run_dir.exists() {
@@ -87,13 +101,18 @@ pub fn start_run_blocking(
     } else {
         Some(serde_json::to_string(&permits).context("failed to encode permits")?)
     };
-    let cli_summary = aidens_cli::agent_run_command(
+    let cli_summary = aidens_cli::agent_run_with_options(
         &spec_path.display().to_string(),
         &task_path.display().to_string(),
         &run_dir.display().to_string(),
-        None,
-        permit_json,
-        None,
+        AgentRunOptionsV1 {
+            sandbox_root: None,
+            permit_json,
+            mock_response: None,
+            memory_store_root: route.memory_store_root.clone(),
+            ollama: route.ollama.clone(),
+            revocations,
+        },
     )?;
     Ok(StartedRunV1 {
         run_dir_name,
@@ -106,12 +125,13 @@ pub fn start_run_blocking(
 pub async fn start_run(
     workspace: DesktopWorkspaceV1,
     request: RunRequestV1,
+    route: RunRouteV1,
 ) -> Result<StartedRunV1> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("aidens-desktop-run".into())
         .spawn(move || {
-            let result = start_run_blocking(&workspace, &request, Utc::now());
+            let result = start_run_blocking(&workspace, &request, &route, Utc::now());
             let _sent = sender.send(result);
         })
         .context("failed to start the run thread")?;

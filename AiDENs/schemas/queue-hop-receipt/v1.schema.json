@@ -6,31 +6,74 @@
       "type": "string"
     },
     "JobStateV1": {
-      "enum": [
-        "queued",
-        "leased",
-        "running",
-        "completed",
-        "retrying",
-        "cancelled",
-        "poisoned"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "queued",
+            "leased",
+            "running",
+            "completed",
+            "retrying",
+            "cancelled",
+            "poisoned"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Quarantine: an effect started under a lease that expired without a recorded outcome. The effect may or may not have happened. Never re-leased; only an operator action (cancel) leaves this state.",
+          "enum": [
+            "outcome-unknown"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "QueueHopKindV1": {
-      "enum": [
-        "enqueued",
-        "lease-acquired",
-        "lease-stolen",
-        "executed",
-        "retried",
-        "cancelled",
-        "duplicate-suppressed",
-        "safe-mode-blocked",
-        "drained",
-        "poisoned"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "enqueued",
+            "lease-acquired",
+            "lease-stolen",
+            "executed",
+            "retried",
+            "cancelled",
+            "duplicate-suppressed",
+            "safe-mode-blocked",
+            "drained",
+            "poisoned"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The effect for the leased attempt was marked started (before execution).",
+          "enum": [
+            "effect-started"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The effect for the leased attempt recorded a success outcome.",
+          "enum": [
+            "effect-succeeded"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The effect for the leased attempt recorded a failure outcome.",
+          "enum": [
+            "effect-failed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A started effect's lease expired with no outcome: quarantined.",
+          "enum": [
+            "outcome-unknown"
+          ],
+          "type": "string"
+        }
+      ]
     }
   },
   "properties": {

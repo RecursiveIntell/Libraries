@@ -52,6 +52,21 @@ The scaffold command uses an available AiDENs source checkout. If you moved the
 CLI or the checkout, set `AIDENS_SOURCE_DIR` to the absolute path of the checkout's
 `AiDENs/crates/aidens` directory before generating the app.
 
+Generated apps ship a `Cargo.lock` derived from the source checkout and must build
+with `cargo build --locked`. There are two dependency sources:
+
+- `Path` (default): the generated `Cargo.toml` points at the checkout's absolute
+  path. The app needs that checkout to remain in place.
+- `Git`: set `AIDENS_GIT_URL` to an explicit remote and `AIDENS_GIT_REV` to the exact
+  commit that is the checkout's `HEAD`. The checkout must be clean (no uncommitted
+  tracked changes) or generation is refused. The app then depends on the pinned
+  commit, not on the checkout's path. No URL is guessed.
+
+This has been demonstrated against a local `file://` remote holding the same tree,
+with the checkout moved away. It has not been demonstrated against the hosted
+repository history, and it is not a distribution artifact: `package install-smoke`
+and `package readiness` remain non-passing.
+
 ## Example Truth
 
 - `examples/agents/local-coding-agent` is the primary supported-local AgentSpec fixture.

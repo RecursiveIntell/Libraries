@@ -1,7 +1,8 @@
 use super::*;
 use aidens_contracts::{
-    ArtifactId, ArtifactKindV1, CanonicalToolSideEffectClass, PermitGrantV1, ProviderRouteKindV1,
-    RetrievalPolicyV1, RuntimeViewModeV1, ToolInvocationReportV1, TurnFinalStateV1, TurnModeV1,
+    AgentSpecProviderPolicyV1, ArtifactId, ArtifactKindV1, CanonicalToolSideEffectClass,
+    PermitGrantV1, ProviderRouteKindV1, RetrievalPolicyV1, RuntimeViewModeV1,
+    ToolInvocationReportV1, TurnFinalStateV1, TurnModeV1,
 };
 
 #[test]
@@ -70,9 +71,11 @@ async fn p30_agency_nudge_ledger_poison_recovery_is_receipted() {
 
     let output = runner.run(AiDENsRunInput::new("hello")).await.unwrap();
 
-    assert!(output.agency_policy_reports.iter().any(|report| report
-        .reason_codes()
-        .contains(&"agency-nudge-ledger-poison-recovered".into())));
+    assert!(output.agency_policy_reports.iter().any(|report| {
+        report
+            .reason_codes()
+            .contains(&"agency-nudge-ledger-poison-recovered".into())
+    }));
 }
 
 #[tokio::test]
@@ -584,9 +587,9 @@ async fn p10_runner_can_apply_patch_with_scoped_permit() {
     let tools = ToolRegistryV1::safe_coding_with_dispatchers(&dir).unwrap();
     let diff = "--- a/README.md\n+++ b/README.md\n@@\n-hello p10\n+hello p10 runner\n";
     let mock_script = format!(
-            "{{\"tool_call\":{{\"tool_id\":\"aidens:patch-apply:1\",\"input\":{{\"diff\":{}}}}}}}\n---aidens-next-response---\npatched: {{{{last_tool_content}}}}",
-            serde_json::to_string(diff).unwrap()
-        );
+        "{{\"tool_call\":{{\"tool_id\":\"aidens:patch-apply:1\",\"input\":{{\"diff\":{}}}}}}}\n---aidens-next-response---\npatched: {{{{last_tool_content}}}}",
+        serde_json::to_string(diff).unwrap()
+    );
     let grant = PermitGrantV1::scoped(
         CanonicalToolSideEffectClass::Write,
         "aidens:patch-apply:1",
@@ -644,7 +647,7 @@ fn p26_loop_spec_with_tools(
         support_label: AgentSpecSupportLabelV1::SupportedLocal,
         profile: "coding".into(),
         provider_policy: aidens_contracts::AgentSpecProviderPolicyV1 {
-            provider: AgentProviderModeV1::Local,
+            provider: AgentProviderModeV1::Mock,
             cloud_allowed: false,
             fallback_allowed: false,
         },
@@ -779,7 +782,9 @@ fn scoped_grant_for(
 #[tokio::test]
 async fn p26_plan_act_verify_loop_canonical_memory_grounding_collects_evidence() {
     let spec = p26_loop_spec(true, AgentMemoryModeV1::CanonicalSeam, false);
-    let loopv = PlanActVerifyLoopV1::new(spec).provider_mock_response("final");
+    let loopv = PlanActVerifyLoopV1::new(spec)
+        .fixture_grounding_for_tests()
+        .provider_mock_response("final");
     let output = loopv
         .execute("agent memory grounding fixture content")
         .await
@@ -821,8 +826,18 @@ async fn p26_plan_act_verify_loop_memory_disabled_skips_grounding_evidence() {
 }
 
 #[tokio::test]
-async fn phase06_local_policy_mock_fixture_is_receipt_disclosed() {
+async fn phase06_mock_policy_fixture_is_receipt_disclosed() {
+    // Local never executes the mock. The explicit mock fixture is now
+    // disclosed only under AgentProviderModeV1::Mock policy.
     let spec = p26_loop_spec(false, AgentMemoryModeV1::Fixture, false);
+    let spec = AgentSpecV1 {
+        provider_policy: AgentSpecProviderPolicyV1 {
+            provider: AgentProviderModeV1::Mock,
+            cloud_allowed: false,
+            fallback_allowed: false,
+        },
+        ..spec
+    };
     let loopv = PlanActVerifyLoopV1::new(spec).provider_mock_response("final");
     let output = loopv.execute("finish").await.unwrap();
 
@@ -860,9 +875,94 @@ async fn p26_plan_act_verify_loop_provider_config_must_be_present() {
 }
 
 #[tokio::test]
-async fn p26_plan_act_verify_loop_canonical_memory_no_results_abstains() {
+async fn durable_grounding_without_store_root_abstains_and_never_uses_fixture() {
+    // Fail-closed: CanonicalSeam with no operator root must NOT silently fall
+    // back to the temp-dir fixture. It must abstain with a typed reason.
     let spec = p26_loop_spec(true, AgentMemoryModeV1::CanonicalSeam, false);
     let loopv = PlanActVerifyLoopV1::new(spec).provider_mock_response("final");
+    let output = loopv
+        .execute("agent memory grounding fixture content")
+        .await
+        .expect("loop returns abstention output, not a process error");
+    assert!(
+        matches!(output.outcome, PlanActVerifyOutcomeV1::Abstained),
+        "no durable root must abstain, got {:?}",
+        output.outcome
+    );
+    assert!(
+        output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r.contains("durable-memory-store-root-not-configured")),
+        "typed not-configured reason expected: {:?}",
+        output.memory_grounding_receipts
+    );
+    assert!(
+        !output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r.contains("aidens-p26-memory-")),
+        "fixture temp-dir must not appear: {:?}",
+        output.memory_grounding_receipts
+    );
+}
+
+#[tokio::test]
+async fn durable_grounding_with_root_queries_root_and_records_injection_receipts() {
+    // Run-path injection: a configured durable root is queried; the receipts
+    // name the root and record the injected/none outcome; no fixture import.
+    let root = std::env::temp_dir().join(format!(
+        "aidens-run-durable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let spec = p26_loop_spec(true, AgentMemoryModeV1::CanonicalSeam, false);
+    // Labelled mock embedder: this witness is about routing and receipts and
+    // must not depend on a live embedding service.
+    let loopv = PlanActVerifyLoopV1::new(spec)
+        .memory_store_root(&root)
+        .memory_mock_embedder_not_semantic()
+        .provider_mock_response("final");
+    let output = loopv
+        .execute("durable run injection probe")
+        .await
+        .expect("loop executes");
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r.starts_with("memory-grounding:durable-root:")),
+        "durable root must be receipted: {:?}",
+        output.memory_grounding_receipts
+    );
+    assert!(
+        output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r == "memory-grounding:durable-injected:none"),
+        "empty durable store must receipt zero injections: {:?}",
+        output.memory_grounding_receipts
+    );
+    assert!(
+        !output
+            .memory_grounding_receipts
+            .iter()
+            .any(|r| r.contains("aidens-p26-memory-")),
+        "durable path must not touch the temp fixture: {:?}",
+        output.memory_grounding_receipts
+    );
+}
+
+#[tokio::test]
+async fn p26_plan_act_verify_loop_canonical_memory_no_results_abstains() {
+    let spec = p26_loop_spec(true, AgentMemoryModeV1::CanonicalSeam, false);
+    let loopv = PlanActVerifyLoopV1::new(spec)
+        .fixture_grounding_for_tests()
+        .provider_mock_response("final");
     let output = loopv
         .execute("non-existent-memory-seam-query-phrase")
         .await
@@ -1447,4 +1547,492 @@ async fn plan_act_verify_receipt_ids_are_content_derived_and_repeatable() {
         .await
         .unwrap();
     assert_ne!(abstention_id(&first), abstention_id(&other));
+}
+
+// ---- runner-level canary through the real turn loop (RED-first witness) ----
+
+fn tool_role_canary() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("CANARY-{:x}-{:x}", nanos, std::process::id())
+}
+
+fn g2_find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Reads one full HTTP request (headers plus Content-Length body).
+fn g2_read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let read = stream.read(&mut chunk).unwrap();
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(end) = g2_find_subslice(&buf, b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    buf
+}
+
+/// Fake Ollama. Turn 1 returns a native `repo-read` tool call. Turn 2 answers
+/// ONLY from the content of the `tool`-role message it received, so a canary in
+/// the final output proves the file content reached the model over the wire.
+/// Accepts one connection or fails with a clear message after `within`. A blocking
+/// `accept()` turns a mutated/unreached path into a hang rather than a failure.
+fn accept_within(
+    listener: &std::net::TcpListener,
+    within: std::time::Duration,
+) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "fixture received no HTTP request within {within:?}: the provider never reached the wire"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("fixture accept failed: {error}"),
+        }
+    }
+}
+
+fn g2_spawn_model(
+    turn_limit: usize,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = recorded.clone();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..turn_limit {
+            let mut stream = accept_within(&listener, std::time::Duration::from_secs(10));
+            let raw = g2_read_request(&mut stream);
+            let split = g2_find_subslice(&raw, b"\r\n\r\n").unwrap() + 4;
+            let body: serde_json::Value = serde_json::from_slice(&raw[split..]).unwrap();
+            let tool_text = body["messages"]
+                .as_array()
+                .and_then(|messages| messages.iter().find(|m| m["role"] == "tool"))
+                .and_then(|m| m["content"].as_str().map(str::to_string));
+            sink.lock().unwrap().push(body);
+            let reply = match tool_text {
+                None => serde_json::json!({
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"function": {
+                            "name": "aidens_repo-read_1",
+                            "arguments": {"path": "README.md"}
+                        }}]
+                    }
+                }),
+                Some(tool_text) => serde_json::json!({
+                    "message": {
+                        "role": "assistant",
+                        "content": format!("FINAL-FROM-TOOL {tool_text}")
+                    }
+                }),
+            }
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            )
+            .unwrap();
+        }
+    });
+    (base_url, recorded, handle)
+}
+
+fn g2_sandbox_with_readme(canary: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("aidens-g2-{}-{}", std::process::id(), canary));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("README.md"), format!("{canary}\n")).unwrap();
+    root
+}
+
+#[tokio::test]
+async fn ollama_repo_read_canary_reaches_model_via_tool_role() {
+    let canary = tool_role_canary();
+    let sandbox = g2_sandbox_with_readme(&canary);
+    let receipts = std::env::temp_dir().join(format!("aidens-g2-receipts-{canary}"));
+    let (base_url, bodies, server) = g2_spawn_model(2);
+
+    let provider = aidens_provider_kit::OllamaProvider::new(base_url, "qwen3.5:2b")
+        .unwrap()
+        .with_native_tool_calling(true);
+    let tools = ToolRegistryV1::safe_coding_with_dispatchers(&sandbox).unwrap();
+    let runner = AiDENsRunner::builder()
+        .app_id("g2-canary")
+        .provider(std::sync::Arc::new(provider))
+        .tools(tools)
+        .canonical_receipt_log_config(CanonicalEventLogConfig::for_root(&receipts))
+        .build()
+        .unwrap();
+
+    let output = runner
+        .run(AiDENsRunInput::new(
+            "Read README.md and report what it says.",
+        ))
+        .await
+        .unwrap();
+    server.join().unwrap();
+
+    assert!(
+        output.text.contains(&canary),
+        "final output must derive from the tool result; got: {}",
+        output.text
+    );
+    let recorded = bodies.lock().unwrap();
+    assert_eq!(recorded.len(), 2, "turn1 (tool call) and turn2 (answer)");
+    let tool_message = recorded[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("turn2 carries a tool-role message");
+    assert!(tool_message["content"].as_str().unwrap().contains(&canary));
+    assert!(recorded[1]["tools"].as_array().is_some());
+    assert!(!recorded[0].to_string().contains(&canary));
+    let _ = std::fs::remove_dir_all(&sandbox);
+    let _ = std::fs::remove_dir_all(&receipts);
+}
+
+#[tokio::test]
+async fn ollama_repo_read_canary_absent_when_tools_not_exposed() {
+    let canary = tool_role_canary();
+    let sandbox = g2_sandbox_with_readme(&canary);
+    let receipts = std::env::temp_dir().join(format!("aidens-g2-noexpose-{canary}"));
+    let (base_url, bodies, server) = g2_spawn_model(1);
+
+    let provider = aidens_provider_kit::OllamaProvider::new(base_url, "qwen3.5:2b")
+        .unwrap()
+        .with_native_tool_calling(true);
+    // Explicit empty registry: the builder default exposes repo-read, so the
+    // negative control must opt out of tools to prove nothing is exposed.
+    let runner = AiDENsRunner::builder()
+        .app_id("g2-canary-negative")
+        .provider(std::sync::Arc::new(provider))
+        .tools(ToolRegistryV1::default())
+        .canonical_receipt_log_config(CanonicalEventLogConfig::for_root(&receipts))
+        .build()
+        .unwrap();
+
+    let _ = runner.run(AiDENsRunInput::new("Say hello.")).await;
+    server.join().unwrap();
+
+    let recorded = bodies.lock().unwrap();
+    assert!(!recorded[0].to_string().contains(&canary));
+    assert!(recorded[0].get("tools").is_none());
+    let _ = std::fs::remove_dir_all(&sandbox);
+    let _ = std::fs::remove_dir_all(&receipts);
+}
+
+// ---- Local policy must not silently substitute the mock (RED-first) ----
+
+#[tokio::test]
+async fn local_policy_without_ollama_config_is_typed_unavailable_not_mock() {
+    // Local with a mock fixture response present must NOT execute the mock.
+    let spec = p26_loop_spec(false, AgentMemoryModeV1::Fixture, false);
+    let spec = AgentSpecV1 {
+        provider_policy: AgentSpecProviderPolicyV1 {
+            provider: AgentProviderModeV1::Local,
+            cloud_allowed: false,
+            fallback_allowed: false,
+        },
+        ..spec
+    };
+    let loopv = PlanActVerifyLoopV1::new(spec).provider_mock_response("MOCK-MUST-NOT-RUN");
+    let output = loopv.execute("finish").await.unwrap();
+
+    assert!(!matches!(output.outcome, PlanActVerifyOutcomeV1::Success));
+    let rendered = format!("{output:?}");
+    assert!(
+        !rendered.contains("MOCK-MUST-NOT-RUN"),
+        "mock fixture must never execute for Local policy"
+    );
+    assert!(
+        rendered.contains("local-provider-boundary-unavailable")
+            || rendered.contains("ollama-model-missing"),
+        "typed unavailable reason must be receipted"
+    );
+}
+
+#[tokio::test]
+async fn local_policy_with_ollama_config_routes_to_real_ollama() {
+    let canary = tool_role_canary();
+    let sandbox = g2_sandbox_with_readme(&canary);
+    let (base_url, bodies, server) = g2_spawn_model(1);
+    let spec = p26_loop_spec(false, AgentMemoryModeV1::Fixture, false);
+    let spec = AgentSpecV1 {
+        provider_policy: AgentSpecProviderPolicyV1 {
+            provider: AgentProviderModeV1::Local,
+            cloud_allowed: false,
+            fallback_allowed: false,
+        },
+        ..spec
+    };
+    let mut local = aidens_provider_kit::ProviderSpecV1::new("ollama");
+    local.model = Some("qwen3.5:2b".into());
+    local.base_url = Some(base_url);
+    let loopv = PlanActVerifyLoopV1::new(spec)
+        .local_provider(local)
+        .provider_mock_response("MOCK-MUST-NOT-RUN");
+    let _ = loopv.execute("finish").await.unwrap();
+    server.join().unwrap();
+
+    let recorded = bodies.lock().unwrap();
+    assert!(
+        !recorded.is_empty(),
+        "Local policy with ollama config must reach the real HTTP boundary"
+    );
+    let _ = std::fs::remove_dir_all(&sandbox);
+}
+
+// ---- run-path durable memory grounding (`aidens run` + `[memory].store_root`) ----
+
+struct PromptCapturingProvider {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl AiDENsProvider for PromptCapturingProvider {
+    fn provider_kind(&self) -> &str {
+        "mock"
+    }
+
+    fn model(&self) -> Option<&str> {
+        None
+    }
+
+    fn capabilities(&self) -> aidens_provider_kit::ProviderCapabilitiesV1 {
+        aidens_provider_kit::ProviderCapabilitiesV1::executable_by_backend(self.provider_kind())
+    }
+
+    async fn complete(
+        &self,
+        request: AiDENsCompletionRequestV1,
+    ) -> anyhow::Result<AiDENsCompletionResponseV1> {
+        let joined = request
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.seen.lock().unwrap().push(joined);
+        Ok(AiDENsCompletionResponseV1 {
+            text: "answered".into(),
+            provider_kind: "mock".into(),
+            model: None,
+            tool_calls: Vec::new(),
+            prompt_eval_count: None,
+            eval_count: None,
+        })
+    }
+}
+
+fn run_memory_root(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "aidens-run-memory-{name}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    root
+}
+
+fn mock_embedder() -> aidens_memory_kit::durable::EmbedderChoiceV1 {
+    aidens_memory_kit::durable::EmbedderChoiceV1::MockDeterministicNotSemantic { dimensions: 64 }
+}
+
+async fn run_with_memory(
+    grounding: Option<RunMemoryGroundingV1>,
+    receipts: &std::path::Path,
+    prompt: &str,
+) -> (anyhow::Result<AiDENsRunOutput>, Vec<String>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = AiDENsRunner::builder()
+        .app_id("run-memory")
+        .provider(Arc::new(PromptCapturingProvider { seen: seen.clone() }))
+        .tools(ToolRegistryV1::default())
+        .canonical_receipt_log_config(CanonicalEventLogConfig::for_root(
+            receipts.display().to_string(),
+        ));
+    if let Some(grounding) = grounding {
+        builder = builder.memory_grounding(grounding);
+    }
+    let runner = builder.build().unwrap();
+    let output = runner.run(AiDENsRunInput::new(prompt)).await;
+    let prompts = seen.lock().unwrap().clone();
+    (output, prompts)
+}
+
+/// Mock embedder: this asserts identity and plumbing, not semantic quality.
+#[tokio::test]
+async fn run_path_injects_a_remembered_fact_into_the_model_prompt() {
+    let root = run_memory_root("inject");
+    let canary = format!("RUNMEM-{}", std::process::id());
+    let fact_id = {
+        let store =
+            aidens_memory_kit::durable::DurableMemoryStore::open(&root, mock_embedder()).unwrap();
+        store
+            .add_fact("app-a", &format!("the launch code word is {canary}"), None)
+            .await
+            .unwrap()
+    };
+    let grounding = RunMemoryGroundingV1 {
+        store_root: root.clone(),
+        namespace: "app-a".into(),
+        embedder: mock_embedder(),
+        required: false,
+        top_k: 3,
+    };
+    let (output, prompts) = run_with_memory(
+        Some(grounding),
+        &root.join("receipts"),
+        &format!("the launch code word is {canary}"),
+    )
+    .await;
+    let output = output.unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("[REMEMBERED CONTEXT begin"),
+        "prompt must carry the remembered block: {}",
+        prompts[0]
+    );
+    assert!(prompts[0].matches(canary.as_str()).count() >= 2);
+    assert!(
+        output
+            .receipt
+            .warnings
+            .contains(&format!("memory-grounding:durable-injected:{fact_id}")),
+        "{:?}",
+        output.receipt.warnings
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn run_path_does_not_inject_another_namespaces_fact() {
+    let root = run_memory_root("isolation");
+    let canary = format!("RUNMEM-ISO-{}", std::process::id());
+    {
+        let store =
+            aidens_memory_kit::durable::DurableMemoryStore::open(&root, mock_embedder()).unwrap();
+        store
+            .add_fact("app-b", &format!("secret {canary}"), None)
+            .await
+            .unwrap();
+    }
+    let grounding = RunMemoryGroundingV1 {
+        store_root: root.clone(),
+        namespace: "app-a".into(),
+        embedder: mock_embedder(),
+        required: false,
+        top_k: 3,
+    };
+    let (output, prompts) = run_with_memory(
+        Some(grounding),
+        &root.join("receipts"),
+        "what is the secret",
+    )
+    .await;
+    let output = output.unwrap();
+    assert!(!prompts[0].contains(&canary), "{}", prompts[0]);
+    assert!(!prompts[0].contains("[REMEMBERED CONTEXT begin"));
+    assert!(output
+        .receipt
+        .warnings
+        .contains(&"memory-grounding:durable-injected:none".to_string()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn run_path_without_grounding_config_leaves_the_prompt_untouched() {
+    let root = run_memory_root("off");
+    let (output, prompts) = run_with_memory(None, &root.join("receipts"), "plain prompt").await;
+    let output = output.unwrap();
+    assert_eq!(prompts[0], "plain prompt");
+    assert!(!output
+        .receipt
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("memory-grounding:")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The operator's canonical memory store must never be opened by an app.
+#[tokio::test]
+async fn run_path_optional_memory_refusal_is_receipted_and_required_fails_closed() {
+    let receipts = run_memory_root("refused");
+    let home = std::env::var("HOME").unwrap();
+    let canonical = std::path::PathBuf::from(home).join(".ares/semantic-memory.db");
+    let grounding = |required| RunMemoryGroundingV1 {
+        store_root: canonical.clone(),
+        namespace: "app-a".into(),
+        embedder: mock_embedder(),
+        required,
+        top_k: 3,
+    };
+    let (output, prompts) = run_with_memory(
+        Some(grounding(false)),
+        &receipts.join("opt"),
+        "plain prompt",
+    )
+    .await;
+    let output = output.unwrap();
+    assert_eq!(prompts[0], "plain prompt");
+    assert!(
+        output
+            .receipt
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("memory-grounding:refused:")),
+        "{:?}",
+        output.receipt.warnings
+    );
+
+    let (output, prompts) =
+        run_with_memory(Some(grounding(true)), &receipts.join("req"), "plain prompt").await;
+    let error = output.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("memory-grounding-required-failed"),
+        "{error:#}"
+    );
+    assert!(
+        prompts.is_empty(),
+        "required memory failure must not call the model"
+    );
+    let _ = std::fs::remove_dir_all(&receipts);
 }

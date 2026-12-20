@@ -1,15 +1,72 @@
 use super::*;
 
 pub fn new_app(profile: &str, destination: &str) -> Result<String> {
+    new_app_with_model(profile, destination, None)
+}
+
+/// `aidens new <profile> <dir> [--ollama-model M [--ollama-base-url U]]`.
+pub fn new_app_with_model(
+    profile: &str,
+    destination: &str,
+    model: Option<ScaffoldModelV1>,
+) -> Result<String> {
     let profile = parse_profile(profile)?;
-    let summary = scaffold_project_at(profile, Path::new(destination))?;
+    let summary = scaffold_project_with_model(profile, Path::new(destination), model.as_ref())?;
+    let provider = match &model {
+        Some(model) => format!("ollama {} at {}", model.model, model.base_url),
+        None if profile == AiDENsProfile::CodingAgent => {
+            "mock fixture (pass --ollama-model for a real local model)".to_string()
+        }
+        None => "disabled (pass --ollama-model for a real local model)".to_string(),
+    };
     Ok(format!(
-        "AiDENs new\nprofile: {}\nname: {}\ncreated: {}\nfiles: {:?}",
+        "AiDENs new\nprofile: {}\nname: {}\nprovider: {provider}\ncreated: {}\nfiles: {:?}",
         profile.id(),
         summary.package_name,
         summary.app_dir.display(),
         summary.files
     ))
+}
+
+/// A local model the generated app should talk to. Never guessed: it is
+/// written only when the operator names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScaffoldModelV1 {
+    pub model: String,
+    pub base_url: String,
+}
+
+/// Turn deadline written next to a real local model. The 30 s runner default
+/// suits the mock fixture; a local model doing a tool round trip needs more.
+pub const SCAFFOLD_LOCAL_MODEL_TURN_DEADLINE_SECONDS: u64 = 300;
+
+pub const SCAFFOLD_DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
+
+fn validate_scaffold_model(model: &ScaffoldModelV1) -> Result<()> {
+    if model.model.trim().is_empty() {
+        bail!("--ollama-model must not be empty");
+    }
+    // Authority is everything up to the first '/', '?' or '#'. Userinfo is
+    // refused outright: `http://localhost:x@evil.example` has host
+    // `evil.example`, not `localhost`.
+    let rest = model
+        .base_url
+        .strip_prefix("http://")
+        .or_else(|| model.base_url.strip_prefix("https://"))
+        .unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some(_) => "",
+        None => authority,
+    };
+    if authority.contains('@') || !matches!(host, "127.0.0.1" | "localhost") {
+        bail!(
+            "generated apps only accept a loopback model endpoint (http://127.0.0.1[:port] or http://localhost[:port]); got {}. Edit aidens.toml deliberately for anything else",
+            model.base_url
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,22 +82,39 @@ pub fn scaffold_project(
     destination_root: &Path,
 ) -> Result<ScaffoldSummary> {
     let package_name = sanitize_package_name(name)?;
-    scaffold_project_inner(profile, destination_root.join(&package_name), package_name)
+    scaffold_project_inner(
+        profile,
+        destination_root.join(&package_name),
+        package_name,
+        None,
+    )
 }
 
 pub fn scaffold_project_at(profile: AiDENsProfile, app_dir: &Path) -> Result<ScaffoldSummary> {
+    scaffold_project_with_model(profile, app_dir, None)
+}
+
+pub fn scaffold_project_with_model(
+    profile: AiDENsProfile,
+    app_dir: &Path,
+    model: Option<&ScaffoldModelV1>,
+) -> Result<ScaffoldSummary> {
+    if let Some(model) = model {
+        validate_scaffold_model(model)?;
+    }
     let name = app_dir
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow::anyhow!("destination must include an app directory name"))?;
     let package_name = sanitize_package_name(name)?;
-    scaffold_project_inner(profile, app_dir.to_path_buf(), package_name)
+    scaffold_project_inner(profile, app_dir.to_path_buf(), package_name, model)
 }
 
 pub(crate) fn scaffold_project_inner(
     profile: AiDENsProfile,
     app_dir: PathBuf,
     package_name: String,
+    model: Option<&ScaffoldModelV1>,
 ) -> Result<ScaffoldSummary> {
     if app_dir.exists() {
         bail!("target app directory already exists: {}", app_dir.display());
@@ -53,13 +127,30 @@ pub(crate) fn scaffold_project_inner(
     cfg.memory_mode = plan.memory_mode;
     cfg.receipt_level = plan.receipt_level;
     cfg.provider = scaffold_provider_config(profile);
+    if let Some(model) = model {
+        cfg.provider = ProviderConfigV1 {
+            kind: "ollama".into(),
+            model: Some(model.model.clone()),
+            api_key: None,
+            base_url: Some(model.base_url.clone()),
+            mock_response: None,
+        };
+        cfg.budget.turn_deadline_seconds = Some(SCAFFOLD_LOCAL_MODEL_TURN_DEADLINE_SECONDS);
+    }
     cfg.receipts.store_root = Some(format!("target/aidens-receipts/{package_name}"));
+    // A profile that uses memory is generated with the durable root it needs,
+    // so it runs as generated. The root is the app's own; the operator's
+    // canonical memory store is refused by the owner adapter.
+    if cfg.memory_mode != MemoryModeV1::Disabled {
+        cfg.memory.store_root = Some(format!("target/aidens-memory/{package_name}"));
+    }
     cfg.tools.sandbox_root = Some(scaffold_sandbox_root(&app_dir)?.display().to_string());
     cfg.tools.enabled_bundles = scaffold_tool_bundles(profile, &plan.enabled_tool_bundles);
 
     let files = vec![
         "aidens-scaffold-manifest.json".to_string(),
         "Cargo.toml".to_string(),
+        "Cargo.lock".to_string(),
         "aidens.toml".to_string(),
         "README.md".to_string(),
         "AGENT.md".to_string(),
@@ -69,16 +160,21 @@ pub(crate) fn scaffold_project_inner(
         "src/main.rs".to_string(),
         "tests/smoke.rs".to_string(),
     ];
-    let aidens_source = workspace_aidens_crate_path()?;
-    let cargo_toml = render_cargo_toml(&package_name, &aidens_source)?;
+    let dep_source = scaffold_dependency_source()?;
+    let cargo_toml = render_cargo_toml(&package_name, &dep_source)?;
+    let cargo_lock = scaffold_cargo_lock(&dep_source, &cargo_toml)?;
     let payloads = vec![
         (
             "aidens-scaffold-manifest.json",
             render_scaffold_manifest(profile, &package_name, &files)?,
         ),
         ("Cargo.toml", cargo_toml),
+        ("Cargo.lock", cargo_lock),
         ("aidens.toml", cfg.to_toml_string()?),
-        ("README.md", render_generated_readme(&package_name)),
+        (
+            "README.md",
+            render_generated_readme(&package_name, profile, &cfg),
+        ),
         ("AGENT.md", render_generated_agent_doc(&package_name)),
         ("docs/tools.md", render_tools_doc()),
         ("docs/permits.md", render_permits_doc()),
@@ -295,11 +391,207 @@ pub(crate) fn validate_aidens_crate_root(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn render_cargo_toml(package_name: &str, aidens_path: &Path) -> Result<String> {
-    let path = aidens_path
-        .to_str()
-        .ok_or_else(|| anyhow!("AiDENs source path is not UTF-8"))?;
-    let path_value = toml::Value::String(path.to_owned());
+/// Where the generated app obtains the `aidens` crate.
+///
+/// `Path` is the development default (an absolute checkout path). `Git` pins an
+/// exact commit of an explicit remote, so the app no longer depends on the
+/// checkout's location once it is generated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencySource {
+    Path(PathBuf),
+    Git { url: String, rev: String },
+}
+
+/// A git checkout resolved to an exact commit, with its lock file captured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGitCheckout {
+    pub rev: String,
+    pub seed_lock: Vec<u8>,
+}
+
+/// Select the dependency source from the environment.
+///
+/// `AIDENS_GIT_URL` (with an exact `AIDENS_GIT_REV`) selects `Git`; `AIDENS_SOURCE_DIR`
+/// (or the sibling crate) selects `Path`. Nothing is guessed: a git URL without a
+/// revision is a typed error.
+pub(crate) fn scaffold_dependency_source() -> Result<DependencySource> {
+    if let Some(url) = std::env::var_os("AIDENS_GIT_URL") {
+        let url = url
+            .into_string()
+            .map_err(|_| anyhow!("AIDENS_GIT_URL is not UTF-8"))?;
+        let rev = std::env::var("AIDENS_GIT_REV")
+            .map_err(|_| anyhow!("AIDENS_GIT_URL requires AIDENS_GIT_REV (exact commit)"))?;
+        let crate_path = workspace_aidens_crate_path()?;
+        let resolved = resolve_git_checkout(&crate_path, &url)?;
+        if resolved.rev != rev {
+            bail!(
+                "AIDENS_GIT_REV {rev} does not match the source checkout HEAD {}",
+                resolved.rev
+            );
+        }
+        return Ok(DependencySource::Git {
+            url,
+            rev: resolved.rev,
+        });
+    }
+    Ok(DependencySource::Path(workspace_aidens_crate_path()?))
+}
+
+/// Resolve the exact HEAD commit of the AiDENs checkout that contains `crate_dir`.
+/// Refuses a non-repository or a dirty tree: the pinned commit must be the source.
+pub(crate) fn resolve_git_checkout(crate_dir: &Path, url: &str) -> Result<ResolvedGitCheckout> {
+    if url.is_empty() {
+        bail!("git dependency url must not be empty");
+    }
+    let git = |args: &[&str]| -> Result<std::process::Output> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(crate_dir)
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to run git {args:?}"))?;
+        if !output.status.success() {
+            bail!(
+                "git {args:?} failed in {}: {}",
+                crate_dir.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(output)
+    };
+    let head = git(&["rev-parse", "--verify", "HEAD"])
+        .context("AiDENs source is not a git checkout; cannot pin a git dependency")?;
+    let rev = String::from_utf8(head.stdout)
+        .context("git HEAD is not UTF-8")?
+        .trim()
+        .to_string();
+    let status = git(&["status", "--porcelain", "--untracked-files=no"])?;
+    if !status.stdout.is_empty() {
+        bail!("source checkout has uncommitted changes; commit them before pinning a git revision");
+    }
+    let lock_path = crate_dir
+        .ancestors()
+        .find(|dir| dir.join("Cargo.lock").is_file())
+        .map(|dir| dir.join("Cargo.lock"))
+        .ok_or_else(|| anyhow!("no Cargo.lock found above {}", crate_dir.display()))?;
+    let seed_lock = std::fs::read(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    Ok(ResolvedGitCheckout { rev, seed_lock })
+}
+
+/// The `Cargo.lock` shipped with a generated app.
+///
+/// The lock is derived, not copied: the checkout lock seeds a resolution of the generated
+/// manifest (`cargo metadata` rewrites it for the app's dependency graph), and the result
+/// must pin `aidens` to the requested source. A copied workspace lock fails `--locked`
+/// because it contains entries the app does not use.
+pub(crate) fn scaffold_cargo_lock(source: &DependencySource, cargo_toml: &str) -> Result<String> {
+    let checkout_dir = match source {
+        DependencySource::Path(path) => path.clone(),
+        DependencySource::Git { .. } => workspace_aidens_crate_path()?,
+    };
+    if let DependencySource::Git { url, rev } = source {
+        let resolved = resolve_git_checkout(&checkout_dir, url)?;
+        if resolved.rev != *rev {
+            bail!(
+                "git rev {rev} is not the source checkout HEAD {}",
+                resolved.rev
+            );
+        }
+    }
+    let seed = read_checkout_lock(&checkout_dir)?;
+    let lock = derive_cargo_lock(cargo_toml, &seed)?;
+    verify_lock_pins_aidens(&lock, source)?;
+    Ok(lock)
+}
+
+/// Run `cargo metadata` on a temporary copy of the generated manifest, seeded with
+/// `seed_lock`, and return the lock cargo wrote. The temporary tree is always removed.
+pub(crate) fn derive_cargo_lock(cargo_toml: &str, seed_lock: &str) -> Result<String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("aidens-lock-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src"))
+        .with_context(|| format!("failed to create {}", dir.display()))?;
+    let result = (|| -> Result<String> {
+        std::fs::write(dir.join("Cargo.toml"), cargo_toml)?;
+        std::fs::write(dir.join("src").join("main.rs"), "fn main() {}\n")?;
+        std::fs::write(dir.join("Cargo.lock"), seed_lock)?;
+        let output = std::process::Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--manifest-path"])
+            .arg(dir.join("Cargo.toml"))
+            .stdout(std::process::Stdio::null())
+            .output()
+            .context("failed to run cargo to derive Cargo.lock (is cargo on PATH?)")?;
+        if !output.status.success() {
+            bail!(
+                "cargo could not resolve the generated app: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        std::fs::read_to_string(dir.join("Cargo.lock")).context("cargo wrote no Cargo.lock")
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn read_checkout_lock(crate_dir: &Path) -> Result<String> {
+    let lock_path = crate_dir
+        .ancestors()
+        .find(|dir| dir.join("Cargo.lock").is_file())
+        .map(|dir| dir.join("Cargo.lock"))
+        .ok_or_else(|| anyhow!("no Cargo.lock found above {}", crate_dir.display()))?;
+    std::fs::read_to_string(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))
+}
+
+/// Check that a lock file pins `aidens` to the requested source.
+pub(crate) fn verify_lock_pins_aidens(lock: &str, source: &DependencySource) -> Result<()> {
+    let parsed: toml::Value = toml::from_str(lock).context("Cargo.lock is not valid TOML")?;
+    let packages = parsed
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| anyhow!("Cargo.lock has no [[package]] entries"))?;
+    let entry = packages
+        .iter()
+        .find(|package| package.get("name").and_then(toml::Value::as_str) == Some("aidens"))
+        .ok_or_else(|| anyhow!("Cargo.lock does not pin the aidens crate"))?;
+    let source_field = entry.get("source").and_then(toml::Value::as_str);
+    match source {
+        DependencySource::Path(_) => {
+            if source_field.is_some() {
+                bail!("Cargo.lock pins aidens to a registry/git source, not the path source");
+            }
+        }
+        DependencySource::Git { url, rev } => {
+            let expected = format!("git+{url}?rev={rev}#{rev}");
+            if source_field != Some(expected.as_str()) {
+                bail!(
+                    "Cargo.lock aidens source {:?} does not match the requested git pin {expected}",
+                    source_field
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn render_cargo_toml(package_name: &str, source: &DependencySource) -> Result<String> {
+    let aidens_dep = match source {
+        DependencySource::Path(path) => {
+            let path = path
+                .to_str()
+                .ok_or_else(|| anyhow!("AiDENs source path is not UTF-8"))?;
+            format!("{{ path = {} }}", toml::Value::String(path.to_owned()))
+        }
+        DependencySource::Git { url, rev } => format!(
+            "{{ git = {}, rev = {} }}",
+            toml::Value::String(url.clone()),
+            toml::Value::String(rev.clone())
+        ),
+    };
     Ok(format!(
         r#"[package]
 name = "{package_name}"
@@ -309,7 +601,7 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-aidens = {{ path = {path_value} }}
+aidens = {aidens_dep}
 anyhow = "1"
 tokio = {{ version = "1", features = ["rt-multi-thread", "macros"] }}
 "#
@@ -397,37 +689,83 @@ pub(crate) fn render_scaffold_manifest(
     }))?)
 }
 
-pub(crate) fn render_generated_readme(package_name: &str) -> String {
+pub(crate) fn render_generated_readme(
+    package_name: &str,
+    profile: AiDENsProfile,
+    cfg: &AiDENsConfigV1,
+) -> String {
+    let provider = match cfg.provider.kind.as_str() {
+        "ollama" => format!(
+            "local Ollama model `{}` at `{}`. This template configures no API key.",
+            cfg.provider.model.as_deref().unwrap_or("unset"),
+            cfg.provider.base_url.as_deref().unwrap_or("unset")
+        ),
+        "mock" => "explicit mock fixture; no model is called. It understands exactly one request \
+form, `read <relative-path>` (for example `aidens run --config aidens.toml \"read Cargo.toml\"`), \
+reads that file through the repository-read tool, and refuses anything else without a tool call. \
+Regenerate with `aidens new ... --ollama-model <model>` or edit `[provider]` for a real local model."
+            .to_string(),
+        _ => "disabled. Nothing answers until you set `[provider]` (for example \
+`aidens new ... --ollama-model <model>`)."
+            .to_string(),
+    };
+    let memory = match cfg.memory.store_root.as_deref() {
+        Some(root) => format!(
+            "durable store at `{root}`, namespace `{package_name}`. Runs read it before the model is called.\n\n\
+```bash\n\
+aidens memory add --config aidens.toml \"a fact worth remembering\"\n\
+aidens memory search --config aidens.toml \"fact\"\n\
+```\n\n\
+Stored facts are notes, not verified claims. The default embedder is local Ollama `nomic-embed-text`; each run's receipts name the one used."
+        ),
+        None => "off for this profile.".to_string(),
+    };
     format!(
         r#"# {package_name}
 
-This generated AiDENs coding-agent scaffold runs with an explicit mock fixture by default.
+Generated AiDENs app, profile `{profile_id}`.
 
-The generated Cargo dependency points to an AiDENs source checkout. Keep that checkout
-available, or regenerate with AIDENS_SOURCE_DIR set to the absolute path of its
-AiDENs/crates/aidens directory. A standalone install is not required for this source-mode flow.
-
-It reads the file you name, relative to this project, through the configured repository-read tool and writes receipts under `target/aidens-receipts/{package_name}`.
-The explicit mock fixture understands exactly one request form, `read <relative-path>`; anything else gets a refusal and no tool call.
-
-This is a scaffolded supported-local starting point, not a completed app-run proof. Inspect `aidens-scaffold-manifest.json`, run the generated smoke test, and inspect canonical receipts before making any completion claim.
-
-Default safety posture:
-
-- provider: explicit mock fixture, no cloud API key
-- tools: read/list/search/stat plus patch proposal only
-- writes/admin commands: not enabled by default
-- receipts: full receipt level
-- network policy: disabled
-
-Try:
+## Run it
 
 ```bash
-cargo run -- "read README.md"
-cargo run -- "read Cargo.toml"
-cargo run -p aidens-cli -- run --config path/to/{package_name}/aidens.toml "read README.md"
+aidens run --config aidens.toml "your prompt"
 ```
-"#
+
+Every run writes receipts under `target/aidens-receipts/{package_name}`:
+
+```bash
+aidens receipts list --config aidens.toml
+```
+
+## What is wired
+
+- Provider: {provider}
+- Tools: {tools}. Read-only tools run without approval.
+- Side effects: writes, shell and network tools stay blocked until you pass a scoped
+  permit: `aidens run --config aidens.toml --permit-json <grant.json> "..."`. See `docs/permits.md`.
+- Memory: {memory}
+- Network policy: `{network_policy}`.
+
+## Build as a Rust app
+
+`Cargo.toml` depends on the AiDENs source this app was generated from, and `Cargo.lock`
+is included for `cargo build --locked`. By default the dependency is the path of that
+source checkout, which must stay in place. Generated with `AIDENS_GIT_URL` and
+`AIDENS_GIT_REV` set, the dependency is a pinned git commit instead.
+
+## What this is not
+
+A generated app is a starting point. It is not a release, and a run is only evidence of
+what its receipts record. Inspect `aidens-scaffold-manifest.json` and the receipts before
+claiming anything works.
+"#,
+        profile_id = profile.id(),
+        tools = if cfg.tools.enabled_bundles.is_empty() {
+            "none".to_string()
+        } else {
+            cfg.tools.enabled_bundles.join(", ")
+        },
+        network_policy = cfg.security.network_policy,
     )
 }
 

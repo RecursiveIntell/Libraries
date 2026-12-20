@@ -278,8 +278,14 @@ pub fn approval_table(rows: &[ApprovalRowV1], with_run: bool) -> String {
 
 /// The review screen. Approve and deny are separate forms that post only the
 /// run, the request ID and the session's form token; the server reads the
-/// request again from the run before deciding.
-pub fn approval_review(row: &ApprovalRowV1, form_token: &str, operator: &str) -> String {
+/// request again from the run before deciding. An approved permit shows its
+/// expiry and a revoke form.
+pub fn approval_review(
+    row: &ApprovalRowV1,
+    form_token: &str,
+    operator: &str,
+    permit_ttl_seconds: i64,
+) -> String {
     let request = &row.request;
     let mut out = String::new();
     let _ = write!(
@@ -327,9 +333,18 @@ you attach it on the start form.</p>\
     } else if let ApprovalStatusV1::Approved { decision_id, .. } = &row.status {
         let _ = write!(
             out,
-            "<p><a class=\"button\" href=\"/runs/new?from_run={}&amp;permit={}\">Start a run with this permit</a></p>",
+            "<p class=\"muted\">Permit expiry: the grant is valid until its declared expiry \
+({ttl} s after approval by default) or until revoked. Revoke is append-only and takes effect on \
+the permit's next use.</p>\
+<div class=\"decide\"><form method=\"post\" action=\"/approvals/{run}/{request}/revoke\">\
+<input type=\"hidden\" name=\"form_token\" value=\"{token}\"><button class=\"deny\">Revoke this permit</button></form></div>\
+<p><a class=\"button\" href=\"/runs/new?from_run={}&amp;permit={}\">Start a run with this permit</a></p>",
             url_part(&row.run_dir_name),
-            url_part(decision_id.as_str())
+            url_part(decision_id.as_str()),
+            ttl = permit_ttl_seconds,
+            run = url_part(&row.run_dir_name),
+            request = url_part(request.request_id.as_str()),
+            token = esc(form_token),
         );
     }
     out
@@ -370,6 +385,16 @@ pub fn run_detail(detail: &RunDetailV1) -> String {
         "<p><a class=\"button\" href=\"/runs/new?from_run={}\">Run this task again</a></p>",
         url_part(&row.dir_name)
     );
+    out.push_str("<h2>Memory</h2>");
+    if detail.memory_grounding.is_empty() {
+        out.push_str("<p class=\"muted\">No memory grounding receipts for this run.</p>");
+    } else {
+        out.push_str("<ul>");
+        for receipt in &detail.memory_grounding {
+            let _ = write!(out, "<li class=\"id\">{}</li>", esc(receipt));
+        }
+        out.push_str("</ul>");
+    }
     out.push_str("<h2>Approval requests</h2>");
     out.push_str(&approval_table(&detail.approvals, false));
     out.push_str("<h2>Tool invocations</h2>");
@@ -596,6 +621,8 @@ pub struct StartFormV1<'a> {
     pub agents: &'a [AgentOptionV1],
     pub permits: &'a [PermitOptionV1],
     pub selected_profile: &'a str,
+    /// Human-readable provider/memory route the desktop was started with.
+    pub route_summary: &'a str,
     pub preset_agent: Option<&'a str>,
     pub preset_task: Option<&'a str>,
     pub preset_permits: &'a [String],
@@ -606,8 +633,9 @@ pub fn start_form(form: &StartFormV1<'_>) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
-        "<p>Runs use the same runner as <code>aidens-cli agent run</code>, with its local mock provider \
-route (the only provider route AgentSpecV1 local runs accept today). Selected profile: <b>{}</b>.</p>",
+        "<p>Runs use the same runner as <code>aidens-cli agent run</code>. Route: <b>{}</b>. \
+Selected profile: <b>{}</b>.</p>",
+        esc(form.route_summary),
         esc(form.selected_profile)
     );
     let offered = form
