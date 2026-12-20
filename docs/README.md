@@ -7,7 +7,7 @@ Start with the [repository README](../README.md) for the component map and devel
 - [Root Cargo workspace](../Cargo.toml) and [support lane](../support_lane.toml)
 - [Support profile](../SUPPORT_PROFILE.md) and [scope notes](../SCOPE_NOTES.md)
 - [Conformance gates](../CONFORMANCE_GATES.md), [Makefile](../Makefile), and [CI workflow](../.github/workflows/ci.yml)
-- [Claim-to-evidence manifest](claims_manifest.json)
+- [Claim-to-evidence manifest](claims_manifest.json), checked by `python3 scripts/check_claims_manifest.py`
 - [Recorded status evidence](../STATUS_EVIDENCE_MANIFEST.json) and [closeout receipt](../release/closeout_receipt_v1.json), checked by `make gate`
 - [Semantic ownership registry](semantics/OWNER_REGISTRY_V1.yaml) and [semantic law](semantics/SEMANTIC_LAW_V1.md)
 - [Module budget exceptions](module_budget_exceptions.md)

@@ -30,6 +30,13 @@ if [[ -f CONFORMANCE_GATES.md ]] && ! grep -q 'cargo clippy --workspace --all-ta
   errors=1
 fi
 
+if [[ -f docs/claims_manifest.json ]]; then
+  if ! python3 scripts/check_claims_manifest.py; then
+    echo "claims manifest check failed" >&2
+    errors=1
+  fi
+fi
+
 # CLAUDE_AUDIT_RECONCILIATION.md and MASTER_ISSUE_MATRIX.md archived in V29
 # Audit reconciliation is now covered by 10_HOSTILE_AUDIT_CLAUDE.md and 11_HOSTILE_AUDIT_GPT.md
 
