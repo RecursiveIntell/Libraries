@@ -14,8 +14,9 @@ pub mod canonical_stack {
         KnowledgeRuntime, QueryTrace, RuntimeConfig, RuntimeError, RuntimeQueryProvenanceV1, Scope,
     };
     pub use semantic_memory::{
-        MemoryConfig as CanonicalMemoryConfig, MemoryError as CanonicalMemoryError,
-        MemoryStore as CanonicalMemoryStore, MockEmbedder, ProjectionImportResult, SearchResult,
+        IntegrityReport, MemoryConfig as CanonicalMemoryConfig,
+        MemoryError as CanonicalMemoryError, MemoryStore as CanonicalMemoryStore, MockEmbedder,
+        ProjectionImportResult, SearchReplayReportV1, SearchResult, SearchSourceType, VerifyMode,
     };
     pub use semantic_memory_forge::{
         EvidenceBundle, ExportClaim, ExportEnvelopeV2, ExportEnvelopeV3, ExportRecord,
@@ -42,6 +43,104 @@ pub use canonical_stack::{
     CanonicalMemoryConfig, CanonicalMemoryError, CanonicalMemoryStore, ProjectionImportBatchV3,
     ProjectionImportResult,
 };
+
+/// Outcome of a memory check that AiDENs ran through the canonical owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryCheckOutcomeV1 {
+    Passed,
+    Failed,
+}
+
+/// AiDENs-side summary of a semantic-memory integrity check or search replay.
+///
+/// The canonical report stays with semantic-memory; this summary only names
+/// the outcome and the reason codes so receipts and operators can read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCheckReportV1 {
+    pub schema: String,
+    pub check: String,
+    pub subject: String,
+    pub outcome: MemoryCheckOutcomeV1,
+    pub reason_codes: Vec<String>,
+    pub canonical_owner: String,
+    pub local_truth_store: bool,
+}
+
+impl MemoryCheckReportV1 {
+    pub const SCHEMA: &'static str = "AiDENsMemoryCheckReportV1";
+    pub const CANONICAL_OWNER: &'static str = "semantic-memory";
+
+    fn new(check: &str, subject: String, reason_codes: Vec<String>) -> Self {
+        let outcome = if reason_codes.is_empty() {
+            MemoryCheckOutcomeV1::Passed
+        } else {
+            MemoryCheckOutcomeV1::Failed
+        };
+        Self {
+            schema: Self::SCHEMA.to_string(),
+            check: check.to_string(),
+            subject,
+            outcome,
+            reason_codes,
+            canonical_owner: Self::CANONICAL_OWNER.to_string(),
+            local_truth_store: false,
+        }
+    }
+
+    /// Summarize a canonical integrity report. Every canonical issue is kept.
+    pub fn from_integrity(
+        mode: canonical_stack::VerifyMode,
+        report: &canonical_stack::IntegrityReport,
+    ) -> Self {
+        let mut reason_codes: Vec<String> = report
+            .issues
+            .iter()
+            .map(|issue| format!("integrity-issue:{issue}"))
+            .collect();
+        if !report.ok && reason_codes.is_empty() {
+            reason_codes.push("integrity-not-ok-without-issue-detail".to_string());
+        }
+        let mode = match mode {
+            canonical_stack::VerifyMode::Quick => "quick",
+            canonical_stack::VerifyMode::Full => "full",
+        };
+        Self::new(
+            "integrity",
+            format!("schema-v{}:{mode}", report.schema_version),
+            reason_codes,
+        )
+    }
+
+    /// Summarize a canonical search replay. A replay passes only when the
+    /// query embedding and the ordered result IDs both match the receipt.
+    pub fn from_search_replay(report: &canonical_stack::SearchReplayReportV1) -> Self {
+        let mut reason_codes = Vec::new();
+        if !report.query_embedding_digest_matches {
+            reason_codes.push("query-embedding-digest-mismatch".to_string());
+        }
+        if !report.result_ids_match {
+            reason_codes.push("result-ids-mismatch".to_string());
+        }
+        reason_codes.extend(
+            report
+                .missing_result_ids
+                .iter()
+                .map(|id| format!("missing-result:{id}")),
+        );
+        reason_codes.extend(
+            report
+                .added_result_ids
+                .iter()
+                .map(|id| format!("added-result:{id}")),
+        );
+        Self::new("search-replay", report.receipt_id.clone(), reason_codes)
+    }
+
+    pub fn passed(&self) -> bool {
+        self.outcome == MemoryCheckOutcomeV1::Passed
+    }
+}
 
 pub struct CanonicalMemoryAdapter {
     store: canonical_stack::CanonicalMemoryStore,
@@ -255,6 +354,41 @@ impl CanonicalMemoryAdapter {
         self.runtime.query(query, scope).await
     }
 
+    /// Run semantic-memory's own integrity check and summarize it.
+    pub async fn verify_integrity(
+        &self,
+        mode: canonical_stack::VerifyMode,
+    ) -> Result<
+        (canonical_stack::IntegrityReport, MemoryCheckReportV1),
+        canonical_stack::CanonicalMemoryError,
+    > {
+        let report = self.store.verify_integrity(mode).await?;
+        let summary = MemoryCheckReportV1::from_integrity(mode, &report);
+        Ok((report, summary))
+    }
+
+    /// Replay a durable search receipt through semantic-memory and summarize
+    /// whether it reproduced. Query text and filters are caller-supplied,
+    /// because receipts do not store them.
+    pub async fn replay_search_receipt(
+        &self,
+        receipt_id: &str,
+        query: &str,
+        top_k: Option<usize>,
+        namespaces: Option<&[&str]>,
+        source_types: Option<&[canonical_stack::SearchSourceType]>,
+    ) -> Result<
+        (canonical_stack::SearchReplayReportV1, MemoryCheckReportV1),
+        canonical_stack::CanonicalMemoryError,
+    > {
+        let report = self
+            .store
+            .replay_search_receipt(receipt_id, query, top_k, namespaces, source_types)
+            .await?;
+        let summary = MemoryCheckReportV1::from_search_replay(&report);
+        Ok((report, summary))
+    }
+
     pub async fn query_temporal(
         &self,
         query: &str,
@@ -313,6 +447,113 @@ pub fn runtime_config_for_namespace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "aidens-memory-kit-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ))
+    }
+
+    #[tokio::test]
+    async fn integrity_check_runs_through_semantic_memory() {
+        let root = temp_root("integrity");
+        let adapter = CanonicalMemoryAdapter::open_with_mock_embedder(
+            memory_config_for_root(&root),
+            runtime_config_for_namespace("aidens-test"),
+        )
+        .expect("canonical memory adapter");
+        adapter
+            .store()
+            .add_fact("aidens-test", "integrity fixture fact", None, None)
+            .await
+            .expect("add fact");
+
+        for mode in [
+            canonical_stack::VerifyMode::Quick,
+            canonical_stack::VerifyMode::Full,
+        ] {
+            let (report, summary) = adapter.verify_integrity(mode).await.expect("integrity");
+            assert!(report.ok, "issues: {:?}", report.issues);
+            assert_eq!(report.fact_count, 1);
+            assert!(summary.passed());
+            assert_eq!(summary.schema, MemoryCheckReportV1::SCHEMA);
+            assert_eq!(summary.canonical_owner, "semantic-memory");
+            assert!(!summary.local_truth_store);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn search_receipt_replays_through_semantic_memory() {
+        use semantic_memory::{ReceiptMode, SearchContext};
+
+        let root = temp_root("replay");
+        let adapter = CanonicalMemoryAdapter::open_with_mock_embedder(
+            memory_config_for_root(&root),
+            runtime_config_for_namespace("aidens-test"),
+        )
+        .expect("canonical memory adapter");
+        for content in ["replay fixture alpha", "replay fixture beta"] {
+            adapter
+                .store()
+                .add_fact("aidens-test", content, None, None)
+                .await
+                .expect("add fact");
+        }
+        let mut context = SearchContext::default_now();
+        context.receipt_mode = ReceiptMode::ReturnReceipt;
+        context.request_id = Some("aidens-replay-fixture".into());
+        let receipt_id = adapter
+            .store()
+            .search_with_context(
+                "replay fixture",
+                Some(5),
+                Some(&["aidens-test"]),
+                None,
+                context,
+            )
+            .await
+            .expect("search")
+            .receipt
+            .expect("receipt returned")
+            .receipt_id;
+
+        let (report, summary) = adapter
+            .replay_search_receipt(
+                &receipt_id,
+                "replay fixture",
+                Some(5),
+                Some(&["aidens-test"]),
+                None,
+            )
+            .await
+            .expect("replay");
+        assert_eq!(report.receipt_id, receipt_id);
+        assert!(summary.passed(), "reasons: {:?}", summary.reason_codes);
+        assert_eq!(summary.check, "search-replay");
+        assert_eq!(summary.subject, receipt_id);
+
+        let mut diverged = report.clone();
+        diverged.result_ids_match = false;
+        diverged.missing_result_ids = vec!["fact:dropped".into()];
+        let diverged_summary = MemoryCheckReportV1::from_search_replay(&diverged);
+        assert!(!diverged_summary.passed());
+        assert_eq!(
+            diverged_summary.reason_codes,
+            vec!["result-ids-mismatch", "missing-result:fact:dropped"]
+        );
+
+        let missing = adapter
+            .replay_search_receipt("receipt-that-does-not-exist", "x", None, None, None)
+            .await;
+        assert!(missing.is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn opens_canonical_memory_stack_with_mock_embedder() {

@@ -2,14 +2,17 @@
 
 use aidens_config::load_config_file;
 use aidens_contracts::{
-    AiDENsAppPlanV1, ApiHonestyReportV1, CanonicalToolSideEffectClass, ConfigApplyReportDraftV1,
-    ConfigApplyReportV1, MemoryModeV1, ReportLevelV1, RiskDisclosureV1,
+    AiDENsAppPlanV1, ApiHonestyReportV1, ConfigApplyReportDraftV1, ConfigApplyReportV1,
+    MemoryModeV1, ReportLevelV1,
 };
 use aidens_plan_kit::{assemble_execution_plan, ExecutionPlanAssemblyInputV1};
 use aidens_provider_kit::{provider_readiness_for_spec, ProviderSpecV1};
 use aidens_receipts::CanonicalEventLogConfig;
 use aidens_runner::{AiDENsRunInput, AiDENsRunner};
-use aidens_tool_kit::{registry_from_enabled_bundles, ToolExposurePolicyV1, ToolRegistryV1};
+use aidens_tool_kit::{
+    registry_from_enabled_bundles, registry_from_enabled_bundles_with_web_provider_id,
+    ToolExposurePolicyV1, ToolRegistryV1,
+};
 use anyhow::bail;
 use std::path::{Path, PathBuf};
 
@@ -20,16 +23,18 @@ pub enum AiDENsProfile {
     MemoryAgent,
     AutonomousDaemon,
     ResearchWorkbench,
+    DesktopAssistant,
 }
 
 impl AiDENsProfile {
-    pub fn all() -> [Self; 5] {
+    pub fn all() -> [Self; 6] {
         [
             Self::ChatOnly,
             Self::CodingAgent,
             Self::MemoryAgent,
             Self::AutonomousDaemon,
             Self::ResearchWorkbench,
+            Self::DesktopAssistant,
         ]
     }
 
@@ -40,6 +45,7 @@ impl AiDENsProfile {
             "memory" | "memory-agent" => Some(Self::MemoryAgent),
             "daemon" | "autonomous-daemon" => Some(Self::AutonomousDaemon),
             "research" | "research-workbench" => Some(Self::ResearchWorkbench),
+            "desktop" | "desktop-assistant" => Some(Self::DesktopAssistant),
             _ => None,
         }
     }
@@ -48,18 +54,20 @@ impl AiDENsProfile {
         match self {
             Self::ChatOnly => "chat-only",
             Self::CodingAgent => "coding-agent",
-            Self::MemoryAgent => "memory-agent",
-            Self::AutonomousDaemon => "autonomous-daemon",
-            Self::ResearchWorkbench => "research-workbench",
+            Self::MemoryAgent => aidens_profile_memory::PROFILE_ID,
+            Self::AutonomousDaemon => aidens_profile_daemon::PROFILE_ID,
+            Self::ResearchWorkbench => aidens_profile_research::PROFILE_ID,
+            Self::DesktopAssistant => aidens_profile_desktop::PROFILE_ID,
         }
     }
 
     pub fn product_surface_status(self) -> &'static str {
         match self {
             Self::ChatOnly | Self::CodingAgent => "supported",
-            Self::MemoryAgent => "partial/proof-only",
-            Self::AutonomousDaemon => "partial/safe-mode",
-            Self::ResearchWorkbench => "deferred/example-only",
+            Self::MemoryAgent => aidens_profile_memory::SUPPORT_TIER,
+            Self::AutonomousDaemon => aidens_profile_daemon::SUPPORT_TIER,
+            Self::ResearchWorkbench => aidens_profile_research::SUPPORT_TIER,
+            Self::DesktopAssistant => aidens_profile_desktop::SUPPORT_TIER,
         }
     }
 
@@ -67,9 +75,18 @@ impl AiDENsProfile {
         match self {
             Self::ChatOnly => "supported chat profile with no tools by default",
             Self::CodingAgent => "supported coding profile; side-effect tools remain permit-gated",
-            Self::MemoryAgent => "partial proof surface; canonical memory crates own memory truth",
-            Self::AutonomousDaemon => "partial safe-mode surface; autonomous operation is deferred",
-            Self::ResearchWorkbench => "deferred/example-only; not a complete product surface",
+            Self::MemoryAgent => {
+                "memory starter plan; generic runs do not inject persistent memory"
+            }
+            Self::AutonomousDaemon => {
+                "daemon starter plan; read-only tool defaults, no unattended worker"
+            }
+            Self::ResearchWorkbench => {
+                "starter research profile; read-only local sources plus Keenable web search and fetch; queries leave the machine and each call needs a permit"
+            }
+            Self::DesktopAssistant => {
+                "starter interactive profile; reads and proposes changes, applying needs a permit, the agent runner does not accept it yet"
+            }
         }
     }
 
@@ -100,32 +117,8 @@ impl AiDENsProfile {
 
     pub fn expand(self, app_id: impl Into<String>) -> anyhow::Result<AiDENsAppPlanV1> {
         let app_id = app_id.into();
-        let input = match self {
-            Self::CodingAgent => ExecutionPlanAssemblyInputV1 {
-                app_id,
-                profile_id: self.id().into(),
-                provider_required: true,
-                memory_mode: MemoryModeV1::Optional,
-                receipt_level: ReportLevelV1::Full,
-                dangerous_auto_approval: false,
-                risk_disclosures: coding_agent_risks(),
-                enabled_tool_bundles: vec![
-                    "repo-read".into(),
-                    "repo-list".into(),
-                    "file-stat".into(),
-                    "repo-search".into(),
-                    "patch-propose".into(),
-                    "patch-apply".into(),
-                    "run-checks".into(),
-                ],
-                disabled_tool_bundles: vec![
-                    "shell-auto".into(),
-                    "network-auto".into(),
-                    "file-write-auto".into(),
-                    "dangerous-auto-approval".into(),
-                ],
-            },
-            _ => ExecutionPlanAssemblyInputV1 {
+        let input: ExecutionPlanAssemblyInputV1 = match self {
+            Self::ChatOnly => ExecutionPlanAssemblyInputV1 {
                 app_id,
                 profile_id: self.id().into(),
                 provider_required: true,
@@ -136,36 +129,18 @@ impl AiDENsProfile {
                 enabled_tool_bundles: Vec::new(),
                 disabled_tool_bundles: Vec::new(),
             },
+            Self::CodingAgent => aidens_profile_coding::coding_agent_plan(app_id).into(),
+            Self::MemoryAgent => aidens_profile_memory::memory_agent_plan(app_id).into(),
+            Self::AutonomousDaemon => aidens_profile_daemon::autonomous_daemon_plan(app_id).into(),
+            Self::ResearchWorkbench => {
+                aidens_profile_research::research_workbench_plan(app_id).into()
+            }
+            Self::DesktopAssistant => aidens_profile_desktop::desktop_assistant_plan(app_id).into(),
         };
         Ok(assemble_execution_plan(input)
             .map_err(anyhow::Error::msg)?
             .plan)
     }
-}
-
-fn coding_agent_risks() -> Vec<RiskDisclosureV1> {
-    [
-        (
-            CanonicalToolSideEffectClass::Write,
-            "file writes require an explicit permit",
-        ),
-        (
-            CanonicalToolSideEffectClass::Admin,
-            "shell execution requires an explicit permit",
-        ),
-        (
-            CanonicalToolSideEffectClass::Analysis,
-            "network access requires an explicit permit",
-        ),
-    ]
-    .into_iter()
-    .map(|(risk_class, reason)| RiskDisclosureV1 {
-        risk_class,
-        granted_by_default: false,
-        permit_required: true,
-        reason: reason.into(),
-    })
-    .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +181,17 @@ impl AiDENsApp {
         &self,
         prompt: impl Into<String>,
     ) -> anyhow::Result<aidens_runner::AiDENsRunOutput> {
-        self.runner.run(AiDENsRunInput::new(prompt)).await
+        self.runner
+            .run_with_tool_policy(AiDENsRunInput::new(prompt), self.tool_policy())
+            .await
+    }
+
+    /// The runner's default tool policy, plus permit-gated network tools when
+    /// this app's bundles turn them on (the research profile's `web-search`
+    /// and `web-fetch`). Network tools still need a scoped permit to run.
+    pub fn tool_policy(&self) -> ToolExposurePolicyV1 {
+        ToolExposurePolicyV1::coding_agent_default()
+            .allowing_network_tools_for_bundles(&self.plan.enabled_tool_bundles)
     }
 
     pub fn plan(&self) -> &AiDENsAppPlanV1 {
@@ -230,7 +215,7 @@ impl AiDENsApp {
     }
 
     pub fn inspect_tools(&self) -> aidens_contracts::ToolExposureSetV1 {
-        self.runner.tool_exposure()
+        self.runner.tool_exposure_with_policy(self.tool_policy())
     }
 
     pub fn config_apply_receipt(&self) -> Option<&ConfigApplyReportV1> {
@@ -327,9 +312,10 @@ impl AiDENsAppBuilder {
                     vec!["custom-tool-registry".into()],
                 ));
             } else {
-                tools = Some(registry_from_enabled_bundles(
+                tools = Some(registry_from_enabled_bundles_with_web_provider_id(
                     &loaded.config.tools.enabled_bundles,
                     loaded.config.tools.sandbox_root.as_deref(),
+                    loaded.config.tools.web_provider.as_deref(),
                 ));
             }
         }
@@ -351,7 +337,9 @@ impl AiDENsAppBuilder {
         let runner = runner.app_id(plan.app_id.clone()).build()?;
         let config_apply_receipt = config_source.map(|source| {
             let route = runner.provider_route();
-            let policy = ToolExposurePolicyV1::read_only_default().for_provider_route(&route);
+            let policy = ToolExposurePolicyV1::read_only_default()
+                .allowing_network_tools_for_bundles(&plan.enabled_tool_bundles)
+                .for_provider_route(&route);
             let exposure = final_tools.plan_exposure(&policy);
             let mut reason_codes = Vec::new();
             if explicit_tools && !config_tool_bundles.is_empty() {
@@ -595,6 +583,7 @@ fn receipt_store_segment(app_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aidens_contracts::CanonicalToolSideEffectClass;
 
     #[test]
     fn coding_profile_expands_to_visible_plan_without_dangerous_auto_grants() {
@@ -630,9 +619,161 @@ mod tests {
 
         assert!(catalog.contains(&("chat-only", "supported")));
         assert!(catalog.contains(&("coding-agent", "supported")));
-        assert!(catalog.contains(&("memory-agent", "partial/proof-only")));
-        assert!(catalog.contains(&("autonomous-daemon", "partial/safe-mode")));
-        assert!(catalog.contains(&("research-workbench", "deferred/example-only")));
+        assert!(catalog.contains(&("memory-agent", "starter-local")));
+        assert!(catalog.contains(&("autonomous-daemon", "starter-local")));
+        assert!(catalog.contains(&("research-workbench", "starter-local")));
+        assert!(catalog.contains(&("desktop-assistant", "starter-local")));
+    }
+
+    #[test]
+    fn every_profile_expands_and_round_trips_its_id() {
+        for profile in AiDENsProfile::all() {
+            let plan = profile.expand("agent").unwrap();
+            assert_eq!(plan.profile_id, profile.id());
+            assert_eq!(AiDENsProfile::from_id(profile.id()), Some(profile));
+            assert!(plan.validate().is_ok());
+            assert!(plan
+                .risk_disclosures
+                .iter()
+                .all(|risk| !risk.granted_by_default && risk.permit_required));
+        }
+    }
+
+    #[test]
+    fn starter_profiles_enable_only_read_only_tools_the_runtime_exposes() {
+        let local = ToolRegistryV1::safe_coding_with_dispatchers(std::env::temp_dir()).unwrap();
+        let web_declarations = aidens_tool_kit::web_tool_declarations(
+            &aidens_tool_kit::WEB_TOOL_BUNDLES
+                .iter()
+                .map(|bundle| (*bundle).to_string())
+                .collect::<Vec<_>>(),
+        );
+        for profile in [
+            AiDENsProfile::MemoryAgent,
+            AiDENsProfile::AutonomousDaemon,
+            AiDENsProfile::ResearchWorkbench,
+            AiDENsProfile::DesktopAssistant,
+        ] {
+            let plan = profile.expand("agent").unwrap();
+            assert!(!plan.enabled_tool_bundles.is_empty(), "{}", profile.id());
+            for bundle in &plan.enabled_tool_bundles {
+                let tool_id = format!("aidens:{bundle}:1");
+                if let Some(descriptor) = local.descriptor(&tool_id) {
+                    assert!(
+                        descriptor.read_only
+                            && descriptor.risk_class == CanonicalToolSideEffectClass::ReadOnly,
+                        "{} enables non-read-only bundle {bundle}",
+                        profile.id()
+                    );
+                    continue;
+                }
+                let descriptor = web_declarations
+                    .iter()
+                    .find(|descriptor| descriptor.tool_id() == tool_id)
+                    .unwrap_or_else(|| panic!("{} enables unknown bundle {bundle}", profile.id()));
+                assert_eq!(
+                    profile,
+                    AiDENsProfile::ResearchWorkbench,
+                    "only the research profile may enable network bundle {bundle}"
+                );
+                assert_eq!(
+                    descriptor.risk_class,
+                    CanonicalToolSideEffectClass::Analysis
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_research_profile_turns_on_network_tools() {
+        assert_eq!(
+            aidens_profile_research::NETWORK_TOOL_BUNDLES,
+            aidens_tool_kit::WEB_TOOL_BUNDLES
+        );
+        for profile in AiDENsProfile::all() {
+            let plan = profile.expand("agent").unwrap();
+            let network_on = aidens_tool_kit::web_tool_bundles_enabled(&plan.enabled_tool_bundles);
+            assert_eq!(
+                network_on,
+                profile == AiDENsProfile::ResearchWorkbench,
+                "{}",
+                profile.id()
+            );
+            assert!(!plan.enabled_tool_bundles.contains(&"network-auto".into()));
+            let registry =
+                aidens_tool_kit::registry_from_enabled_bundles(&plan.enabled_tool_bundles, None);
+            for tool_id in [
+                aidens_tool_kit::WEB_SEARCH_TOOL_ID,
+                aidens_tool_kit::WEB_FETCH_TOOL_ID,
+                "aidens:network:1",
+            ] {
+                let expected = network_on && tool_id != "aidens:network:1";
+                assert_eq!(
+                    registry.contains_tool_id(tool_id),
+                    expected,
+                    "{} {tool_id}",
+                    profile.id()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn research_app_offers_web_tools_only_behind_a_permit() {
+        let app = AiDENsApp::from_plan(AiDENsProfile::ResearchWorkbench.expand("agent").unwrap())
+            .mock_provider("ok")
+            .build()
+            .await
+            .unwrap();
+        let exposure = app.inspect_tools();
+        for tool_id in [
+            aidens_tool_kit::WEB_SEARCH_TOOL_ID,
+            aidens_tool_kit::WEB_FETCH_TOOL_ID,
+        ] {
+            assert!(app.tool_ids().contains(&tool_id.to_string()));
+            assert!(!exposure.exposed_tool_ids.contains(&tool_id.to_string()));
+            assert!(exposure.blocked_tool_ids.contains(&tool_id.to_string()));
+        }
+        assert!(exposure
+            .reason_codes
+            .contains(&"permit-required:analysis".into()));
+        let web_requests = exposure
+            .approval_requests
+            .iter()
+            .filter(|request| request.tool_id.starts_with("aidens:web-"))
+            .collect::<Vec<_>>();
+        assert_eq!(web_requests.len(), 2);
+        assert!(web_requests
+            .iter()
+            .all(|request| request.sandbox_root == aidens_tool_kit::KEENABLE_DEFAULT_BASE_URL));
+
+        let coding = AiDENsApp::from_plan(AiDENsProfile::CodingAgent.expand("agent").unwrap())
+            .mock_provider("ok")
+            .build()
+            .await
+            .unwrap();
+        assert!(!coding
+            .tool_policy()
+            .allowed_risk_classes
+            .contains(&CanonicalToolSideEffectClass::Analysis));
+    }
+
+    #[test]
+    fn starter_profiles_set_memory_modes_that_fit_their_purpose() {
+        let mode = |profile: AiDENsProfile| profile.expand("agent").unwrap().memory_mode;
+        assert_eq!(mode(AiDENsProfile::MemoryAgent), MemoryModeV1::Required);
+        assert_eq!(
+            mode(AiDENsProfile::AutonomousDaemon),
+            MemoryModeV1::Disabled
+        );
+        assert_eq!(
+            mode(AiDENsProfile::ResearchWorkbench),
+            MemoryModeV1::Optional
+        );
+        assert_eq!(
+            mode(AiDENsProfile::DesktopAssistant),
+            MemoryModeV1::Optional
+        );
     }
 
     #[test]

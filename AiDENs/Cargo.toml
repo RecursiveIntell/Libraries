@@ -27,9 +27,14 @@ members = [
     "crates/aidens-runner",
     "crates/aidens-app-kit",
     "crates/aidens-cli",
+    "crates/aidens-desktop",
     "crates/aidens-testkit",
     "crates/aidens-integration-tests",
     "crates/aidens-profile-coding",
+    "crates/aidens-profile-daemon",
+    "crates/aidens-profile-desktop",
+    "crates/aidens-profile-memory",
+    "crates/aidens-profile-research",
     "crates/boundary-compiler-core"
 ]
 
@@ -44,6 +49,7 @@ authors = ["RecursiveIntell"]
 anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 schemars = { version = "0.8", features = ["chrono", "uuid1"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,12 +1,34 @@
 {
   "active_run": "P32",
   "active_run_role": "schema-compatibility",
-  "blockers": [],
+  "blockers": [
+    "Source-bound strict build receipts are absent; cited historical final verification log records a failure.",
+    "No verified current package identity or successful extracted replay."
+  ],
   "boundary_compiler_deferred": false,
-  "build_certified": true,
-  "build_scope_file": "docs/codex-runs/BUILD_SCOPE.md",
+  "branch": "p32-schema-compat",
+  "build_certified": false,
+  "build_scope_file": "SOURCE_BASIS.md",
   "certification_status": "candidate",
+  "claim_level": "v11A-seed-schema-compat",
   "evidence": {
+    "build_receipt": null,
+    "cargo_metadata_log": null,
+    "check_log": null,
+    "clippy_log": null,
+    "final_verify_log": null,
+    "fmt_log": null,
+    "package_findings": null,
+    "package_manifest": null,
+    "package_replay_receipt": null,
+    "package_report": null,
+    "test_log": null,
+    "verify_log": null
+  },
+  "extracted_replay_certified": false,
+  "feature_expansion_allowed": false,
+  "gate_results": {},
+  "historical_evidence": {
     "build_receipt": "docs/codex-runs/P31B_VERIFICATION/COMMAND_EXECUTION_RECEIPTS.jsonl",
     "cargo_metadata_log": "cargo metadata --locked --format-version 1: passed",
     "check_log": "cargo check --workspace: clean",
@@ -20,21 +42,27 @@
     "test_log": "cargo test --workspace --locked --all-targets: all pass",
     "verify_log": "verify_current.sh: all 17 gates PASS"
   },
-  "extracted_replay_certified": false,
-  "feature_expansion_allowed": false,
-  "known_limitations_file": "docs/codex-runs/KNOWN_LIMITATIONS.md",
-  "last_certified_run": "P30",
-  "notes": [
+  "historical_gate_results": {
+    "cargo_check": "pass",
+    "cargo_clippy": "pass",
+    "cargo_fmt": "pass",
+    "cargo_test": "pass",
+    "codex_artifact_classification": "pass",
+    "no_scaffold_promoted": "pass",
+    "phase19_high_risk_quarantine": "pass",
+    "phase_gate_integrity": "pass",
+    "release_truth_consistency": "pass",
+    "root_markdown_archive_policy": "pass",
+    "super_pass_docs_evidence_closure": "pass"
+  },
+  "historical_notes": [
     "P31B verification repair: decertified from P31A false certification, now candidate after all repair.",
     "All 12 audit findings resolved or documented.",
     "z.py normalize_codex_run_id bug fixed: letter suffixes (P31B) now normalize correctly.",
     "Package validates with 1 non-fatal warning (p30_guard.py ref not archived).",
     "extracted_replay_certified=false: self-replay blocked by environmental PermissionError in temp dir (not a code defect)."
   ],
-  "package_certified": true,
-  "parent_run": "P31B",
-  "project": "AiDENs",
-  "resolved_blockers": [
+  "historical_resolved_blockers": [
     "AIDENS-P31B-S0-001: False certification state \u2014 RESOLVED: decertified, now candidate after all gates pass",
     "AIDENS-P31B-S0-002: Verifier self-poisoning \u2014 RESOLVED: logs to target/verify-current/",
     "AIDENS-P31B-S0-003: P31A recovery evidence unclassified \u2014 RESOLVED: 659 artifacts classified",
@@ -48,31 +76,25 @@
     "AIDENS-P31B-S2-011: Supported-local proof \u2014 RESOLVED: vertical slice proven (repo-read tool + boundary compiler tests)",
     "AIDENS-P31B-Q-012: No certified claims until gates pass \u2014 RESOLVED: now candidate"
   ],
+  "known_limitations_file": "SUPPORT_PROFILE.md",
+  "last_certified_run": "P30",
+  "notes": [
+    "This ledger describes candidate status only. Historical receipts are retained but cannot authorize promotion."
+  ],
+  "package_certified": false,
+  "parent_run": "P31B",
+  "project": "AiDENs",
+  "resolved_blockers": [],
+  "run": "P32",
+  "run_id": "P32",
   "runtime_receipt_changes_deferred": false,
   "schema_version": "aidens.current-run.v1",
-  "support_label": "p32-schema-compat-candidate",
-  "target_run": "P32",
-  "run": "P32",
-  "version": "p32-schema-compat",
-  "branch": "p32-schema-compat",
-  "run_id": "P32",
-  "claim_level": "v11A-seed-schema-compat",
   "status": {
-    "phase": "P32",
     "certification": "candidate",
+    "phase": "P32",
     "schema_compat": true
   },
-  "gate_results": {
-    "codex_artifact_classification": "pass",
-    "no_scaffold_promoted": "pass",
-    "phase_gate_integrity": "pass",
-    "phase19_high_risk_quarantine": "pass",
-    "root_markdown_archive_policy": "pass",
-    "release_truth_consistency": "pass",
-    "super_pass_docs_evidence_closure": "pass",
-    "cargo_check": "pass",
-    "cargo_test": "pass",
-    "cargo_clippy": "pass",
-    "cargo_fmt": "pass"
-  }
+  "support_label": "p32-schema-compat-candidate",
+  "target_run": "P32",
+  "version": "p32-schema-compat"
 }

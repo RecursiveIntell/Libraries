@@ -5,6 +5,7 @@ use aidens_contracts::{
     PermitUseReportV1,
 };
 use std::collections::BTreeSet;
+use thiserror::Error;
 
 const UNKNOWN_PERMIT_SCOPE_TOKEN: &str = "unknown";
 
@@ -170,6 +171,7 @@ impl PermitPolicyV1 {
                         .unwrap_or(UNKNOWN_PERMIT_SCOPE_TOKEN)
                 );
             }
+            request.request_id = request.content_request_id();
             Some(request)
         } else {
             None
@@ -184,6 +186,83 @@ impl PermitPolicyV1 {
     ) -> ApprovalDecisionV1 {
         ApprovalDecisionV1::denied(request_id, decided_by, reason)
     }
+
+    /// Approve one request with a permit scoped to exactly its tool, risk
+    /// class and sandbox root.
+    ///
+    /// Refuses a request whose ID does not match its content, a request
+    /// without one named tool, and an unnamed operator. The built grant is
+    /// checked to allow the request's own context and not the same risk with
+    /// another tool or sandbox root.
+    pub fn approve_request(
+        &self,
+        request: &ApprovalRequestV1,
+        decided_by: impl Into<String>,
+    ) -> Result<ApprovalDecisionV1, PermitApprovalError> {
+        let decided_by = decided_by.into();
+        if decided_by.trim().is_empty() {
+            return Err(PermitApprovalError::UnnamedOperator);
+        }
+        if request.tool_id.trim().is_empty() || request.tool_id.contains('*') {
+            return Err(PermitApprovalError::NoNamedTool);
+        }
+        if request.content_request_id() != request.request_id {
+            return Err(PermitApprovalError::RequestIdMismatch(
+                request.request_id.as_str().to_string(),
+            ));
+        }
+        let grant = PermitGrantV1::scoped(
+            request.risk_class.clone(),
+            request.tool_id.clone(),
+            request.sandbox_root.clone(),
+            decided_by.clone(),
+        );
+        let policy = PermitPolicyV1::default().with_grant(grant.clone());
+        let own = PermitCheckContextV1::new(
+            request.tool_id.clone(),
+            request.risk_class.clone(),
+            request.sandbox_root.clone(),
+        );
+        let other_tool = PermitCheckContextV1::new(
+            format!("{}:other", request.tool_id),
+            request.risk_class.clone(),
+            request.sandbox_root.clone(),
+        );
+        let other_root = PermitCheckContextV1::new(
+            request.tool_id.clone(),
+            request.risk_class.clone(),
+            format!("{}/other", request.sandbox_root),
+        );
+        if policy.decision_for_context(&own) != PermitDecisionV1::Allow {
+            return Err(PermitApprovalError::GrantDoesNotCover);
+        }
+        if !matches!(request.risk_class, CanonicalToolSideEffectClass::ReadOnly)
+            && (policy.decision_for_context(&other_tool) == PermitDecisionV1::Allow
+                || policy.decision_for_context(&other_root) == PermitDecisionV1::Allow)
+        {
+            return Err(PermitApprovalError::GrantWiderThanRequest);
+        }
+        Ok(ApprovalDecisionV1::approved(
+            request.request_id.clone(),
+            grant,
+            decided_by,
+        ))
+    }
+}
+
+/// Why [`PermitPolicyV1::approve_request`] refused to build an approval.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PermitApprovalError {
+    #[error("an approval decision needs a named operator")]
+    UnnamedOperator,
+    #[error("refusing to approve a request without one named tool")]
+    NoNamedTool,
+    #[error("approval request {0} does not match its own content")]
+    RequestIdMismatch(String),
+    #[error("built permit does not cover the request it answers")]
+    GrantDoesNotCover,
+    #[error("built permit is wider than the request it answers")]
+    GrantWiderThanRequest,
 }
 
 pub fn default_decision(risk: &CanonicalToolSideEffectClass) -> PermitDecisionV1 {
@@ -293,6 +372,64 @@ mod tests {
         assert!(request.scope.contains("tool=aidens:file-write:1"));
         assert!(!request.scope.contains("run=*"));
         assert!(!request.scope.contains("attempt=*"));
+    }
+
+    #[test]
+    fn approve_request_grants_exactly_the_request_scope() -> Result<(), PermitApprovalError> {
+        let policy = PermitPolicyV1::default();
+        let request = ApprovalRequestV1::scoped(
+            "aidens:patch-apply:1",
+            CanonicalToolSideEffectClass::Write,
+            "/repo",
+            "side-effect tool requires explicit scoped permit",
+        );
+        let decision = policy.approve_request(&request, "operator")?;
+        assert!(decision.approved);
+        assert_eq!(decision.request_id, request.request_id);
+        let grant = decision
+            .permit_grant
+            .ok_or(PermitApprovalError::GrantDoesNotCover)?;
+        assert_eq!(grant.tool_id, "aidens:patch-apply:1");
+        assert_eq!(grant.sandbox_root, "/repo");
+        assert_eq!(grant.risk_class, CanonicalToolSideEffectClass::Write);
+        let granted = PermitPolicyV1::default().with_grant(grant);
+        let other = PermitCheckContextV1::new(
+            "aidens:shell:1",
+            CanonicalToolSideEffectClass::Write,
+            "/repo",
+        );
+        assert_eq!(
+            granted.decision_for_context(&other),
+            PermitDecisionV1::RequiresApproval
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approve_request_refuses_tampered_wildcard_and_unnamed() {
+        let policy = PermitPolicyV1::default();
+        let request = ApprovalRequestV1::scoped(
+            "aidens:patch-apply:1",
+            CanonicalToolSideEffectClass::Write,
+            "/repo",
+            "side-effect tool requires explicit scoped permit",
+        );
+        assert_eq!(
+            policy.approve_request(&request, " "),
+            Err(PermitApprovalError::UnnamedOperator)
+        );
+        let mut widened = request.clone();
+        widened.sandbox_root = "/".into();
+        assert!(matches!(
+            policy.approve_request(&widened, "operator"),
+            Err(PermitApprovalError::RequestIdMismatch(_))
+        ));
+        let mut wildcard = request;
+        wildcard.tool_id = "*".into();
+        assert_eq!(
+            policy.approve_request(&wildcard, "operator"),
+            Err(PermitApprovalError::NoNamedTool)
+        );
     }
 
     #[test]
