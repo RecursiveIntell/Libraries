@@ -796,6 +796,57 @@ pub(crate) struct SnapshotProjection {
 
 impl SnapshotProjection {
     fn from_snapshot(snapshot: &LedgerSnapshot) -> Self {
+        let judgments = snapshot
+            .support_judgments
+            .iter()
+            .cloned()
+            .map(|item| (item.claim_id.clone(), item))
+            .collect::<BTreeMap<_, _>>();
+        let contradictions = snapshot
+            .contradiction_states
+            .iter()
+            .cloned()
+            .map(|item| (item.contradiction_id.clone(), item))
+            .collect::<BTreeMap<_, _>>();
+        let mut claim_support = snapshot
+            .claim_support
+            .iter()
+            .cloned()
+            .map(|item| (item.claim_id.clone(), item))
+            .collect::<BTreeMap<_, _>>();
+        // Repair legacy v1 snapshots where an unresolved/rejected candidate
+        // alone wrote Contradicted. Do not replay confirmed contradictions
+        // over the stored state: v1 snapshots do not retain event order, so a
+        // later support judgment could otherwise be incorrectly overwritten.
+        let confirmed_claims = contradictions
+            .values()
+            .filter(|state| state.resolution.as_deref() == Some("confirmed"))
+            .flat_map(|state| state.affected_claim_refs.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>();
+        let poisoned = claim_support
+            .iter()
+            .filter_map(|(claim_id, support)| {
+                let is_candidate_only = support.support_state == SupportState::Contradicted
+                    && !confirmed_claims.contains(claim_id)
+                    && !judgments.get(claim_id).is_some_and(|judgment| {
+                        judgment.support_state == SupportState::Contradicted
+                    });
+                is_candidate_only.then(|| claim_id.clone())
+            })
+            .collect::<Vec<_>>();
+        for claim_id in poisoned {
+            if let Some(judgment) = judgments.get(&claim_id) {
+                claim_support.insert(
+                    claim_id.clone(),
+                    SnapshotClaimSupport {
+                        claim_id,
+                        support_state: judgment.support_state,
+                    },
+                );
+            } else {
+                claim_support.remove(&claim_id);
+            }
+        }
         Self {
             claims: snapshot
                 .claims
@@ -815,18 +866,8 @@ impl SnapshotProjection {
                 .cloned()
                 .map(|item| (item.normalized_claim.clone(), item))
                 .collect(),
-            judgments: snapshot
-                .support_judgments
-                .iter()
-                .cloned()
-                .map(|item| (item.claim_id.clone(), item))
-                .collect(),
-            claim_support: snapshot
-                .claim_support
-                .iter()
-                .cloned()
-                .map(|item| (item.claim_id.clone(), item))
-                .collect(),
+            judgments,
+            claim_support,
             contradictions: snapshot
                 .contradiction_states
                 .iter()
@@ -929,15 +970,6 @@ impl SnapshotProjection {
                         affected_claim_refs: Vec::new(),
                     },
                 );
-                for claim_id in claim_refs {
-                    self.claim_support.insert(
-                        claim_id.clone(),
-                        SnapshotClaimSupport {
-                            claim_id: claim_id.clone(),
-                            support_state: SupportState::Contradicted,
-                        },
-                    );
-                }
             }
             LedgerEvent::ContradictionResolved {
                 contradiction_id,
@@ -958,6 +990,17 @@ impl SnapshotProjection {
                     });
                 state.resolution = Some(resolution.clone());
                 state.affected_claim_refs = affected_claim_refs.clone();
+                if resolution == "confirmed" {
+                    for claim_id in affected_claim_refs {
+                        self.claim_support.insert(
+                            claim_id.clone(),
+                            SnapshotClaimSupport {
+                                claim_id: claim_id.clone(),
+                                support_state: SupportState::Contradicted,
+                            },
+                        );
+                    }
+                }
             }
             LedgerEvent::SupportAdmission { .. }
             | LedgerEvent::SourceSupportObservationV1 { .. }
