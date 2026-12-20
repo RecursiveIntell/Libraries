@@ -521,13 +521,14 @@ mod tests {
     }
 
     #[test]
-    fn cf_o1_oracle_parity_on_supported_slice() {
+    fn cf_o1_oracle_parity_on_eligible_slice() {
         let compiled = compile_fixture("cf-o1", &["claim-a", "claim-b"], false, false);
         let exact = evaluate_exact_bounded(&compiled).expect("exact oracle slice expected");
         let conservative = evaluate_conservative(&compiled);
-        // No constraint evaluator runs here, so neither path may claim a
-        // satisfied-constraint count.
-        assert!(exact.supported);
+        // No support or constraint evaluator runs here, so neither path may
+        // claim support or a satisfied-constraint count.
+        assert!(!exact.supported);
+        assert!(exact.eligible_for_bounded_assessment);
         assert_eq!(exact.satisfied_constraint_count, 0);
         assert!(!conservative.supported);
         assert_eq!(conservative.satisfied_constraint_count, 0);

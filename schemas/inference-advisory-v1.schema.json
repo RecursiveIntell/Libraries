@@ -35,13 +35,20 @@
       "minimum": 0.0,
       "type": "integer"
     },
+    "oracle_assessment_eligible": {
+      "default": false,
+      "description": "Slice-only eligibility; this is not evidence of support or satisfaction.",
+      "type": "boolean"
+    },
     "oracle_mode": {
       "type": "string"
     },
     "oracle_supported": {
+      "description": "True only when an oracle support evaluator has established support.",
       "type": "boolean"
     },
     "satisfied_constraint_count": {
+      "description": "Zero until a constraint evaluator actually evaluates satisfaction.",
       "format": "uint",
       "minimum": 0.0,
       "type": "integer"

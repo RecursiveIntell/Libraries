@@ -10,9 +10,15 @@ use kernel_oracles::{OracleAssessment, OracleMode, OracleParityCertificate};
 
 ## Scope
 
-This crate evaluates supported oracle slices, delta parity, temporal replay,
-and bounded refutation/minimal-perturbation behavior over compiled kernel
-artifacts.
+This crate selects bounded oracle slices, compares local delta and baseline
+execution outputs, replays temporal snapshots, and searches for bounded
+structural hyperedge-membership perturbation witnesses over compiled kernel
+artifacts. These are local diagnostics: they do not evaluate constraint
+satisfaction, establish semantic/real-world support, or prove general oracle
+correctness. `supported` remains false until an actual support evaluator runs;
+`eligible_for_bounded_assessment` records slice-only eligibility. The satisfied
+constraint count therefore remains zero until an actual constraint evaluator
+is implemented.
 
 ## Non-goals
 

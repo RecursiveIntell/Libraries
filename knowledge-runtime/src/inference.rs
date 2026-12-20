@@ -26,7 +26,12 @@ pub struct InferenceAdvisory {
     pub message_count: usize,
     pub degradation_markers: Vec<String>,
     pub oracle_mode: String,
+    /// True only when an oracle support evaluator has established support.
     pub oracle_supported: bool,
+    /// Slice-only eligibility; this is not evidence of support or satisfaction.
+    #[serde(default)]
+    pub oracle_assessment_eligible: bool,
+    /// Zero until a constraint evaluator actually evaluates satisfaction.
     pub satisfied_constraint_count: usize,
     pub advisory_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,7 +60,11 @@ pub struct InferenceExplanation {
     pub causal_refutation_outcome: String,
     pub minimal_perturbation_outcome: String,
     pub oracle_mode: String,
+    /// True only when an oracle support evaluator has established support.
     pub oracle_supported: bool,
+    /// Slice-only eligibility; this is not evidence of support or satisfaction.
+    #[serde(default)]
+    pub oracle_assessment_eligible: bool,
     pub advisory_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
@@ -214,6 +223,7 @@ impl KnowledgeRuntime {
                 .collect(),
             oracle_mode: oracle_mode_name(&context.oracle).to_string(),
             oracle_supported: context.oracle.supported,
+            oracle_assessment_eligible: context.oracle.eligible_for_bounded_assessment,
             satisfied_constraint_count: context.oracle.satisfied_constraint_count,
             advisory_only: context.scheduled.execution.advisory_only,
             degraded_reason: context.scheduled.degraded_reason.clone(),
@@ -306,6 +316,7 @@ impl KnowledgeRuntime {
             .to_string(),
             oracle_mode: oracle_mode_name(&context.oracle).to_string(),
             oracle_supported: context.oracle.supported,
+            oracle_assessment_eligible: context.oracle.eligible_for_bounded_assessment,
             advisory_only: context.scheduled.execution.advisory_only,
             degraded_reason: context.scheduled.degraded_reason.clone(),
         }))

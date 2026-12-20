@@ -48,10 +48,16 @@
     "minimal_perturbation_outcome": {
       "type": "string"
     },
+    "oracle_assessment_eligible": {
+      "default": false,
+      "description": "Slice-only eligibility; this is not evidence of support or satisfaction.",
+      "type": "boolean"
+    },
     "oracle_mode": {
       "type": "string"
     },
     "oracle_supported": {
+      "description": "True only when an oracle support evaluator has established support.",
       "type": "boolean"
     },
     "refutation_outcome": {
