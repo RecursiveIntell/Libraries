@@ -691,6 +691,25 @@ pub enum DaemonCommand {
         #[arg(long, default_value = "operator-drain")]
         reason: String,
     },
+    /// Run at most `--max-runs` queued jobs through the worker lifecycle.
+    /// Risky jobs run only with a pre-issued `--permit-json` grant. The demo
+    /// effect appends one receipt line per job to `--effect-log`.
+    Tick {
+        #[arg(long)]
+        root: String,
+        #[arg(long, default_value = "default")]
+        name: String,
+        #[arg(long, default_value = "daemon")]
+        owner: String,
+        #[arg(long, default_value_t = 60)]
+        ttl_seconds: i64,
+        #[arg(long, default_value_t = 1)]
+        max_runs: u32,
+        #[arg(long)]
+        permit_json: Option<String>,
+        #[arg(long)]
+        effect_log: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1835,6 +1854,41 @@ pub fn daemon_command(command: DaemonCommand) -> Result<String> {
         } => {
             let daemon = daemon_controller(&root, &name, &owner)?;
             Ok(serde_json::to_string_pretty(&daemon.drain(reason)?)?)
+        }
+        DaemonCommand::Tick {
+            root,
+            name,
+            owner,
+            ttl_seconds,
+            max_runs,
+            permit_json,
+            effect_log,
+        } => {
+            let daemon = daemon_controller(&root, &name, &owner)?;
+            let permits = match permit_json {
+                Some(input) => permit_policy_from_json(&input)?,
+                None => PermitPolicyV1::default(),
+            };
+            let mut budget = aidens_daemon_kit::WorkerBudgetV1 {
+                remaining_runs: max_runs,
+            };
+            let mut effect = |job: &aidens_contracts::JobV1| {
+                // Demo effect: one receipt line per job, appended to the log.
+                let line = format!("effect job={} risk={:?}\n", job.job_id.as_str(), job.risk);
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&effect_log)
+                    .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
+                {
+                    Ok(()) => aidens_daemon_kit::EffectResultV1::Succeeded,
+                    Err(error) => aidens_daemon_kit::EffectResultV1::Failed(format!(
+                        "effect-log-write-failed: {error}"
+                    )),
+                }
+            };
+            let tick = daemon.tick(owner, ttl_seconds, &permits, &mut budget, &mut effect)?;
+            Ok(serde_json::to_string_pretty(&format!("{tick:?}"))?)
         }
     }
 }

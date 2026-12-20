@@ -6,16 +6,27 @@
       "type": "string"
     },
     "JobStateV1": {
-      "enum": [
-        "queued",
-        "leased",
-        "running",
-        "completed",
-        "retrying",
-        "cancelled",
-        "poisoned"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "queued",
+            "leased",
+            "running",
+            "completed",
+            "retrying",
+            "cancelled",
+            "poisoned"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Quarantine: an effect started under a lease that expired without a recorded outcome. The effect may or may not have happened. Never re-leased; only an operator action (cancel) leaves this state.",
+          "enum": [
+            "outcome-unknown"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "ToolSideEffectClass": {
       "enum": [
@@ -29,6 +40,13 @@
     }
   },
   "properties": {
+    "attempt_count": {
+      "default": 0,
+      "description": "Number of leases granted for this job. Used for the attempt cap.",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
     "attempt_family_id": {
       "type": "string"
     },

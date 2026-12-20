@@ -355,6 +355,7 @@ pub fn job_state_label(state: &JobStateV1) -> &'static str {
         JobStateV1::Retrying => "retrying",
         JobStateV1::Cancelled => "cancelled",
         JobStateV1::Poisoned => "poisoned",
+        JobStateV1::OutcomeUnknown => "outcome-unknown",
     }
 }
 

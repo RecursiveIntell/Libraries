@@ -167,6 +167,7 @@ name = "aidens-daemon-kit"
 version = "0.1.0"
 dependencies = [
  "aidens-contracts",
+ "aidens-permit-kit",
  "aidens-queue-kit",
  "aidens-schedule-kit",
  "aidens-wake-kit",

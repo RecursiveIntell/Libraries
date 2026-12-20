@@ -14,6 +14,10 @@ pub enum JobStateV1 {
     Retrying,
     Cancelled,
     Poisoned,
+    /// Quarantine: an effect started under a lease that expired without a
+    /// recorded outcome. The effect may or may not have happened. Never
+    /// re-leased; only an operator action (cancel) leaves this state.
+    OutcomeUnknown,
 }
 
 impl JobStateV1 {
@@ -35,6 +39,14 @@ pub enum QueueHopKindV1 {
     SafeModeBlocked,
     Drained,
     Poisoned,
+    /// The effect for the leased attempt was marked started (before execution).
+    EffectStarted,
+    /// The effect for the leased attempt recorded a success outcome.
+    EffectSucceeded,
+    /// The effect for the leased attempt recorded a failure outcome.
+    EffectFailed,
+    /// A started effect's lease expired with no outcome: quarantined.
+    OutcomeUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -61,6 +73,9 @@ pub struct JobV1 {
     pub risk: CanonicalToolSideEffectClass,
     pub state: JobStateV1,
     pub lease_id: Option<ArtifactId>,
+    /// Number of leases granted for this job. Used for the attempt cap.
+    #[serde(default)]
+    pub attempt_count: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reason_codes: Vec<String>,
     pub created_at: DateTime<Utc>,
@@ -104,6 +119,7 @@ impl JobV1 {
             risk,
             state: JobStateV1::Queued,
             lease_id: None,
+            attempt_count: 0,
             reason_codes: Vec::new(),
             created_at: now,
             updated_at: now,

@@ -1,11 +1,12 @@
 //! Daemon facade for P11 queue, schedule, wake, leases, and safe mode.
 
 use aidens_contracts::{
-    ArtifactId, CanonicalToolSideEffectClass, DaemonNamespaceV1, JobV1, QueueHopReportV1,
-    QueueLeaseV1, SafeModeReportV1,
+    ArtifactId, CanonicalToolSideEffectClass, DaemonNamespaceV1, JobStateV1, JobV1,
+    QueueHopReportV1, QueueLeaseV1, SafeModeReportV1,
 };
 use aidens_queue_kit::{
-    DurableQueueLogV1, QueueEnqueueOutcomeV1, QueueError, QueueLeaseOutcomeV1, QueueSnapshotV1,
+    DurableQueueLogV1, EffectOutcomeKindV1, QueueEnqueueOutcomeV1, QueueError, QueueLeaseOutcomeV1,
+    QueueSnapshotV1,
 };
 use aidens_schedule_kit::{due_occurrences, one_shot_occurrence, ScheduleError};
 pub use aidens_schedule_kit::{DueOccurrencesV1, RecurrenceRuleV1, RecurringScheduleV1};
@@ -187,6 +188,105 @@ impl DaemonControllerV1 {
     pub fn snapshot(&self) -> Result<QueueSnapshotV1, DaemonError> {
         Ok(self.queue.snapshot()?)
     }
+
+    /// Run at most one job through the effect lifecycle. Owns: budget gate,
+    /// safe-mode gate, pre-issued permit gate, lease, effect-start record,
+    /// effect call, and outcome record. The caller supplies the effect; the
+    /// worker does not itself perform physical side effects.
+    pub fn tick(
+        &self,
+        owner: impl Into<String>,
+        ttl_seconds: i64,
+        permits: &aidens_permit_kit::PermitPolicyV1,
+        budget: &mut WorkerBudgetV1,
+        effect: &mut dyn FnMut(&JobV1) -> EffectResultV1,
+    ) -> Result<WorkerTickV1, DaemonError> {
+        if budget.remaining_runs == 0 {
+            return Ok(WorkerTickV1::BudgetExhausted);
+        }
+        let snapshot = self.queue.snapshot()?;
+        if snapshot.safe_mode_enabled {
+            // Safe mode admits only read-only jobs; a risky lease would be
+            // refused by the queue anyway, so report it as blocked.
+            let risky_waiting = snapshot.jobs.iter().any(|job| {
+                matches!(job.state, JobStateV1::Queued | JobStateV1::Retrying)
+                    && job.risk != CanonicalToolSideEffectClass::ReadOnly
+            });
+            if risky_waiting {
+                return Ok(WorkerTickV1::BlockedBySafeMode);
+            }
+        }
+        let admit = |job: &JobV1| {
+            job.risk == CanonicalToolSideEffectClass::ReadOnly
+                || permits.grant_for_risk(&job.risk).is_some()
+        };
+        let outcome =
+            self.queue
+                .acquire_next_lease_admitted(owner, ttl_seconds, Utc::now(), &admit)?;
+        let Some(leased) = outcome.lease else {
+            return Ok(if outcome.refused_job_ids.is_empty() {
+                WorkerTickV1::Idle
+            } else {
+                WorkerTickV1::BlockedByPermit {
+                    refused_job_ids: outcome.refused_job_ids,
+                }
+            });
+        };
+        budget.remaining_runs = budget.remaining_runs.saturating_sub(1);
+        let job_id = leased.job.job_id.clone();
+        let lease_id = leased.lease.lease_id.clone();
+        self.queue.mark_effect_started(&job_id, &lease_id)?;
+        let result = effect(&leased.job);
+        let kind = match result {
+            EffectResultV1::Succeeded => EffectOutcomeKindV1::Succeeded,
+            EffectResultV1::Failed(_) => EffectOutcomeKindV1::Failed,
+        };
+        let reason = match &result {
+            EffectResultV1::Succeeded => "effect-succeeded".to_string(),
+            EffectResultV1::Failed(reason) => reason.clone(),
+        };
+        let outcome_hop = self
+            .queue
+            .mark_effect_outcome(&job_id, &lease_id, kind, reason)?;
+        if result == EffectResultV1::Succeeded {
+            let hop = self.queue.complete_job(&job_id, Some(lease_id.clone()))?;
+            return Ok(WorkerTickV1::Ran {
+                job_id,
+                completion: hop,
+            });
+        }
+        Ok(WorkerTickV1::Ran {
+            job_id,
+            completion: outcome_hop,
+        })
+    }
+}
+
+/// Bounds one worker invocation. `remaining_runs` is decremented per effect.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WorkerBudgetV1 {
+    pub remaining_runs: u32,
+}
+
+/// Result of a single effect invocation as reported by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectResultV1 {
+    Succeeded,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerTickV1 {
+    Idle,
+    BudgetExhausted,
+    BlockedBySafeMode,
+    BlockedByPermit {
+        refused_job_ids: Vec<ArtifactId>,
+    },
+    Ran {
+        job_id: ArtifactId,
+        completion: QueueHopReportV1,
+    },
 }
 
 #[cfg(test)]

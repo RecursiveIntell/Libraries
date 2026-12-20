@@ -1,0 +1,267 @@
+//! G6 worker-tick witnesses, exercised through the public daemon-kit API.
+
+use aidens_contracts::PermitGrantV1;
+use aidens_contracts::{CanonicalToolSideEffectClass, DaemonNamespaceV1, JobStateV1, JobV1};
+use aidens_daemon_kit::{DaemonControllerV1, EffectResultV1, WorkerBudgetV1, WorkerTickV1};
+use aidens_permit_kit::PermitPolicyV1;
+use std::path::PathBuf;
+
+fn temp_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("aidens-g6-tick-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    root
+}
+
+fn ns(root: &std::path::Path) -> DaemonNamespaceV1 {
+    DaemonControllerV1::namespace(root, "g6", "daemon-a")
+}
+
+fn job(ns: &DaemonNamespaceV1, key: &str, risk: CanonicalToolSideEffectClass) -> JobV1 {
+    JobV1::new(
+        ns.namespace_id.clone(),
+        key,
+        "manual",
+        serde_json::json!({"work": true}),
+        risk,
+        None,
+        None,
+    )
+}
+
+fn write_permit() -> PermitPolicyV1 {
+    PermitPolicyV1::default().with_grant(PermitGrantV1::new(
+        CanonicalToolSideEffectClass::Write,
+        "g6-test-scope",
+        "operator-test",
+    ))
+}
+
+#[test]
+fn tick_runs_one_read_only_job_to_completion() {
+    let root = temp_root("happy");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    daemon
+        .enqueue_job(job(&ns, "g6:happy", CanonicalToolSideEffectClass::ReadOnly))
+        .unwrap();
+    let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+    let mut calls = 0u32;
+    let tick = daemon
+        .tick(
+            "daemon-a",
+            60,
+            &PermitPolicyV1::default(),
+            &mut budget,
+            &mut |_| {
+                calls += 1;
+                EffectResultV1::Succeeded
+            },
+        )
+        .unwrap();
+    assert!(matches!(tick, WorkerTickV1::Ran { .. }));
+    assert_eq!(calls, 1);
+    assert_eq!(budget.remaining_runs, 4);
+    assert_eq!(
+        daemon.snapshot().unwrap().jobs[0].state,
+        JobStateV1::Completed
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tick_failed_effect_is_retrying_not_completed() {
+    let root = temp_root("failed");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    daemon
+        .enqueue_job(job(
+            &ns,
+            "g6:failed",
+            CanonicalToolSideEffectClass::ReadOnly,
+        ))
+        .unwrap();
+    let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+    let tick = daemon
+        .tick(
+            "daemon-a",
+            60,
+            &PermitPolicyV1::default(),
+            &mut budget,
+            &mut |_| EffectResultV1::Failed("tool-error".into()),
+        )
+        .unwrap();
+    assert!(matches!(tick, WorkerTickV1::Ran { .. }));
+    assert_eq!(
+        daemon.snapshot().unwrap().jobs[0].state,
+        JobStateV1::Retrying
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tick_budget_zero_runs_nothing() {
+    let root = temp_root("budget");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    daemon
+        .enqueue_job(job(
+            &ns,
+            "g6:budget",
+            CanonicalToolSideEffectClass::ReadOnly,
+        ))
+        .unwrap();
+    let mut budget = WorkerBudgetV1 { remaining_runs: 0 };
+    let mut calls = 0u32;
+    let tick = daemon
+        .tick(
+            "daemon-a",
+            60,
+            &PermitPolicyV1::default(),
+            &mut budget,
+            &mut |_| {
+                calls += 1;
+                EffectResultV1::Succeeded
+            },
+        )
+        .unwrap();
+    assert_eq!(tick, WorkerTickV1::BudgetExhausted);
+    assert_eq!(calls, 0);
+    assert_eq!(daemon.snapshot().unwrap().jobs[0].state, JobStateV1::Queued);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tick_risky_job_without_preissued_permit_is_refused_and_never_runs() {
+    let root = temp_root("no-permit");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    let risky = daemon
+        .enqueue_job(job(
+            &ns,
+            "g6:write-no-permit",
+            CanonicalToolSideEffectClass::Write,
+        ))
+        .unwrap()
+        .job
+        .unwrap();
+    let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+    let mut calls = 0u32;
+    let tick = daemon
+        .tick(
+            "daemon-a",
+            60,
+            &PermitPolicyV1::default(),
+            &mut budget,
+            &mut |_| {
+                calls += 1;
+                EffectResultV1::Succeeded
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        tick,
+        WorkerTickV1::BlockedByPermit {
+            refused_job_ids: vec![risky.job_id.clone()]
+        }
+    );
+    assert_eq!(calls, 0);
+    assert_eq!(budget.remaining_runs, 5, "a refused job consumes no budget");
+    let snapshot = daemon.snapshot().unwrap();
+    assert_eq!(
+        snapshot.job(&risky.job_id).unwrap().state,
+        JobStateV1::Queued
+    );
+    assert_eq!(snapshot.job(&risky.job_id).unwrap().attempt_count, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tick_risky_job_with_preissued_permit_runs() {
+    let root = temp_root("with-permit");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    daemon
+        .enqueue_job(job(
+            &ns,
+            "g6:write-permit",
+            CanonicalToolSideEffectClass::Write,
+        ))
+        .unwrap();
+    let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+    let tick = daemon
+        .tick("daemon-a", 60, &write_permit(), &mut budget, &mut |_| {
+            EffectResultV1::Succeeded
+        })
+        .unwrap();
+    assert!(matches!(tick, WorkerTickV1::Ran { .. }));
+    assert_eq!(
+        daemon.snapshot().unwrap().jobs[0].state,
+        JobStateV1::Completed
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Entering safe mode quarantines existing risky jobs (queue-kit owner
+/// semantics). The worker then has nothing to run and must not run anything.
+#[test]
+fn tick_safe_mode_quarantines_risky_work_and_runs_nothing() {
+    let root = temp_root("safe-mode");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    let risky = daemon
+        .enqueue_job(job(
+            &ns,
+            "g6:safe-risky",
+            CanonicalToolSideEffectClass::Write,
+        ))
+        .unwrap()
+        .job
+        .unwrap();
+    daemon.set_safe_mode(true, "operator-safe-mode").unwrap();
+    let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+    let mut calls = 0u32;
+    let tick = daemon
+        .tick("daemon-a", 60, &write_permit(), &mut budget, &mut |_| {
+            calls += 1;
+            EffectResultV1::Succeeded
+        })
+        .unwrap();
+    assert_eq!(tick, WorkerTickV1::Idle);
+    assert_eq!(calls, 0);
+    assert_eq!(
+        daemon.snapshot().unwrap().job(&risky.job_id).unwrap().state,
+        JobStateV1::Cancelled
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Safe mode flag set while a risky job is still waiting (the durable flag
+/// is read by the worker before any lease) must be reported as blocked.
+#[test]
+fn tick_safe_mode_reports_blocked_when_risky_work_still_waiting() {
+    let root = temp_root("safe-blocked");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    daemon
+        .enqueue_job(job(
+            &ns,
+            "g6:safe-waiting",
+            CanonicalToolSideEffectClass::Write,
+        ))
+        .unwrap();
+    let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+    let mut calls = 0u32;
+    // A namespace opened with safe_mode_enabled=true makes the worker's
+    // safe-mode branch the live gate for a risky job still in the queue.
+    let safe_daemon =
+        DaemonControllerV1::open(&root, ns.clone().with_safe_mode(true), "daemon-a").unwrap();
+    let tick = safe_daemon
+        .tick("daemon-a", 60, &write_permit(), &mut budget, &mut |_| {
+            calls += 1;
+            EffectResultV1::Succeeded
+        })
+        .unwrap();
+    assert_eq!(tick, WorkerTickV1::BlockedBySafeMode);
+    assert_eq!(calls, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}

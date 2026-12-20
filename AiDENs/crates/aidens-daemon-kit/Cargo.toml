@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 aidens-contracts = { path = "../aidens-contracts" }
 aidens-queue-kit = { path = "../aidens-queue-kit" }
+aidens-permit-kit = { path = "../aidens-permit-kit" }
 aidens-schedule-kit = { path = "../aidens-schedule-kit" }
 aidens-wake-kit = { path = "../aidens-wake-kit" }
 chrono.workspace = true

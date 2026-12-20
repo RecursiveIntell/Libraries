@@ -15,6 +15,27 @@ use std::thread;
 use std::time::{Duration as StdDuration, Instant};
 use thiserror::Error;
 
+/// Maximum number of leases granted for one job. A job that has consumed this
+/// many leases is poisoned instead of being leased again.
+pub const MAX_LEASE_ATTEMPTS: u32 = 3;
+
+/// Outcome of a started effect, as recorded by the owner of the queue log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EffectOutcomeKindV1 {
+    Succeeded,
+    Failed,
+}
+
+/// Result of a lease scan that applies an admission predicate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdmittedLeaseOutcomeV1 {
+    pub lease: Option<QueueLeaseOutcomeV1>,
+    /// Jobs that were otherwise leasable but refused by the admission
+    /// predicate. Refusal does not consume an attempt.
+    pub refused_job_ids: Vec<ArtifactId>,
+}
+
 #[derive(Debug, Error)]
 pub enum QueueError {
     #[error("queue io error at {path}: {source}")]
@@ -47,6 +68,16 @@ pub enum QueueError {
     },
     #[error("job lease expired for {job_id}: {lease_id}")]
     LeaseExpired { job_id: String, lease_id: String },
+    #[error("job completion requires a recorded successful effect outcome: {0}")]
+    EffectOutcomeRequired(String),
+    #[error("effect already started under lease for job {0}")]
+    EffectAlreadyStarted(String),
+    #[error("effect outcome requires a started effect under the active lease: {0}")]
+    EffectNotStarted(String),
+    #[error("effect outcome already recorded for job {0}")]
+    EffectOutcomeAlreadyRecorded(String),
+    #[error("job is quarantined as outcome-unknown and only cancel is allowed: {0}")]
+    OutcomeUnknownQuarantined(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,9 +355,27 @@ impl DurableQueueLogV1 {
         ttl_seconds: i64,
         now: DateTime<Utc>,
     ) -> Result<Option<QueueLeaseOutcomeV1>, QueueError> {
+        Ok(self
+            .acquire_next_lease_admitted(owner, ttl_seconds, now, &|_| true)?
+            .lease)
+    }
+
+    /// Lease the next admissible job. `admit` is consulted for each otherwise
+    /// leasable job; a refused job is skipped and reported without consuming an
+    /// attempt. Expired leases on started effects are reconciled first: a
+    /// success outcome completes the job, and anything else with no outcome is
+    /// quarantined as `OutcomeUnknown` and never re-leased.
+    pub fn acquire_next_lease_admitted(
+        &self,
+        owner: impl Into<String>,
+        ttl_seconds: i64,
+        now: DateTime<Utc>,
+        admit: &dyn Fn(&JobV1) -> bool,
+    ) -> Result<AdmittedLeaseOutcomeV1, QueueError> {
         self.ensure_writer()?;
         let owner = owner.into();
         let _lock = acquire_exclusive_lock(&self.log_path)?;
+        self.reconcile_expired_effects_locked(now)?;
         let records = self.read_records()?;
         let snapshot = self.snapshot_from_records(&records);
         let leases_by_id = snapshot
@@ -338,10 +387,14 @@ impl DurableQueueLogV1 {
         let safe_mode_enabled = snapshot.safe_mode_enabled;
         let mut jobs = snapshot.jobs;
         jobs.sort_by_key(|job| (job.created_at, job.job_id.as_str().to_string()));
+        let mut refused_job_ids = Vec::new();
         for job in jobs {
             // Admission must honor the durable mode even when a prior
             // reconciliation did not finish. Quarantine remains separate.
             if safe_mode_enabled && job.risk != CanonicalToolSideEffectClass::ReadOnly {
+                continue;
+            }
+            if job.state == JobStateV1::OutcomeUnknown || job.state == JobStateV1::Running {
                 continue;
             }
             let stale_lease = job
@@ -355,6 +408,36 @@ impl DurableQueueLogV1 {
             if !can_lease || job.state.is_terminal() {
                 continue;
             }
+            if job.attempt_count >= MAX_LEASE_ATTEMPTS {
+                let from_state = job.state.clone();
+                let poisoned =
+                    job.clone()
+                        .with_state(JobStateV1::Poisoned, None, "attempt-cap-reached");
+                self.append_record_locked(QueueLogEntryV1 {
+                    sequence: 0,
+                    namespace_id: self.namespace.namespace_id.clone(),
+                    job: Some(poisoned.clone()),
+                    lease: None,
+                    safe_mode_enabled: None,
+                    queue_hop_receipt: Some(QueueHopReportV1::new(
+                        self.namespace.namespace_id.clone(),
+                        poisoned.job_id.clone(),
+                        None,
+                        QueueHopKindV1::Poisoned,
+                        Some(from_state),
+                        JobStateV1::Poisoned,
+                        "attempt-cap-reached",
+                    )),
+                    duplicate_suppression_receipt: None,
+                    safe_mode_receipt: None,
+                    recorded_at: Utc::now(),
+                })?;
+                continue;
+            }
+            if !admit(&job) {
+                refused_job_ids.push(job.job_id.clone());
+                continue;
+            }
             let from_state = job.state.clone();
             let lease = QueueLeaseV1::new(
                 &job,
@@ -362,7 +445,7 @@ impl DurableQueueLogV1 {
                 ttl_seconds,
                 stale_lease.as_ref().map(|lease| lease.lease_id.clone()),
             );
-            let mut leased_job = job.with_state(
+            let mut leased_job = job.clone().with_state(
                 JobStateV1::Leased,
                 Some(lease.lease_id.clone()),
                 if stale_lease.is_some() {
@@ -372,6 +455,7 @@ impl DurableQueueLogV1 {
                 },
             );
             leased_job.updated_at = now;
+            leased_job.attempt_count = job.attempt_count + 1;
             let hop = QueueHopReportV1::new(
                 self.namespace.namespace_id.clone(),
                 leased_job.job_id.clone(),
@@ -400,13 +484,19 @@ impl DurableQueueLogV1 {
                 safe_mode_receipt: None,
                 recorded_at: Utc::now(),
             })?;
-            return Ok(Some(QueueLeaseOutcomeV1 {
-                job: leased_job,
-                lease,
-                queue_hop_receipt: hop,
-            }));
+            return Ok(AdmittedLeaseOutcomeV1 {
+                lease: Some(QueueLeaseOutcomeV1 {
+                    job: leased_job,
+                    lease,
+                    queue_hop_receipt: hop,
+                }),
+                refused_job_ids,
+            });
         }
-        Ok(None)
+        Ok(AdmittedLeaseOutcomeV1 {
+            lease: None,
+            refused_job_ids,
+        })
     }
 
     pub fn cancel_job(
@@ -414,6 +504,8 @@ impl DurableQueueLogV1 {
         job_id: &ArtifactId,
         reason: impl Into<String>,
     ) -> Result<QueueHopReportV1, QueueError> {
+        // Cancel is the only transition an OutcomeUnknown job admits (enforced
+        // in transition_job).
         self.transition_job(
             job_id,
             JobStateV1::Cancelled,
@@ -422,6 +514,254 @@ impl DurableQueueLogV1 {
             reason,
             Utc::now(),
         )
+    }
+
+    /// Record that the effect for the active lease is about to run. Must be
+    /// called BEFORE the effect. Fails closed if the lease is not the job's
+    /// active lease, has expired, or the effect was already started.
+    pub fn mark_effect_started(
+        &self,
+        job_id: &ArtifactId,
+        lease_id: &ArtifactId,
+    ) -> Result<QueueHopReportV1, QueueError> {
+        self.mark_effect_started_at(job_id, lease_id, Utc::now())
+    }
+
+    pub fn mark_effect_started_at(
+        &self,
+        job_id: &ArtifactId,
+        lease_id: &ArtifactId,
+        now: DateTime<Utc>,
+    ) -> Result<QueueHopReportV1, QueueError> {
+        self.ensure_writer()?;
+        let _lock = acquire_exclusive_lock(&self.log_path)?;
+        let records = self.read_records()?;
+        let snapshot = self.snapshot_from_records(&records);
+        let job = snapshot
+            .job(job_id)
+            .cloned()
+            .ok_or_else(|| QueueError::JobNotFound(job_id.as_str().to_string()))?;
+        self.check_active_lease(&snapshot, &job, lease_id, now)?;
+        if job.state == JobStateV1::Running {
+            return Err(QueueError::EffectAlreadyStarted(
+                job_id.as_str().to_string(),
+            ));
+        }
+        if job.state != JobStateV1::Leased {
+            return Err(QueueError::LeaseRequired(job_id.as_str().to_string()));
+        }
+        let from_state = job.state.clone();
+        let next = job.with_state(
+            JobStateV1::Running,
+            Some(lease_id.clone()),
+            "effect-started",
+        );
+        let hop = QueueHopReportV1::new(
+            self.namespace.namespace_id.clone(),
+            next.job_id.clone(),
+            Some(lease_id.clone()),
+            QueueHopKindV1::EffectStarted,
+            Some(from_state),
+            JobStateV1::Running,
+            "effect-started",
+        );
+        self.append_record_locked(QueueLogEntryV1 {
+            sequence: 0,
+            namespace_id: self.namespace.namespace_id.clone(),
+            job: Some(next),
+            lease: None,
+            safe_mode_enabled: None,
+            queue_hop_receipt: Some(hop.clone()),
+            duplicate_suppression_receipt: None,
+            safe_mode_receipt: None,
+            recorded_at: Utc::now(),
+        })?;
+        Ok(hop)
+    }
+
+    /// Record the outcome of a started effect. Only valid under the active,
+    /// unexpired lease of a started effect, and at most once per lease.
+    pub fn mark_effect_outcome(
+        &self,
+        job_id: &ArtifactId,
+        lease_id: &ArtifactId,
+        outcome: EffectOutcomeKindV1,
+        reason: impl Into<String>,
+    ) -> Result<QueueHopReportV1, QueueError> {
+        self.mark_effect_outcome_at(job_id, lease_id, outcome, reason, Utc::now())
+    }
+
+    pub fn mark_effect_outcome_at(
+        &self,
+        job_id: &ArtifactId,
+        lease_id: &ArtifactId,
+        outcome: EffectOutcomeKindV1,
+        reason: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Result<QueueHopReportV1, QueueError> {
+        self.ensure_writer()?;
+        let reason = reason.into();
+        let _lock = acquire_exclusive_lock(&self.log_path)?;
+        let records = self.read_records()?;
+        let snapshot = self.snapshot_from_records(&records);
+        let job = snapshot
+            .job(job_id)
+            .cloned()
+            .ok_or_else(|| QueueError::JobNotFound(job_id.as_str().to_string()))?;
+        self.check_active_lease(&snapshot, &job, lease_id, now)?;
+        if job.state != JobStateV1::Running {
+            return Err(QueueError::EffectNotStarted(job_id.as_str().to_string()));
+        }
+        if effect_outcome_for(
+            &records,
+            self.namespace.namespace_id.as_str(),
+            job_id,
+            lease_id,
+        )
+        .is_some()
+        {
+            return Err(QueueError::EffectOutcomeAlreadyRecorded(
+                job_id.as_str().to_string(),
+            ));
+        }
+        let (next_state, hop_kind, lease_kept) = match outcome {
+            EffectOutcomeKindV1::Succeeded => (
+                JobStateV1::Running,
+                QueueHopKindV1::EffectSucceeded,
+                Some(lease_id.clone()),
+            ),
+            EffectOutcomeKindV1::Failed => {
+                (JobStateV1::Retrying, QueueHopKindV1::EffectFailed, None)
+            }
+        };
+        let next = job.with_state(next_state.clone(), lease_kept.clone(), reason.clone());
+        let hop = QueueHopReportV1::new(
+            self.namespace.namespace_id.clone(),
+            next.job_id.clone(),
+            Some(lease_id.clone()),
+            hop_kind,
+            Some(JobStateV1::Running),
+            next_state,
+            reason,
+        );
+        self.append_record_locked(QueueLogEntryV1 {
+            sequence: 0,
+            namespace_id: self.namespace.namespace_id.clone(),
+            job: Some(next),
+            lease: None,
+            safe_mode_enabled: None,
+            queue_hop_receipt: Some(hop.clone()),
+            duplicate_suppression_receipt: None,
+            safe_mode_receipt: None,
+            recorded_at: Utc::now(),
+        })?;
+        Ok(hop)
+    }
+
+    /// Fail-closed check that `lease_id` is the job's current, active,
+    /// unexpired lease.
+    fn check_active_lease(
+        &self,
+        snapshot: &QueueSnapshotV1,
+        job: &JobV1,
+        lease_id: &ArtifactId,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let current = job
+            .lease_id
+            .clone()
+            .ok_or_else(|| QueueError::LeaseRequired(job.job_id.as_str().to_string()))?;
+        if &current != lease_id {
+            return Err(QueueError::LeaseMismatch {
+                job_id: job.job_id.as_str().to_string(),
+                expected: current.as_str().to_string(),
+                actual: lease_id.as_str().to_string(),
+            });
+        }
+        let lease = snapshot
+            .leases
+            .iter()
+            .find(|lease| &lease.lease_id == lease_id && lease.active)
+            .ok_or_else(|| QueueError::LeaseRequired(job.job_id.as_str().to_string()))?;
+        if lease.is_expired_at(now) {
+            return Err(QueueError::LeaseExpired {
+                job_id: job.job_id.as_str().to_string(),
+                lease_id: lease_id.as_str().to_string(),
+            });
+        }
+        Ok(())
+    }
+    /// Reconcile jobs whose effect started under a lease that has since
+    /// expired. A recorded success completes the job; a recorded failure
+    /// releases it for retry; no outcome quarantines it as OutcomeUnknown.
+    /// Must be called while holding the queue lock.
+    fn reconcile_expired_effects_locked(&self, now: DateTime<Utc>) -> Result<(), QueueError> {
+        let records = self.read_records()?;
+        let snapshot = self.snapshot_from_records(&records);
+        for job in snapshot.jobs.clone() {
+            if job.state != JobStateV1::Running {
+                continue;
+            }
+            let Some(lease_id) = job.lease_id.clone() else {
+                continue;
+            };
+            let expired = snapshot
+                .leases
+                .iter()
+                .find(|lease| lease.lease_id == lease_id)
+                .map_or(true, |lease| !lease.active || lease.is_expired_at(now));
+            if !expired {
+                continue;
+            }
+            let outcome = effect_outcome_for(
+                &records,
+                self.namespace.namespace_id.as_str(),
+                &job.job_id,
+                &lease_id,
+            );
+            let (next_state, hop_kind, reason, lease_kept) = match outcome {
+                Some(EffectOutcomeKindV1::Succeeded) => (
+                    JobStateV1::Completed,
+                    QueueHopKindV1::Executed,
+                    "effect-outcome-succeeded-reconciled",
+                    Some(lease_id.clone()),
+                ),
+                Some(EffectOutcomeKindV1::Failed) => (
+                    JobStateV1::Retrying,
+                    QueueHopKindV1::Retried,
+                    "effect-outcome-failed-reconciled",
+                    None,
+                ),
+                None => (
+                    JobStateV1::OutcomeUnknown,
+                    QueueHopKindV1::OutcomeUnknown,
+                    "lease-expired-after-effect-start",
+                    Some(lease_id.clone()),
+                ),
+            };
+            let next = job.with_state(next_state.clone(), lease_kept, reason);
+            let hop = QueueHopReportV1::new(
+                self.namespace.namespace_id.clone(),
+                next.job_id.clone(),
+                Some(lease_id),
+                hop_kind,
+                Some(JobStateV1::Running),
+                next_state,
+                reason,
+            );
+            self.append_record_locked(QueueLogEntryV1 {
+                sequence: 0,
+                namespace_id: self.namespace.namespace_id.clone(),
+                job: Some(next),
+                lease: None,
+                safe_mode_enabled: None,
+                queue_hop_receipt: Some(hop),
+                duplicate_suppression_receipt: None,
+                safe_mode_receipt: None,
+                recorded_at: Utc::now(),
+            })?;
+        }
+        Ok(())
     }
 
     pub fn complete_job(
@@ -606,6 +946,11 @@ impl DurableQueueLogV1 {
         if job.state.is_terminal() {
             return Err(QueueError::TerminalJob(job_id.as_str().to_string()));
         }
+        if job.state == JobStateV1::OutcomeUnknown && to_state != JobStateV1::Cancelled {
+            return Err(QueueError::OutcomeUnknownQuarantined(
+                job_id.as_str().to_string(),
+            ));
+        }
         if to_state == JobStateV1::Completed {
             let requested_lease_id = lease_id
                 .clone()
@@ -631,6 +976,20 @@ impl DurableQueueLogV1 {
                     job_id: job_id.as_str().to_string(),
                     lease_id: lease.lease_id.as_str().to_string(),
                 });
+            }
+            // A job whose effect was started may only complete on a recorded
+            // success outcome for this exact lease.
+            if job.state == JobStateV1::Running
+                && effect_outcome_for(
+                    &records,
+                    self.namespace.namespace_id.as_str(),
+                    job_id,
+                    &requested_lease_id,
+                ) != Some(EffectOutcomeKindV1::Succeeded)
+            {
+                return Err(QueueError::EffectOutcomeRequired(
+                    job_id.as_str().to_string(),
+                ));
             }
         }
         let from_state = job.state.clone();
@@ -738,6 +1097,26 @@ fn ensure_file(path: &Path) -> Result<(), QueueError> {
             source,
         })?;
     Ok(())
+}
+
+/// The recorded outcome of the effect for `lease_id`, read from the append-only
+/// log. Returns `None` when no outcome was recorded for that lease.
+fn effect_outcome_for(
+    records: &[QueueLogEntryV1],
+    namespace_id: &str,
+    job_id: &ArtifactId,
+    lease_id: &ArtifactId,
+) -> Option<EffectOutcomeKindV1> {
+    records
+        .iter()
+        .filter(|record| record.namespace_id.as_str() == namespace_id)
+        .filter_map(|record| record.queue_hop_receipt.as_ref())
+        .filter(|hop| &hop.job_id == job_id && hop.lease_id.as_ref() == Some(lease_id))
+        .find_map(|hop| match hop.hop {
+            QueueHopKindV1::EffectSucceeded => Some(EffectOutcomeKindV1::Succeeded),
+            QueueHopKindV1::EffectFailed => Some(EffectOutcomeKindV1::Failed),
+            _ => None,
+        })
 }
 
 fn acquire_exclusive_lock(path: &Path) -> Result<ExclusiveQueueLock, QueueError> {
@@ -1243,6 +1622,318 @@ mod tests {
             .reason_codes
             .contains(&"safe-mode-quarantined-existing-risky-job".to_string()));
         assert_eq!(read_after.state, JobStateV1::Queued);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- G6: effect-outcome ledger, OutcomeUnknown quarantine, attempt cap ----
+
+    fn g6_job(ns: &DaemonNamespaceV1, key: &str, risk: CanonicalToolSideEffectClass) -> JobV1 {
+        JobV1::new(
+            ns.namespace_id.clone(),
+            key,
+            "manual",
+            serde_json::json!({"work": true}),
+            risk,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn g6_expired_lease_after_effect_start_is_outcome_unknown_and_never_releases() {
+        let root = temp_root("g6-outcome-unknown");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        let job = queue
+            .enqueue_job(g6_job(
+                &ns,
+                "g6:unknown",
+                CanonicalToolSideEffectClass::Write,
+            ))
+            .unwrap()
+            .job
+            .unwrap();
+        let now = Utc::now();
+        let leased = queue
+            .acquire_next_lease_at("daemon-a", 1, now)
+            .unwrap()
+            .unwrap();
+        queue
+            .mark_effect_started_at(&leased.job.job_id, &leased.lease.lease_id, now)
+            .unwrap();
+
+        let later = now + Duration::seconds(5);
+        assert!(queue
+            .acquire_next_lease_at("daemon-b", 30, later)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            queue.snapshot().unwrap().job(&job.job_id).unwrap().state,
+            JobStateV1::OutcomeUnknown
+        );
+        // Quarantine is durable: later admissions still never re-lease it.
+        assert!(queue
+            .acquire_next_lease_at("daemon-b", 30, later + Duration::seconds(3600))
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn g6_expired_lease_before_effect_start_releases_exactly_once() {
+        let root = temp_root("g6-release-before-start");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        queue
+            .enqueue_job(g6_job(
+                &ns,
+                "g6:before-start",
+                CanonicalToolSideEffectClass::ReadOnly,
+            ))
+            .unwrap();
+        let now = Utc::now();
+        let first = queue
+            .acquire_next_lease_at("daemon-a", 1, now)
+            .unwrap()
+            .unwrap();
+        let later = now + Duration::seconds(5);
+        let second = queue
+            .acquire_next_lease_at("daemon-b", 30, later)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.lease.stolen_from, Some(first.lease.lease_id.clone()));
+        assert_eq!(second.job.attempt_count, 2);
+        // The re-lease is a fresh attempt; no second lease is granted while it is live.
+        assert!(queue
+            .acquire_next_lease_at("daemon-c", 30, later)
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn g6_attempt_cap_poisons_instead_of_leasing_again() {
+        let root = temp_root("g6-attempt-cap");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        let job = queue
+            .enqueue_job(g6_job(
+                &ns,
+                "g6:cap",
+                CanonicalToolSideEffectClass::ReadOnly,
+            ))
+            .unwrap()
+            .job
+            .unwrap();
+        let mut now = Utc::now();
+        for _ in 0..MAX_LEASE_ATTEMPTS {
+            assert!(queue
+                .acquire_next_lease_at("daemon-a", 1, now)
+                .unwrap()
+                .is_some());
+            now += Duration::seconds(10);
+        }
+        assert!(queue
+            .acquire_next_lease_at("daemon-a", 1, now)
+            .unwrap()
+            .is_none());
+        let snapshot = queue.snapshot().unwrap();
+        let poisoned = snapshot.job(&job.job_id).unwrap();
+        assert_eq!(poisoned.state, JobStateV1::Poisoned);
+        assert!(poisoned
+            .reason_codes
+            .contains(&"attempt-cap-reached".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn g6_completion_after_effect_start_requires_recorded_success_outcome() {
+        let root = temp_root("g6-complete-needs-outcome");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        queue
+            .enqueue_job(g6_job(
+                &ns,
+                "g6:complete",
+                CanonicalToolSideEffectClass::ReadOnly,
+            ))
+            .unwrap();
+        let now = Utc::now();
+        let leased = queue
+            .acquire_next_lease_at("daemon-a", 60, now)
+            .unwrap()
+            .unwrap();
+        queue
+            .mark_effect_started_at(&leased.job.job_id, &leased.lease.lease_id, now)
+            .unwrap();
+        let err = queue
+            .complete_job_at(&leased.job.job_id, Some(leased.lease.lease_id.clone()), now)
+            .unwrap_err();
+        assert!(matches!(err, QueueError::EffectOutcomeRequired(_)));
+
+        queue
+            .mark_effect_outcome_at(
+                &leased.job.job_id,
+                &leased.lease.lease_id,
+                EffectOutcomeKindV1::Succeeded,
+                "effect-ok",
+                now,
+            )
+            .unwrap();
+        let hop = queue
+            .complete_job_at(&leased.job.job_id, Some(leased.lease.lease_id.clone()), now)
+            .unwrap();
+        assert_eq!(hop.to_state, JobStateV1::Completed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn g6_failed_outcome_is_retrying_and_releasable_as_next_attempt() {
+        let root = temp_root("g6-failed-outcome");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        let job = queue
+            .enqueue_job(g6_job(
+                &ns,
+                "g6:failed",
+                CanonicalToolSideEffectClass::ReadOnly,
+            ))
+            .unwrap()
+            .job
+            .unwrap();
+        let now = Utc::now();
+        let leased = queue
+            .acquire_next_lease_at("daemon-a", 60, now)
+            .unwrap()
+            .unwrap();
+        queue
+            .mark_effect_started_at(&leased.job.job_id, &leased.lease.lease_id, now)
+            .unwrap();
+        queue
+            .mark_effect_outcome_at(
+                &leased.job.job_id,
+                &leased.lease.lease_id,
+                EffectOutcomeKindV1::Failed,
+                "effect-error",
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            queue.snapshot().unwrap().job(&job.job_id).unwrap().state,
+            JobStateV1::Retrying
+        );
+        let retried = queue
+            .acquire_next_lease_at("daemon-a", 60, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.job.attempt_count, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn g6_success_outcome_then_lease_expiry_completes_without_rerunning_effect() {
+        let root = temp_root("g6-success-then-expiry");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        let job = queue
+            .enqueue_job(g6_job(
+                &ns,
+                "g6:success-expiry",
+                CanonicalToolSideEffectClass::ReadOnly,
+            ))
+            .unwrap()
+            .job
+            .unwrap();
+        let now = Utc::now();
+        let leased = queue
+            .acquire_next_lease_at("daemon-a", 1, now)
+            .unwrap()
+            .unwrap();
+        queue
+            .mark_effect_started_at(&leased.job.job_id, &leased.lease.lease_id, now)
+            .unwrap();
+        queue
+            .mark_effect_outcome_at(
+                &leased.job.job_id,
+                &leased.lease.lease_id,
+                EffectOutcomeKindV1::Succeeded,
+                "effect-ok",
+                now,
+            )
+            .unwrap();
+        let later = now + Duration::seconds(5);
+        assert!(queue
+            .acquire_next_lease_at("daemon-b", 30, later)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            queue.snapshot().unwrap().job(&job.job_id).unwrap().state,
+            JobStateV1::Completed
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn g6_effect_cannot_start_under_expired_lease() {
+        let root = temp_root("g6-start-expired");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        queue
+            .enqueue_job(g6_job(
+                &ns,
+                "g6:start-expired",
+                CanonicalToolSideEffectClass::ReadOnly,
+            ))
+            .unwrap();
+        let now = Utc::now();
+        let leased = queue
+            .acquire_next_lease_at("daemon-a", 1, now)
+            .unwrap()
+            .unwrap();
+        let err = queue
+            .mark_effect_started_at(
+                &leased.job.job_id,
+                &leased.lease.lease_id,
+                now + Duration::seconds(5),
+            )
+            .unwrap_err();
+        assert!(matches!(err, QueueError::LeaseExpired { .. }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn g6_admission_refusal_skips_job_without_consuming_an_attempt() {
+        let root = temp_root("g6-admission");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        let write = queue
+            .enqueue_job(g6_job(
+                &ns,
+                "g6:admit-write",
+                CanonicalToolSideEffectClass::Write,
+            ))
+            .unwrap()
+            .job
+            .unwrap();
+        queue
+            .enqueue_job(g6_job(
+                &ns,
+                "g6:admit-read",
+                CanonicalToolSideEffectClass::ReadOnly,
+            ))
+            .unwrap();
+        let outcome = queue
+            .acquire_next_lease_admitted("daemon-a", 30, Utc::now(), &|job: &JobV1| {
+                job.risk == CanonicalToolSideEffectClass::ReadOnly
+            })
+            .unwrap();
+        let leased = outcome.lease.unwrap();
+        assert_eq!(leased.job.risk, CanonicalToolSideEffectClass::ReadOnly);
+        assert_eq!(outcome.refused_job_ids, vec![write.job_id.clone()]);
+        let snapshot = queue.snapshot().unwrap();
+        let refused = snapshot.job(&write.job_id).unwrap();
+        assert_eq!(refused.state, JobStateV1::Queued);
+        assert_eq!(refused.attempt_count, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
