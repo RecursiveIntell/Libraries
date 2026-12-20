@@ -1,6 +1,7 @@
 //! Bitemporal query operations.
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 
 use crate::error::BitemporalError;
 use crate::types::{BitemporalRecord, SupersessionReceipt};
@@ -26,7 +27,7 @@ pub fn append_supersede<T>(
     new_record: BitemporalRecord<T>,
 ) -> Result<Vec<SupersessionReceipt>, BitemporalError>
 where
-    T: Clone,
+    T: Clone + Serialize,
 {
     // Collect prior versions of this record ID
     let prior_versions: Vec<_> = records
@@ -39,22 +40,7 @@ where
 
     // Create supersession receipts for each prior version
     for prior in prior_versions {
-        // We need concrete types for the receipt; use type erasure via BitemporalRecord<()>
-        // but we need the actual record IDs and times, so we use the concrete prior/new
-        let receipt = SupersessionReceipt::new(
-            BitemporalRecord {
-                id: prior.id.clone(),
-                valid_time: prior.valid_time,
-                recorded_time: prior.recorded_time,
-                value: (),
-            },
-            BitemporalRecord {
-                id: new_record.id.clone(),
-                valid_time: new_record.valid_time,
-                recorded_time: new_record.recorded_time,
-                value: (),
-            },
-        );
+        let receipt = SupersessionReceipt::new_with_values(&prior, &new_record);
         receipts.push(receipt);
     }
 
