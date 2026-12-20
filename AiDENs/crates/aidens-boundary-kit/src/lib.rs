@@ -21,7 +21,7 @@ use aidens_contracts::{
     non_authoritative_json_display_digest, non_authoritative_text_display_digest, ArtifactId,
     BoundaryCompileOutcomeV1, BoundaryCompileRequestV1, BoundaryRepairReportV1,
     CanonicalBackpointerV1, DisplayDigestV1, DuplicateKeyFindingV1,
-    JsonBoundaryRepairDisplayReportV1, SchemaValidationReportV1,
+    JsonBoundaryRepairDisplayReportV1, RecordIdMaterial, SchemaValidationReportV1,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -299,8 +299,24 @@ fn finalize_compile_outcome(
     reason_codes.sort();
     reason_codes.dedup();
 
+    let display_digest = DisplayDigestV1::for_json_value(&value);
+    // Content-derived identity: distinct compiles must not share an outcome ID.
+    // Same material encoding as the canonical path (no wall-clock, no counters).
+    let outcome_id = RecordIdMaterial::new("boundary-compile-outcome")
+        .part("legacy-compile")
+        .part(request.request_id.as_str())
+        .debug(&schema_valid)
+        .part(display_digest.digest.as_str())
+        .opt(
+            repair_receipt
+                .as_ref()
+                .map(|receipt| receipt.receipt_id.as_str()),
+        )
+        .parts(&reason_codes)
+        .id();
+
     BoundaryCompileOutcomeV1 {
-        outcome_id: ArtifactId::new("boundary-compile-outcome"),
+        outcome_id,
         request_id: request.request_id,
         accepted: schema_valid,
         degraded: !schema_valid
@@ -309,7 +325,7 @@ fn finalize_compile_outcome(
                 .map(|receipt| receipt.degraded)
                 .unwrap_or(false),
         value: Some(value.clone()),
-        display_digest: Some(DisplayDigestV1::for_json_value(&value)),
+        display_digest: Some(display_digest),
         duplicate_key_findings: Vec::new(),
         schema_validation,
         repair_receipt,
@@ -323,8 +339,18 @@ fn duplicate_key_outcome(
     findings: Vec<DuplicateKeyFindingV1>,
     repair_receipt: Option<JsonBoundaryRepairDisplayReportV1>,
 ) -> BoundaryCompileOutcomeV1 {
+    let outcome_id = RecordIdMaterial::new("boundary-compile-outcome")
+        .part("legacy-duplicate-key")
+        .part(request_id.as_str())
+        .ids(findings.iter().map(|finding| &finding.finding_id))
+        .opt(
+            repair_receipt
+                .as_ref()
+                .map(|receipt| receipt.receipt_id.as_str()),
+        )
+        .id();
     BoundaryCompileOutcomeV1 {
-        outcome_id: ArtifactId::new("boundary-compile-outcome"),
+        outcome_id,
         request_id,
         accepted: false,
         degraded: true,
@@ -1311,6 +1337,43 @@ fn object_child_path(parent: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compile_request(request_id: &str, input: &str) -> BoundaryCompileRequestV1 {
+        BoundaryCompileRequestV1 {
+            request_id: ArtifactId::new(request_id),
+            input: input.to_string(),
+            schema: None,
+            schema_dialect: "draft-2020-12".to_string(),
+            allow_markdown_fence_repair: false,
+            allow_json_substring_extract: false,
+            treatment_critical_fields: Vec::new(),
+            hard_fail_on_treatment_change: false,
+        }
+    }
+
+    #[test]
+    fn distinct_accepted_compiles_get_distinct_outcome_ids() {
+        let a = compile_json_boundary(compile_request("req-a", r#"{"v":1}"#));
+        let b = compile_json_boundary(compile_request("req-b", r#"{"v":2}"#));
+        assert!(a.accepted && b.accepted);
+        assert_ne!(a.outcome_id, b.outcome_id);
+        assert_ne!(a.outcome_id.as_str(), "boundary-compile-outcome");
+    }
+
+    #[test]
+    fn accepted_and_duplicate_key_outcomes_do_not_collide() {
+        let ok = compile_json_boundary(compile_request("req-same", r#"{"v":1}"#));
+        let dup = compile_json_boundary(compile_request("req-same", r#"{"v":1,"v":2}"#));
+        assert!(!dup.accepted);
+        assert_ne!(ok.outcome_id, dup.outcome_id);
+    }
+
+    #[test]
+    fn same_request_replays_the_same_outcome_id() {
+        let first = compile_json_boundary(compile_request("req-replay", r#"{"v":1}"#));
+        let second = compile_json_boundary(compile_request("req-replay", r#"{"v":1}"#));
+        assert_eq!(first.outcome_id, second.outcome_id);
+    }
 
     #[test]
     fn strict_json_rejects_invalid_input() {
