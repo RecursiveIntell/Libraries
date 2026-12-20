@@ -25,6 +25,15 @@ pub struct SseDecoder {
     buffer: String,
 }
 
+/// Result of decoding one SSE chunk: parsed JSON payloads plus any malformed data frames.
+#[derive(Debug, Default)]
+pub struct SseDecodeBatch {
+    /// Successfully parsed JSON values.
+    pub values: Vec<Value>,
+    /// Raw `data:` payloads that were not valid JSON (bounded to the frame text).
+    pub malformed: Vec<String>,
+}
+
 impl SseDecoder {
     /// Create a new empty SSE decoder.
     pub fn new() -> Self {
@@ -33,78 +42,73 @@ impl SseDecoder {
         }
     }
 
-    /// Feed raw bytes into the decoder and return any complete JSON payloads.
+    /// Feed raw bytes into the decoder and return parsed JSON payloads.
     ///
-    /// Handles `data: ` prefix lines, ignores `event:` lines and empty
-    /// keep-alive lines. Returns parsed JSON for each complete `data:` line
-    /// (excluding the `[DONE]` terminator).
+    /// Malformed data frames are skipped here for callers that only need values; use
+    /// [`SseDecoder::decode_with_diagnostics`] to observe them.
     pub fn decode(&mut self, chunk: &[u8]) -> Vec<Value> {
+        self.decode_with_diagnostics(chunk).values
+    }
+
+    /// Feed raw bytes and return both parsed payloads and malformed `data:` frames.
+    pub fn decode_with_diagnostics(&mut self, chunk: &[u8]) -> SseDecodeBatch {
         let text = String::from_utf8_lossy(chunk);
         self.buffer.push_str(&text);
 
-        let mut values = Vec::new();
-
+        let mut batch = SseDecodeBatch::default();
         while let Some(pos) = self.buffer.find('\n') {
             let line: String = self.buffer.drain(..=pos).collect();
-            let line = line.trim();
-
-            if line.is_empty() {
-                continue;
-            }
-
-            // Ignore event: lines
-            if line.starts_with("event:") {
-                continue;
-            }
-
-            // Process data: lines
-            if let Some(data) = line
-                .strip_prefix("data: ")
-                .or_else(|| line.strip_prefix("data:"))
-            {
-                let data = data.trim();
-
-                // [DONE] is the termination signal
-                if data == "[DONE]" {
-                    continue;
-                }
-
-                if let Ok(val) = serde_json::from_str::<Value>(data) {
-                    values.push(val);
-                }
-            }
-        }
-
-        values
-    }
-
-    /// Flush any remaining buffer content.
-    pub fn flush(&mut self) -> Vec<Value> {
-        let remaining = self.buffer.trim().to_string();
-        self.buffer.clear();
-
-        if remaining.is_empty() {
-            return Vec::new();
-        }
-
-        let mut values = Vec::new();
-        for line in remaining.lines() {
-            let line = line.trim();
-            if let Some(data) = line
-                .strip_prefix("data: ")
-                .or_else(|| line.strip_prefix("data:"))
-            {
-                let data = data.trim();
-                if data != "[DONE]" {
-                    if let Ok(val) = serde_json::from_str::<Value>(data) {
-                        values.push(val);
+            if let Some((is_data, data)) = parse_sse_line(&line) {
+                if is_data {
+                    match serde_json::from_str::<Value>(data) {
+                        Ok(value) => batch.values.push(value),
+                        Err(_) => batch.malformed.push(data.chars().take(256).collect()),
                     }
                 }
             }
         }
-
-        values
+        batch
     }
+
+    /// Flush remaining buffered content into parsed payloads.
+    pub fn flush(&mut self) -> Vec<Value> {
+        self.flush_with_diagnostics().values
+    }
+
+    /// Flush remaining buffered content, reporting malformed data frames.
+    pub fn flush_with_diagnostics(&mut self) -> SseDecodeBatch {
+        let remaining = self.buffer.trim().to_string();
+        self.buffer.clear();
+        let mut batch = SseDecodeBatch::default();
+        for line in remaining.lines() {
+            if let Some((is_data, data)) = parse_sse_line(line) {
+                if is_data {
+                    match serde_json::from_str::<Value>(data) {
+                        Ok(value) => batch.values.push(value),
+                        Err(_) => batch.malformed.push(data.chars().take(256).collect()),
+                    }
+                }
+            }
+        }
+        batch
+    }
+}
+
+/// Parse one SSE line into `(is_data, payload)`. Returns `None` for comments, event lines,
+/// empty keep-alives and the `[DONE]` terminator.
+fn parse_sse_line(line: &str) -> Option<(bool, &str)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
+        return None;
+    }
+    let data = line
+        .strip_prefix("data: ")
+        .or_else(|| line.strip_prefix("data:"))?;
+    let data = data.trim();
+    if data == "[DONE]" {
+        return None;
+    }
+    Some((true, data))
 }
 
 impl Default for SseDecoder {
@@ -170,5 +174,14 @@ mod tests {
         let chunk = b"data: {\"a\":1}\n\ndata: {\"a\":2}\n\ndata: {\"a\":3}\n\ndata: [DONE]\n\n";
         let values = decoder.decode(chunk);
         assert_eq!(values.len(), 3);
+    }
+
+    #[test]
+    fn malformed_data_frames_are_surfaced_not_dropped() {
+        let mut decoder = SseDecoder::new();
+        let batch = decoder.decode_with_diagnostics(b"data: {\"ok\":1}\n\ndata: {not-json}\n\n");
+        assert_eq!(batch.values.len(), 1);
+        assert_eq!(batch.malformed.len(), 1);
+        assert!(batch.malformed[0].contains("not-json"));
     }
 }

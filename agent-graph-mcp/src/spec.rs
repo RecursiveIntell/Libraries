@@ -119,8 +119,10 @@ impl GraphSpec {
             NodeType::Passthrough => Ok("passthrough"),
             NodeType::StateTransform => Ok("state_transform"),
             NodeType::Join => Ok("join"),
-            NodeType::Parallel => Ok("parallel"),
-            NodeType::Subgraph => Ok("subgraph"),
+            // Validated for shape below, but not executable by the local MCP runtime: the
+            // compiler has no branch fan-out or nested-graph execution for these node types.
+            NodeType::Parallel => Err("UNSUPPORTED_NODE_TYPE: parallel".into()),
+            NodeType::Subgraph => Err("UNSUPPORTED_NODE_TYPE: subgraph".into()),
             NodeType::HumanApproval => Ok("human_approval"),
             NodeType::External => Err("UNSUPPORTED_NODE_TYPE: external".into()),
             NodeType::Tool => Err("UNSUPPORTED_NODE_TYPE: tool".into()),
@@ -304,6 +306,11 @@ pub fn validate(spec: &GraphSpec) -> Result<(), String> {
     }
     if spec.nodes.is_empty() || spec.nodes.len() > MAX_NODES {
         return Err(format!("graph nodes must be 1..={MAX_NODES}"));
+    }
+    for node in &spec.nodes {
+        if let Err(error) = GraphSpec::executable_node_type(&node.node_type) {
+            return Err(format!("node '{}': {error}", node.id));
+        }
     }
     if spec.edges.len() > MAX_EDGES {
         return Err(format!("graph edge limit ({MAX_EDGES}) exceeded"));
@@ -804,5 +811,44 @@ mod tests {
                 "swarm join mode '{mode}' rejected"
             );
         }
+    }
+
+    #[test]
+    fn unimplemented_parallel_and_subgraph_node_types_are_rejected() {
+        let parallel = json!({
+            "name":"p", "entry":"fan", "max_parallelism": 2,
+            "nodes":[
+                {"id":"fan","type":"parallel","config":{
+                    "branches":[{"id":"a","entry":"a"}],
+                    "join":"END"
+                }},
+                {"id":"a","type":"passthrough"}
+            ],
+            "edges":[{"from":"fan","to":"a"},{"from":"a","to":"END"}]
+        });
+        let error = parse_and_validate(&parallel).expect_err("parallel must be rejected");
+        assert!(error.contains("UNSUPPORTED_NODE_TYPE: parallel"), "{error}");
+
+        let subgraph = json!({
+            "name":"s", "entry":"sub",
+            "nodes":[{"id":"sub","type":"subgraph","config":{"graph_name":"other"}}],
+            "edges":[{"from":"sub","to":"END"}]
+        });
+        let error = parse_and_validate(&subgraph).expect_err("subgraph must be rejected");
+        assert!(error.contains("UNSUPPORTED_NODE_TYPE: subgraph"), "{error}");
+    }
+
+    #[test]
+    fn explicit_fork_edges_remain_valid_parallel_fanout() {
+        let spec = json!({
+            "name":"fork", "entry":"fork", "reducers":{"shared":"append"},
+            "nodes":[
+                {"id":"fork","type":"passthrough"},
+                {"id":"left","type":"state_transform","config":{"operations":[{"op":"set","path":"shared","value":"left"}]}},
+                {"id":"right","type":"state_transform","config":{"operations":[{"op":"set","path":"shared","value":"right"}]}}
+            ],
+            "edges":[{"from":"fork","to":"left"},{"from":"fork","to":"right"},{"from":"left","to":"END"},{"from":"right","to":"END"}]
+        });
+        assert!(parse_and_validate(&spec).is_ok());
     }
 }

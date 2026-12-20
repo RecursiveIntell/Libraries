@@ -4,8 +4,7 @@
 //! Streaming: SSE with `data: {"type": "content_block_delta", "delta": {"text": "token"}}`.
 
 use super::sse::SseDecoder;
-use super::{Backend, LlmRequest, LlmResponse, ProviderMeta, Role};
-use crate::constraints::GenerationConstraint;
+use super::{Backend, LlmConfig, LlmRequest, LlmResponse, ProviderMeta, Role};
 use crate::error::{PipelineError, Result};
 use crate::payload::TokenUsage;
 use async_trait::async_trait;
@@ -61,25 +60,54 @@ impl AnthropicBackend {
         self
     }
 
+    /// Collect system-prompt authority: the explicit system prompt plus any System-role
+    /// history messages, in order. Anthropic takes these in the top-level `system` field
+    /// rather than as message roles.
+    fn build_system(request: &LlmRequest) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(system) = &request.system_prompt {
+            if !system.trim().is_empty() {
+                parts.push(system.clone());
+            }
+        }
+        for msg in &request.messages {
+            if matches!(msg.role, Role::System) && !msg.content.trim().is_empty() {
+                parts.push(msg.content.clone());
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
+    }
+
     /// Build the messages array for the Anthropic request.
+    ///
+    /// System-role history is not a valid message role for Anthropic; it is carried in the
+    /// top-level `system` field by [`AnthropicBackend::build_system`].
     fn build_messages(request: &LlmRequest) -> Vec<Value> {
         let mut messages = Vec::new();
-
-        // Anthropic does not use a top-level system prompt; it uses a system field.
-        // Prior conversation history is preserved in messages.
         for msg in &request.messages {
             let role = match msg.role {
                 Role::User => "user",
                 Role::Assistant => "assistant",
-                Role::System => "user", // Anthropic disallows system role in messages
+                Role::System => continue,
             };
             messages.push(json!({"role": role, "content": msg.content}));
         }
-
-        // Add the current user prompt
         messages.push(json!({"role": "user", "content": request.prompt}));
-
         messages
+    }
+
+    fn validate_temperature(config: &LlmConfig) -> Result<()> {
+        if !config.temperature.is_finite() || !(0.0..=1.0).contains(&config.temperature) {
+            return Err(PipelineError::InvalidConfig(format!(
+                "Anthropic temperature must be finite and within 0.0..=1.0, got {}",
+                config.temperature
+            )));
+        }
+        Ok(())
     }
 
     /// Build the request body for `/v1/messages`.
@@ -93,26 +121,14 @@ impl AnthropicBackend {
             "max_tokens": max_tokens,
             "stream": stream,
         });
-
-        // Anthropic uses `temperature` only when non-null.
-        if request.config.temperature > 0.0 {
-            body["temperature"] = json!(request.config.temperature);
+        // Anthropic accepts an explicit 0.0 temperature; always send the configured value
+        // (omitting it lets the provider substitute its own default).
+        body["temperature"] = json!(request.config.temperature);
+        if let Some(system) = Self::build_system(request) {
+            body["system"] = json!(system);
         }
-
-        // Structured output constraints: Anthropic supports JSON schema via tools
-        // in a limited way, but for simplicity we encode JSON schema as a system
-        // instruction and rely on the caller. Native tool use is out of scope here.
-        match &request.constraint {
-            GenerationConstraint::None => {}
-            GenerationConstraint::JsonSchema(_) => {
-                // Anthropic does not have a direct response_format equivalent;
-                // caller must use prompt engineering or tool use.
-            }
-            GenerationConstraint::Grammar(_) | GenerationConstraint::Regex(_) => {
-                // Not supported by Anthropic Messages API.
-            }
-        }
-
+        // Generation constraints are preflighted by `validate_request` before body construction;
+        // none are encoded here because Anthropic's Messages API has no direct equivalent.
         body
     }
 
@@ -124,6 +140,8 @@ impl AnthropicBackend {
         request: &LlmRequest,
         stream: bool,
     ) -> Result<(Value, u16, ProviderMeta)> {
+        self.validate_request(request)?;
+        Self::validate_temperature(&request.config)?;
         let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
         let body = Self::build_body(request, stream, None);
         let timeout = request
@@ -238,6 +256,8 @@ impl Backend for AnthropicBackend {
         request: &LlmRequest,
         on_token: &mut (dyn FnMut(String) + Send),
     ) -> Result<LlmResponse> {
+        self.validate_request(request)?;
+        Self::validate_temperature(&request.config)?;
         let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
         let body = Self::build_body(request, true, None);
         let timeout = request
@@ -267,8 +287,13 @@ impl Backend for AnthropicBackend {
 
         while let Some(chunk_result) = stream.next().await {
             let chunk = chunk_result.map_err(PipelineError::Request)?;
-            let values = decoder.decode(&chunk);
-            for parsed in values {
+            let batch = decoder.decode_with_diagnostics(&chunk);
+            if let Some(frame) = batch.malformed.first() {
+                return Err(PipelineError::InvalidConfig(format!(
+                    "malformed SSE data frame from Anthropic: {frame}"
+                )));
+            }
+            for parsed in batch.values {
                 if parsed.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
                     if let Some(text) = parsed
                         .get("delta")
@@ -283,7 +308,13 @@ impl Backend for AnthropicBackend {
         }
 
         // Flush any trailing SSE data.
-        for parsed in decoder.flush() {
+        let tail = decoder.flush_with_diagnostics();
+        if let Some(frame) = tail.malformed.first() {
+            return Err(PipelineError::InvalidConfig(format!(
+                "malformed trailing SSE data frame from Anthropic: {frame}"
+            )));
+        }
+        for parsed in tail.values {
             if parsed.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
                 if let Some(text) = parsed
                     .get("delta")
@@ -338,6 +369,7 @@ mod tests {
     use super::*;
     use crate::backend::ChatMessage;
     use crate::backend::LlmConfig;
+    use crate::constraints::GenerationConstraint;
 
     #[test]
     fn test_anthropic_build_messages_preserves_history() {
@@ -391,5 +423,89 @@ mod tests {
             AnthropicBackend::extract_finish_reason(&json),
             Some("end_turn".to_string())
         );
+    }
+
+    #[test]
+    fn system_prompt_and_system_history_are_sent_in_top_level_system_field() {
+        let request = LlmRequest {
+            model: "claude-3-haiku".into(),
+            system_prompt: Some("Top-level instruction".into()),
+            prompt: "hello".into(),
+            messages: vec![ChatMessage {
+                role: Role::System,
+                content: "History instruction".into(),
+            }],
+            config: LlmConfig::default(),
+            max_tokens_limit: None,
+            stream: false,
+            request_timeout: None,
+            constraint: GenerationConstraint::None,
+        };
+
+        let messages = AnthropicBackend::build_messages(&request);
+        assert!(messages.iter().all(|m| m["role"] != "system"));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"], "hello");
+
+        let body = AnthropicBackend::build_body(&request, false, None);
+        let Some(system) = body["system"].as_str() else {
+            panic!("top-level system field missing");
+        };
+        assert!(system.contains("Top-level instruction"));
+        assert!(system.contains("History instruction"));
+    }
+
+    #[test]
+    fn explicit_zero_temperature_is_sent() {
+        let request = LlmRequest {
+            model: "claude-3-haiku".into(),
+            system_prompt: None,
+            prompt: "hello".into(),
+            messages: Vec::new(),
+            config: LlmConfig::default().with_temperature(0.0),
+            max_tokens_limit: None,
+            stream: false,
+            request_timeout: None,
+            constraint: GenerationConstraint::None,
+        };
+        let body = AnthropicBackend::build_body(&request, false, None);
+        assert_eq!(body["temperature"], 0.0);
+        assert!(AnthropicBackend::validate_temperature(&request.config).is_ok());
+    }
+
+    #[test]
+    fn nonfinite_or_out_of_range_temperature_is_rejected() {
+        let config = LlmConfig {
+            temperature: f64::NAN,
+            ..LlmConfig::default()
+        };
+        assert!(AnthropicBackend::validate_temperature(&config).is_err());
+        let config = LlmConfig {
+            temperature: 1.5,
+            ..LlmConfig::default()
+        };
+        assert!(AnthropicBackend::validate_temperature(&config).is_err());
+    }
+
+    #[test]
+    fn unsupported_constraints_are_rejected_by_preflight() {
+        let backend = AnthropicBackend::new("test-key");
+        let mut request = LlmRequest {
+            model: "claude-3-haiku".into(),
+            system_prompt: None,
+            prompt: "hello".into(),
+            messages: Vec::new(),
+            config: LlmConfig::default(),
+            max_tokens_limit: None,
+            stream: false,
+            request_timeout: None,
+            constraint: GenerationConstraint::None,
+        };
+        request.constraint =
+            GenerationConstraint::JsonSchema(serde_json::json!({"type": "object"}));
+        let Err(error) = backend.validate_request(&request) else {
+            panic!("anthropic must reject json-schema constraints");
+        };
+        assert!(matches!(error, PipelineError::UnsupportedConstraint { .. }));
     }
 }

@@ -1716,9 +1716,10 @@ fn resume_rejects_non_deterministic_or_non_linear_specs() {
     ];
     for (label, spec) in cases {
         let created = mcp.call("graph_create", json!({"spec":spec}));
-        // subgraph and approval are accepted but resume-ineligible.
-        // external and tool are rejected at creation (UNSUPPORTED_NODE_TYPE).
-        if label == "external" || label == "tool" {
+        // approval is accepted but resume-ineligible. parallel, subgraph, external and tool
+        // are rejected at creation (UNSUPPORTED_NODE_TYPE) because the local runtime does not
+        // execute them.
+        if matches!(label, "parallel" | "subgraph" | "external" | "tool") {
             assert_eq!(
                 created["ok"], false,
                 "{label} graph should be rejected at creation as unsupported node type"

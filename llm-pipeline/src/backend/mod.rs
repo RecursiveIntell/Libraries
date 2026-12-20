@@ -237,6 +237,32 @@ pub trait Backend: Send + Sync {
     fn max_context_tokens(&self) -> Option<u32> {
         None
     }
+
+    /// Preflight the request against this backend's declared capabilities.
+    ///
+    /// Returns a typed [`PipelineError::UnsupportedConstraint`] instead of silently dropping
+    /// a generation constraint the provider cannot honour.
+    fn validate_request(&self, request: &LlmRequest) -> Result<()> {
+        use crate::constraints::GenerationConstraint;
+        match &request.constraint {
+            GenerationConstraint::None => Ok(()),
+            GenerationConstraint::JsonSchema(_) if self.supports_json_schema() => Ok(()),
+            GenerationConstraint::Grammar(_) if self.supports_grammar() => Ok(()),
+            GenerationConstraint::Regex(_) if self.supports_regex() => Ok(()),
+            _ => {
+                let constraint = match &request.constraint {
+                    GenerationConstraint::None => "none",
+                    GenerationConstraint::JsonSchema(_) => "json_schema",
+                    GenerationConstraint::Grammar(_) => "grammar",
+                    GenerationConstraint::Regex(_) => "regex",
+                };
+                Err(crate::error::PipelineError::UnsupportedConstraint {
+                    backend: self.name().to_string(),
+                    constraint: constraint.to_string(),
+                })
+            }
+        }
+    }
 }
 
 /// Check whether a [`PipelineError`] is retryable based on the backoff config.
