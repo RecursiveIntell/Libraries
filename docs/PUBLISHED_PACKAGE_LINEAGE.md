@@ -18,3 +18,18 @@ Cargo-generated/normalized manifests, lockfiles and VCS metadata were classified
 These references preserve historical discoverability. They do not introduce four maintained packages into the current workspace, rewrite old registry metadata, or establish byte-reproducible builds. Old registry versions remain historical; correcting package metadata on the registry requires a separately qualified new version.
 
 Observed Libraries default branch: `9f2a2c08659b7ded321a68741d5d8be76a2051db`. Registry and historical source comparisons were made October 11, 2026. No build scripts from the downloaded archives were executed.
+
+## Current divergence observed 2026-12-20
+
+This section records live crates.io and split-repository checks performed against monorepo `origin/main` at `ffbd5d1b4`. It is evidence of divergence, not a reconciliation decision; canonical ownership and version alignment are tracked under the 2026-12-20 remediation program (Phase 3).
+
+| Crate | Monorepo version | crates.io latest (published) | Split / declared repo | Observed state |
+|---|---|---|---|---|
+| `llm-tool-runtime` | 0.1.0 | 0.1.1 (2026-07-15) | declared repository: `RecursiveIntell/Libraries` | Published 0.1.1 contains `CompensatingAction` / `rollback_contract` / `ControlData` / `UntrustedData` and authority-effect/loom tests that are absent from monorepo `main`. |
+| `quant-eval` | 0.1.0 | 0.1.1 (2026-06-26) | declared repository: `RecursiveIntell/Libraries` | Published 0.1.1 contains `hyperquant_eval` and RAG test modules that are absent from monorepo `main`. |
+| `agent-graph-mcp` | 0.2.0 | 0.3.0 (2026-08-04) | `RecursiveIntell/agent-graph-mcp` (main 0.3.0) | Both trees exist; split repo was pushed 2026-12-19. Reconciliation pending; do not assume either side is a superset. |
+| `turbo-quant` | 0.2.0 | 0.2.3 (2026-07-12) | `RecursiveIntell/turbo-quant` (main 0.2.3) | Both trees exist; split repo was pushed 2026-12-15. Reconciliation pending. |
+| `boundary-compiler` | 0.1.0 | 0.1.1 (2026-07-15) | `RecursiveIntell/boundary-compiler` (main 0.1.1) | Both trees exist; split repo was pushed 2026-12-20. Reconciliation pending. |
+| `llm-pipeline` | 0.3.0 | 0.2.1 (2026-08-03) | `RecursiveIntell/llm-pipeline` (main 0.2.1) | Version lines diverge in both directions; reconciliation pending. |
+
+Aligned at this snapshot: `semantic-memory` 0.5.15 on both sides. Monorepo ahead: `claim-ledger` 0.3.0 vs crates.io 0.2.1. The `semantic-memory-mcp` submodule pin (`1a6ff6a6`) was three documentation commits behind its upstream `main` (`32e9382`) at the same observation.

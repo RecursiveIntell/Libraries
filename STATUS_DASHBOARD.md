@@ -1,56 +1,49 @@
 # Status dashboard
 
+**Last refreshed:** 2026-12-20 (from a direct audit of the repository at `ffbd5d1b4`)
+
 ## Snapshot
 
-- Active lane: `2026-03-30-hardening-closeout`
-- Gate authority: `scripts/release_gate_set.py`
-- Proof ledger: `STATUS_EVIDENCE_MANIFEST.json`
-- Receipt authority: `release/closeout_receipt_v1.json`
-- Supported closeout lane: 17 crates from `SUPPORT_PROFILE.md`
-- CI surface: `.github/workflows/ci.yml` exists, but only local reruns are certified here
+- Active baseline: `origin/main` at `ffbd5d1b4faecbc008d3bc274bfe0749c93aa7ff` (2026-12-20; PR #190 reconcile batch).
+- Gate authority: `scripts/release_gate_set.py`, invoked by `make gate` (`scripts/run_release_gates.py`).
+- Proof ledger: `STATUS_EVIDENCE_MANIFEST.json` — a **release snapshot** bound to the source commit, tree hash, `Cargo.lock` hash, toolchain and platform recorded in its `source_binding` block. The checked-in manifest is bound to an earlier commit (`aa827af7e`, 2026-09-04); it is expected to reject a later arbitrary HEAD. See "Gate model" below.
+- CI surface: `.github/workflows/ci.yml` (13 jobs on `main` at the audited commit: hardening release gate, receipt foundation, workspace matrix for root / AiDENs / Primitives / poly-kv, semantic-memory feature lanes, scr-runtime-compression codec lanes).
+- Supported release-lane crates: the 17 crates in `support_lane.toml` / `SUPPORT_PROFILE.md` (a narrow release-facing set, not the whole workspace).
+- Workspaces in this repository (counts observed at the audited commit):
+  - root Cargo workspace: 71 members
+  - `AiDENs/`: 35 members
+  - `Primitives/`: 10 members (nested workspace)
+  - `poly-kv/`: 4 members (nested workspace)
+  - `scr-runtime/`, `context-governor/`, and standalone crates (`cea-graph`, `constitutive-witness`, `pilot-bridge`, `recursive-kernel-demo`): separate manifests
+  - `semantic-memory-mcp`: Git submodule pinned to `1a6ff6a6`
 
-## Current local proof state
+## Observed proof state at the audited commit
 
-- `make gate` passes locally after the 2026-03-30 closeout fixes.
-- `bash scripts/run_v25_local_checks.sh` passes locally after the 2026-03-30 v25 closure fixes.
-- `bash scripts/run_v25_production_pack_checks.sh --final` passes locally after the 2026-03-30 v25 closure fixes.
+- `cargo fmt --all -- --check`: pass (direct toolchain, rustc 1.100.0).
+- `cargo check --workspace --all-targets`: pass (0 errors; warnings recorded in the audit).
+- `cargo deny --locked check advisories`: pass under the deferral policy in `deny.toml`.
+- Repository truth scripts (`check_pack_truth`, `check_repo_surface`, `check_doc_truth`, `check_manifest_truth`, schema registry, panic audit, mirror discipline, hotspot budgets, public type drift, archive manifest, public API docs, schema compatibility): pass locally on the audited commit.
+- `python3 scripts/run_release_gates.py` (`make gate`): **fails on a clean checkout of the audited HEAD** because the checked-in manifest is bound to an older source/environment (6 mismatch findings). This is the manifest's designed check, not a build failure. The manifest is refreshed at a release/closeout commit by `scripts/record_release_evidence.py` (Task 8.2 of the current remediation plan).
 
-## Closed in this pass
+## Gate model (generation vs verification)
 
-- `PACK-001`: `04_MASTER_ISSUE_MATRIX.csv` is present and `bash scripts/check_pack_truth.sh` passes.
-- `PACK-002`: the archive manifest count matches disk and `python3 scripts/check_root_archive_manifest.py` passes.
-- `TRUTH-001`: the gate ledger now comes from `scripts/run_release_gates.py`, and the dashboard no longer claims historical green without current proof.
-- `GATE-001`: `make gate`, `scripts/release_gate_set.py`, `STATUS_EVIDENCE_MANIFEST.json`, and `release/closeout_receipt_v1.json` now describe one release lane.
-- `SAFE-001`: `scripts/check_no_prod_panics.sh` now ignores inline test modules under `src/` and passes on the supported production lane.
-- `CI-001`: `.github/workflows/ci.yml` exists and includes both the hardening gate and the v25 closure lane.
-- `V25-001`: the missing supersession/spec files were restored as repo-local compatibility notes and the shipped v25 repo-truth surface passes.
-- `V25-002`: `python3 scripts/check_v25_production_closure.py` passes and the final production-pack command is green locally.
-- `TYPE-001`: `V25ConstitutionCitation` now has one canonical definition in `stack-ids`, downstream duplicates were removed, and `python3 scripts/check_public_type_drift.py` passes with zero allowlisted duplicates.
-- `NAME-001`: compatibility-name governance crates now carry explicit repositioning docs, `attestation-exchange` has a truthful README/lib surface, and the per-crate decision table names the demotion story directly.
-- `DOC-001`: `python3 scripts/check_public_api_docs.py` now checks the 17-crate doc-certified lane and also verifies the demoted compatibility-name crates are documented and called out in scope docs.
-- `MOD-001`: the remaining oversized production files are now tracked in `docs/module_budget_exceptions.md`, and `bash scripts/check_hotspot_budgets.sh` enforces that explicit exception set.
-- `LLM-001`: the dead `llm-refinement` feature/config path was removed from `forge-pilot`, and `rg -n "use_llm_refinement|llm_model|llm-refinement" forge-pilot -g '!target/**'` now returns no matches.
-- `EXTRACT-001`: the Rust bootstrap extractor now emits explicit degradation markers for cfg/attribute/generic/multiline surfaces, and `cargo test -p forge-pilot --test bootstrap_rust_extractor_degradation_tests -- --nocapture` passes.
-- `ROOT-001`: duplicate root pack snapshots and machine-readable siblings were physically archived under `docs/archive/root_closeout_history/root_pack_duplicates_20260323/`, the archive manifest now points at one slimmer active authority set, and both `python3 scripts/check_root_archive_manifest.py` and `bash scripts/check_pack_truth.sh` pass together.
+`make gate` is a read-only verifier of the recorded evidence. It rejects stale source, `Cargo.lock`, workspace inventory, toolchain or platform bindings. It does not regenerate evidence and must not be relabeled green when those bindings differ.
 
-## V27 Governance Integration Pack (2026-03-25)
+Evidence generation is separate: `scripts/record_release_evidence.py` runs the selected commands and writes `STATUS_EVIDENCE_MANIFEST.json`. The CI `hardening-gate` job runs that recorder in the same job before invoking `make gate`; that is an in-job evidence refresh for the PR checkout, not independent verification of a previously published receipt. Publishing evidence for a release commit is a separate, deliberate step taken at closeout.
 
-- Phase 0: Workspace restored — 6 missing crates extracted (`constraint-compiler`, `profile-runtime`, `discovery-portfolio`, `federated-settlement`, `remote-oracle-admission`, `spec-execution`).
-- Phase 1: Typed validation error enums added to 6 governance crates (`assurance-runtime`, `attestation-exchange`, `authority-delegation`, `constitutional-memory`, `mechanism-runtime`, `continuity-runtime`), following `effect-runtime` reference pattern.
-- Phase 2: `forge-pilot/src/governance_gate.rs` provides `observe_governance()`, `gate_execution()`, and `build_governance_receipt()`. Feature-gated behind `#[cfg(feature = "governance")]`; strict observation is fail-closed on missing governance state. Wired into `observe.rs`, `loop_runner.rs`, and `loop_runner_report.rs`.
-- Phase 3: All production unwrap/expect calls verified clean — all instances are inside `#[cfg(test)]` modules (test code, allowed per rules).
-- Phase 4: Test coverage expanded — `llm-tool-runtime` +22 tests (40 total), `verification-calibration` +8 tests (10 total), `recursive-kernel-core` +17 tests (20 total).
-- Phase 5: Integration Points and Artifact Families documentation added to all 7 governance crate `lib.rs` files.
-- Phase 6: `cargo check --workspace`, `cargo clippy --workspace`, `cargo fmt --all -- --check` all pass. Only pre-existing failures: 4 assurance-runtime fixture roundtrip tests (missing example JSON files).
+A failing `make gate` on an arbitrary newer HEAD therefore means "the checked-in snapshot is not bound to this HEAD", and the response is either to verify at the recorded commit or to re-record deliberately at a chosen closeout commit — not to weaken the gate or bypass it.
 
-## Performance baseline
+## Current remediation program (2026-12-20)
 
-- `evidence/perf_baseline_20260330.json` — canonical regression baseline captured from `kernel-conformance` canonical_perf_snapshot example.
+A full repository audit (static crate-by-crate review plus a mechanical baseline) and an operator-approved remediation program are in progress as of 2026-12-20. The program is tracked outside the repository in the operator's audit/remediation workspace; its scope includes:
 
-## Release-story limits
+- containment fixes in `agent-guard`, `check-runner`, `kernel-oracles`, `llm-pipeline` and `agent-graph`/`agent-graph-mcp`
+- versioned/schema-compatible canonical-digest repair (`stack-ids` and downstream consumers)
+- reconciliation of published crate sources (six crate names currently diverge from `main`)
+- workspace hygiene, lint-law coverage, metadata and test-floor work
 
-- `STATUS_EVIDENCE_MANIFEST.json` is generated from a live local gate run. It is the authoritative ledger for this snapshot.
-- `release/closeout_receipt_v1.json` is derived from the ledger plus support/archive/doc surfaces. It is not independent evidence.
-- The v25 closure commands are shipped and green locally, but they remain adjacent proof surfaces rather than part of the default `make gate` lane.
+Until those changes land, the checked-in proof snapshot and this dashboard describe only the audited commit above. No claim is made here about unpublished work.
 
-No remaining issue rows are open in the current closeout lane.
+## Historical closeout (superseded)
+
+Earlier revisions of this dashboard described the `2026-03-30-hardening-closeout` lane (`PACK-001`…`ROOT-001`, V25/V27/V28 governance packs). Those items are retained in `docs/archive/` and the dated audit packs at the repository root for history; they are not the current state and are not maintained as open work.
