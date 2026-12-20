@@ -90,7 +90,9 @@ dependencies = [
 name = "agent-guard"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "chrono",
+ "effect-signature",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

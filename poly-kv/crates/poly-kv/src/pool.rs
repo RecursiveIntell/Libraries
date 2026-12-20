@@ -1,3 +1,4 @@
+use crate::codecs::key::{decode_custom_keys, KeyCodec, KeyCodecAdmission};
 use crate::codecs::q8_keys::{Q8KeyBlock, Q8KeyCodec};
 use crate::codecs::raw_exact::{
     digest_blocks, sort_blocks, ExactFallback, ExactFallbackRef, ExactKvBlock,
@@ -25,6 +26,7 @@ pub(crate) struct SharedKvPoolInner {
     pub build_receipt: PoolBuildReceiptV1,
     pub fallback: ExactFallback,
     pub encoded_blocks: Vec<EncodedPoolBlock>,
+    pub key_codec: KeyCodecAdmission,
     pub value_codec: Arc<dyn ValueCodec>,
     pub active_readers: AtomicUsize,
     pub active_reader_scratch_bytes: AtomicU64,
@@ -44,6 +46,7 @@ pub(crate) struct EncodedPoolBlock {
 pub(crate) enum EncodedBlock {
     Q8Key(Q8KeyBlock),
     Value(Vec<u8>),
+    CustomKey(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +70,7 @@ pub struct PoolBuilder {
     shape: Option<KvTensorShape>,
     policy: CompressionPolicyV1,
     exact_fallback: Option<ExactFallback>,
-    key_codec: Q8KeyCodec,
+    key_codec: KeyCodecAdmission,
     value_codec: Arc<dyn ValueCodec>,
 }
 
@@ -79,7 +82,7 @@ impl Default for PoolBuilder {
             shape: None,
             policy: CompressionPolicyV1::alpha_reference(),
             exact_fallback: None,
-            key_codec: Q8KeyCodec::symmetric_per_block(),
+            key_codec: KeyCodecAdmission::default(),
             value_codec: Arc::new(RawExactValueCodec),
         }
     }
@@ -165,8 +168,16 @@ impl PoolBuilder {
         self
     }
 
+    /// Retain the existing Q8 key codec and legacy wire representation.
     pub fn key_codec(mut self, value: Q8KeyCodec) -> Self {
-        self.key_codec = value;
+        self.key_codec = KeyCodecAdmission::LegacyQ8(value);
+        self
+    }
+
+    /// Opt in to a custom key codec. Cold loads must supply the same codec
+    /// identity and profile explicitly; an unknown codec never falls back to Q8.
+    pub fn custom_key_codec<K: KeyCodec + 'static>(mut self, value: K) -> Self {
+        self.key_codec = KeyCodecAdmission::custom(value);
         self
     }
 
@@ -183,6 +194,7 @@ impl PoolBuilder {
             .shape
             .ok_or_else(|| PolyKvError::Manifest("builder shape is required".to_string()))?;
         shape.validate()?;
+        self.key_codec.validate()?;
         let fallback = self.exact_fallback.ok_or(PolyKvError::MissingFallback)?;
         let model_fingerprint = self
             .model_fingerprint
@@ -209,11 +221,48 @@ impl PoolBuilder {
             let exact_bytes = block.exact_bytes();
             match block.role {
                 KvRole::Key => {
-                    let encoded = self.key_codec.encode_block(&block.data)?;
-                    let eval = self.key_codec.eval(&block.data, &encoded)?;
+                    let (encoded, eval, encoded_bytes, metadata_bytes, artifact_digest) =
+                        match &self.key_codec {
+                            KeyCodecAdmission::LegacyQ8(codec) => {
+                                let encoded = codec.encode_block(&block.data)?;
+                                let eval = codec.eval(&block.data, &encoded)?;
+                                let encoded_bytes = encoded.encoded_bytes();
+                                let metadata_bytes = encoded.metadata_bytes();
+                                let digest = digest_encoded_q8(block, &encoded);
+                                (
+                                    EncodedBlock::Q8Key(encoded),
+                                    eval,
+                                    encoded_bytes,
+                                    metadata_bytes,
+                                    digest,
+                                )
+                            }
+                            KeyCodecAdmission::Custom(codec) => {
+                                if block.data.iter().any(|value| !value.is_finite()) {
+                                    return Err(PolyKvError::Codec(
+                                        "custom key source contains a non-finite value".into(),
+                                    ));
+                                }
+                                let bytes = codec.encode_keys(&shape, block.layer, &block.data)?;
+                                let encoded_bytes = bytes.len() as u64;
+                                let eval = eval_custom_keys(
+                                    codec.as_ref(),
+                                    &bytes,
+                                    block,
+                                    self.policy.quality_gate.max_key_mse,
+                                )?;
+                                let digest =
+                                    digest_encoded_custom_key(block, codec.as_ref(), &bytes);
+                                (
+                                    EncodedBlock::CustomKey(bytes),
+                                    eval,
+                                    encoded_bytes,
+                                    0,
+                                    digest,
+                                )
+                            }
+                        };
                     observed_key_mse = max_optional(observed_key_mse, eval.mse);
-                    let encoded_bytes = encoded.encoded_bytes();
-                    let artifact_digest = digest_encoded_q8(block, &encoded);
                     eval_receipts.push(CompressionEvalReceiptV1 {
                         schema_version: 1,
                         role: block.role,
@@ -223,7 +272,7 @@ impl PoolBuilder {
                             .fixed_rate_bits()
                             .map(f32::from),
                         realized_encoded_bytes: encoded_bytes,
-                        metadata_bytes: encoded.metadata_bytes(),
+                        metadata_bytes,
                         eval,
                     });
                     manifest_blocks.push(BlockManifestEntryV1 {
@@ -237,13 +286,13 @@ impl PoolBuilder {
                             .fixed_rate_bits()
                             .map(f32::from),
                         realized_encoded_bytes: encoded_bytes,
-                        metadata_bytes: encoded.metadata_bytes(),
+                        metadata_bytes,
                         artifact_digest,
                     });
                     encoded_blocks.push(EncodedPoolBlock {
                         role: block.role,
                         layer: block.layer,
-                        encoded: EncodedBlock::Q8Key(encoded),
+                        encoded,
                         exact_len: block.data.len(),
                         encoded_bytes,
                     });
@@ -361,6 +410,7 @@ impl PoolBuilder {
                 build_receipt,
                 fallback,
                 encoded_blocks,
+                key_codec: self.key_codec,
                 value_codec: Arc::clone(&self.value_codec),
                 active_readers: AtomicUsize::new(0),
                 active_reader_scratch_bytes: AtomicU64::new(0),
@@ -474,10 +524,28 @@ fn decode_full_block(
 ) -> Result<Vec<f32>, PolyKvError> {
     match &block.encoded {
         EncodedBlock::Q8Key(encoded) => {
-            let codec = Q8KeyCodec::symmetric_per_block();
+            let KeyCodecAdmission::LegacyQ8(codec) = &inner.key_codec else {
+                return Err(PolyKvError::Manifest(
+                    "Q8 key block has no admitted Q8 codec".into(),
+                ));
+            };
             let mut out = vec![0.0; block.exact_len];
             codec.decode_block(encoded, &mut out)?;
             Ok(out)
+        }
+        EncodedBlock::CustomKey(encoded) => {
+            let KeyCodecAdmission::Custom(codec) = &inner.key_codec else {
+                return Err(PolyKvError::Manifest(
+                    "custom key block has no admitted custom codec".into(),
+                ));
+            };
+            decode_custom_keys(
+                codec.as_ref(),
+                &inner.manifest.shape,
+                block.layer,
+                encoded,
+                block.exact_len,
+            )
         }
         EncodedBlock::Value(encoded) => {
             let mut out = vec![0.0; block.exact_len];
@@ -598,17 +666,74 @@ pub(crate) fn digest_encoded_raw(block: &ExactKvBlock, encoded: &[u8]) -> Artifa
     ArtifactDigest::from_canonical_bytes(&bytes)
 }
 
+pub(crate) fn eval_custom_keys(
+    codec: &dyn KeyCodec,
+    encoded: &[u8],
+    exact: &ExactKvBlock,
+    max_mse: f64,
+) -> Result<quant_codec_core::EvalReport, PolyKvError> {
+    if !max_mse.is_finite() || max_mse < 0.0 {
+        return Err(PolyKvError::QualityGateFailed(
+            "custom key MSE budget must be finite and nonnegative".into(),
+        ));
+    }
+    let decoded = decode_custom_keys(codec, &exact.shape, exact.layer, encoded, exact.data.len())?;
+    let eval = crate::metrics::eval_report(
+        &exact.data,
+        &decoded,
+        exact.exact_bytes(),
+        encoded.len() as u64,
+        max_mse,
+        "owner-supplied key codec, independently measured against exact key source",
+    );
+    if !eval.passed {
+        return Err(PolyKvError::QualityGateFailed(format!(
+            "custom key MSE {:?} exceeds budget {max_mse}",
+            eval.mse
+        )));
+    }
+    Ok(eval)
+}
+
+pub(crate) fn digest_encoded_custom_key(
+    exact: &ExactKvBlock,
+    codec: &dyn KeyCodec,
+    bytes: &[u8],
+) -> ArtifactDigest {
+    ArtifactDigest::from_parts(&[
+        b"poly-kv-custom-key-v1",
+        exact.artifact_digest().as_bytes(),
+        codec.codec_id().as_str().as_bytes(),
+        codec.codec_version().as_bytes(),
+        codec.profile_digest().as_bytes(),
+        bytes,
+    ])
+}
+
 pub(crate) fn combined_profile_digest(
-    key_codec: &Q8KeyCodec,
+    key_codec: &KeyCodecAdmission,
     value_codec: &dyn ValueCodec,
 ) -> quant_codec_core::CodecProfileDigest {
-    let key_digest = key_codec.profile_digest().to_string();
-    let value_digest = value_codec.profile_digest().to_string();
-    quant_codec_core::CodecProfileDigest::from_parts(&[
-        b"poly-kv-policy-v1",
-        key_digest.as_bytes(),
-        value_digest.as_bytes(),
-    ])
+    match key_codec {
+        KeyCodecAdmission::LegacyQ8(codec) => {
+            let key_digest = codec.profile_digest().to_string();
+            let value_digest = value_codec.profile_digest().to_string();
+            quant_codec_core::CodecProfileDigest::from_parts(&[
+                b"poly-kv-policy-v1",
+                key_digest.as_bytes(),
+                value_digest.as_bytes(),
+            ])
+        }
+        KeyCodecAdmission::Custom(codec) => quant_codec_core::CodecProfileDigest::from_parts(&[
+            b"poly-kv-custom-key-policy-v1",
+            codec.codec_id().as_str().as_bytes(),
+            codec.codec_version().as_bytes(),
+            codec.profile_digest().as_bytes(),
+            value_codec.codec_id().as_str().as_bytes(),
+            value_codec.codec_version().as_bytes(),
+            value_codec.profile_digest().as_bytes(),
+        ]),
+    }
 }
 
 fn max_optional(a: Option<f64>, b: Option<f64>) -> Option<f64> {
