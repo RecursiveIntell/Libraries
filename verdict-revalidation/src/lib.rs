@@ -71,6 +71,12 @@ impl DependencySnapshot {
     pub fn capture(deps: &[DeclaredDep]) -> Result<Self, RevalidationError> {
         let mut states = BTreeMap::new();
         for dep in deps {
+            if states.contains_key(&dep.path) {
+                return Err(RevalidationError::Evaluation(format!(
+                    "duplicate declared dependency {}",
+                    dep.path.display()
+                )));
+            }
             match observe(&dep.path) {
                 DepState::Present { blake3 } => {
                     states.insert(dep.path.clone(), (dep.kind, DepState::Present { blake3 }));
@@ -94,6 +100,23 @@ impl DependencySnapshot {
 
     pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.states.keys()
+    }
+
+    /// Compare the exact declared paths and kinds, not just recorded bytes.
+    /// Duplicate paths are ambiguous and cannot match a snapshot.
+    fn matches_declarations(&self, deps: &[DeclaredDep]) -> bool {
+        let mut declared = BTreeMap::new();
+        for dep in deps {
+            if declared.insert(&dep.path, dep.kind).is_some() {
+                return false;
+            }
+        }
+        declared.len() == self.states.len()
+            && declared.iter().all(|(path, kind)| {
+                self.states
+                    .get(*path)
+                    .is_some_and(|(stored, _)| stored == kind)
+            })
     }
 }
 
@@ -224,7 +247,18 @@ impl RevalidatingLedger {
 
         if let Some(prior) = self.ledger.lookup(&key).cloned() {
             return match self.snapshots.get(&key) {
-                Some(recorded) => revalidate(&key, &prior, recorded),
+                Some(recorded) if recorded.matches_declarations(deps) => {
+                    revalidate(&key, &prior, recorded)
+                }
+                Some(_) => Ok(RevalidationReport {
+                    key,
+                    prior_outcome: prior,
+                    graph_decision: ApplicabilityState::Revalidate,
+                    reasons: vec![Reason::DependencyIncomplete],
+                    changed_inputs: vec!["declared dependency paths or kinds changed".into()],
+                    fresh_outcome: None,
+                    requires_rerun: true,
+                }),
                 // A verdict with no recorded dependencies cannot be shown fresh.
                 None => Ok(RevalidationReport {
                     key,
@@ -245,6 +279,14 @@ impl RevalidatingLedger {
             .evaluate(project, raw_patch, &default_policy(), config)
             .await
             .map_err(RevalidationError::Evaluation)?;
+        // A pre-run observation cannot establish freshness if a dependency
+        // changes while the check executes. Do not publish a fresh outcome or
+        // retain a snapshot for such a verdict; the ledger entry stays history.
+        let checked = revalidate(&verdict.key, &verdict.outcome, &snapshot)?;
+        if checked.requires_rerun {
+            self.snapshots.remove(&verdict.key);
+            return Ok(checked);
+        }
         self.snapshots.insert(verdict.key.clone(), snapshot);
         Ok(RevalidationReport {
             key: verdict.key,
@@ -291,6 +333,11 @@ impl RevalidatingLedger {
             },
             Err(e) => return Err(RevalidationError::Evaluation(format!("{e:?}"))),
         };
+        let checked = revalidate(&key, &outcome, &snapshot)?;
+        if checked.requires_rerun {
+            self.snapshots.remove(&key);
+            return Ok(checked);
+        }
         let verdict = self
             .ledger
             .rejudge(&key, outcome)
