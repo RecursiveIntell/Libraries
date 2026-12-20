@@ -165,6 +165,11 @@ path = "tests/authority_transactions.rs"
 required-features = ["testing"]
 
 [[test]]
+name = "owner_integrity_namespace_scope"
+path = "tests/owner_integrity_namespace_scope.rs"
+required-features = ["testing"]
+
+[[test]]
 name = "transition_compiler"
 path = "tests/transition_compiler.rs"
 required-features = ["testing"]
