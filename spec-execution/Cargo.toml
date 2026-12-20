@@ -1,6 +1,7 @@
 [package]
 name = "spec-execution"
 version = "0.1.0"
+repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.75.0"
 description = "Typed spec and proof surface crate with bounded generated-artifact evaluators; not a compiler runtime"

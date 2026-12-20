@@ -1,3 +1,21 @@
+# Migration to 0.3.0
+
+Upgrade readers before enabling writers that emit new event types. Keep a
+trusted copy of the last 0.2.1 head and the corresponding JSONL stream.
+Verify the stream against that head with the 0.3 reader before appending.
+Keep the existing sequence numbers and previous-entry digests.
+
+Exhaustive matches on `LedgerEvent` must handle two additions.
+
+- `SourceSupportObservationV1` records a source's report. Verify its source
+  independently before relying on it. It cannot admit support.
+- `AdmissionEvent` carries a native signed admission. Use `verify_admission`
+  with an appropriate trust root and the V2 fold for these events.
+
+Snapshot v1 has no projection for either event. Preserve the tail or reject
+compaction. An older reader will reject these new tags. Roll back only to
+the preserved stream and retain newer entries for replay with a compatible reader.
+
 # Migration to 0.2.0
 
 `claim-ledger` 0.2.0 intentionally changes deterministic identifiers and the

@@ -1,7 +1,6 @@
-use sha2::{Digest, Sha256};
+use stack_ids::ContentDigest;
 
-pub fn sha256_digest_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("sha256:{:x}", hasher.finalize())
+/// Digest bytes with the stack's canonical content digest (BLAKE3, hex).
+pub fn content_digest(bytes: &[u8]) -> ContentDigest {
+    ContentDigest::compute(bytes)
 }

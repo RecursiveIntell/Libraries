@@ -1013,35 +1013,215 @@ impl BranchHandle {
     }
 
     /// Append tokens and their associated KV blocks atomically.
+    ///
+    /// If block validation fails, the branch tail and sequence length are unchanged.
     pub fn append(&mut self, tokens: &[u32], blocks: Vec<ExactKvBlock>) -> Result<(), PolyKvError> {
+        // append_blocks validates the full batch before modifying the tail.
+        self.append_blocks(blocks)?;
         self.append_tokens(tokens);
-        self.append_blocks(blocks)
+        Ok(())
     }
 
-    /// Decode the combined shared-prefix + branch-tail state for one
-    /// layer, returning the full (key_data, value_data) tensors.
+    /// Atomically append a checked batch of tokens and exact layer/role blocks.
     ///
-    /// This decodes the shared prefix blocks and concatenates the
-    /// branch-tail exact blocks.
+    /// Each block must use the pool shape with its sequence length replaced by
+    /// this batch's token count. A nonempty batch must provide exactly one block
+    /// for every layer and role. Values must be finite and cover complete rows.
+    /// An empty token and block batch is a no-op.
+    ///
+    /// This validates only the new batch. It does not validate existing tails
+    /// created by the legacy append APIs, or prove that supplied KV values were
+    /// computed from the supplied token IDs.
+    pub fn append_checked(
+        &mut self,
+        tokens: &[u32],
+        blocks: Vec<ExactKvBlock>,
+    ) -> Result<(), PolyKvError> {
+        if tokens.is_empty() {
+            return if blocks.is_empty() {
+                Ok(())
+            } else {
+                Err(PolyKvError::InvalidShape {
+                    reason: "a checked append with no tokens must have no blocks".into(),
+                })
+            };
+        }
+
+        let token_count = u64::try_from(tokens.len()).map_err(|_| PolyKvError::InvalidShape {
+            reason: "checked branch token count overflows u64".into(),
+        })?;
+        let next_seq_len = self
+            .current_seq_len
+            .checked_add(token_count)
+            .ok_or_else(|| PolyKvError::InvalidShape {
+                reason: "checked branch sequence length overflows u64".into(),
+            })?;
+        let mut shape = self.pool.inner.manifest.shape.clone();
+        shape.seq_len = token_count;
+        if matches!(shape.layout, KvLayout::RuntimeSpecific(_)) {
+            return Err(PolyKvError::InvalidShape {
+                reason: "checked branch append requires a canonical layout".into(),
+            });
+        }
+        let slot_count =
+            (shape.layers as usize)
+                .checked_mul(2)
+                .ok_or_else(|| PolyKvError::InvalidShape {
+                    reason: "checked branch layer/role count overflows usize".into(),
+                })?;
+        if blocks.len() != slot_count {
+            return Err(PolyKvError::ShapeMismatch {
+                reason: format!(
+                    "checked branch append requires {slot_count} layer/role blocks, got {}",
+                    blocks.len()
+                ),
+            });
+        }
+
+        let key_len = shape.layer_element_count(KvRole::Key)?;
+        let value_len = shape.layer_element_count(KvRole::Value)?;
+        let mut seen = vec![false; slot_count];
+        for block in &blocks {
+            if block.layer.0 >= shape.layers || block.shape != shape {
+                return Err(PolyKvError::ShapeMismatch {
+                    reason: format!(
+                        "checked tail {:?} layer {} does not match batch shape",
+                        block.role, block.layer.0
+                    ),
+                });
+            }
+            let (role_index, expected_len) = match block.role {
+                KvRole::Key => (0, key_len),
+                KvRole::Value => (1, value_len),
+            };
+            let slot = block.layer.0 as usize * 2 + role_index;
+            if std::mem::replace(&mut seen[slot], true) {
+                return Err(PolyKvError::ShapeMismatch {
+                    reason: format!(
+                        "duplicate checked tail {:?} layer {}",
+                        block.role, block.layer.0
+                    ),
+                });
+            }
+            if block.data.len() != expected_len || block.data.iter().any(|value| !value.is_finite())
+            {
+                return Err(PolyKvError::ShapeMismatch {
+                    reason: format!(
+                        "checked tail {:?} layer {} requires {expected_len} finite values",
+                        block.role, block.layer.0
+                    ),
+                });
+            }
+        }
+
+        let reserve_error = |error| PolyKvError::InvalidShape {
+            reason: format!("cannot reserve checked branch tail: {error}"),
+        };
+        self.tail_tokens
+            .try_reserve(tokens.len())
+            .map_err(reserve_error)?;
+        self.tail_blocks
+            .try_reserve(blocks.len())
+            .map_err(reserve_error)?;
+        self.tail_tokens.extend_from_slice(tokens);
+        self.tail_blocks.extend(blocks);
+        self.current_seq_len = next_seq_len;
+        Ok(())
+    }
+
+    /// Decode the shared prefix and exact branch tail in the pool's declared
+    /// layout. Tail blocks are joined in append order within each layer/role.
+    ///
+    /// The legacy append API admits blocks labeled with the prefix shape. Here
+    /// the row count of each tail block is inferred from its complete payload
+    /// rows for that role, independent of the token-only append API's bookkeeping.
     pub fn decode_combined_layer(
         &self,
         layer: LayerId,
     ) -> Result<(Vec<f32>, Vec<f32>), PolyKvError> {
         let scratch = 64 * 1024;
         let decoded = decode_layer_from_inner(&self.pool.inner, layer, scratch)?;
-        let mut keys = decoded.key.data;
-        let mut values = decoded.value.data;
+        let keys = self.join_layer_role(layer, KvRole::Key, decoded.key.data)?;
+        let values = self.join_layer_role(layer, KvRole::Value, decoded.value.data)?;
+        Ok((keys, values))
+    }
 
-        // Append branch-tail blocks for this layer.
-        for block in &self.tail_blocks {
-            if block.layer == layer {
-                match block.role {
-                    KvRole::Key => keys.extend_from_slice(&block.data),
-                    KvRole::Value => values.extend_from_slice(&block.data),
-                }
+    fn join_layer_role(
+        &self,
+        layer: LayerId,
+        role: KvRole,
+        mut prefix: Vec<f32>,
+    ) -> Result<Vec<f32>, PolyKvError> {
+        let tail: Vec<&[f32]> = self
+            .tail_blocks
+            .iter()
+            .filter(|block| block.layer == layer && block.role == role)
+            .map(|block| block.data.as_slice())
+            .collect();
+        if tail.is_empty() {
+            return Ok(prefix);
+        }
+
+        let shape = &self.pool.inner.manifest.shape;
+        let heads = shape.heads_for(role) as usize;
+        let row_width = heads
+            .checked_mul(shape.head_dim as usize)
+            .filter(|width| *width != 0)
+            .ok_or_else(|| PolyKvError::InvalidShape {
+                reason: "branch row width is zero or overflows".into(),
+            })?;
+        let tail_len = tail.iter().try_fold(0usize, |len, block| {
+            if block.len() % row_width != 0 {
+                return Err(PolyKvError::ShapeMismatch {
+                    reason: format!(
+                        "branch {role:?} layer {} tail block has {} values, not whole rows of {row_width}",
+                        layer.0,
+                        block.len()
+                    ),
+                });
+            }
+            len.checked_add(block.len())
+                .ok_or_else(|| PolyKvError::InvalidShape {
+                    reason: "branch tail size overflows".into(),
+                })
+        })?;
+
+        let reserve_error = |error| PolyKvError::InvalidShape {
+            reason: format!("cannot allocate combined branch layer: {error}"),
+        };
+        if shape.layout == KvLayout::LayersTokensHeadsDim || heads == 1 {
+            prefix.try_reserve_exact(tail_len).map_err(reserve_error)?;
+            for block in tail {
+                prefix.extend_from_slice(block);
+            }
+            return Ok(prefix);
+        }
+
+        // The prefix reader has validated its layer size and rejected
+        // runtime-specific layouts. Head-major blocks must be joined within each
+        // head, not by concatenating complete blocks.
+        let total_len =
+            prefix
+                .len()
+                .checked_add(tail_len)
+                .ok_or_else(|| PolyKvError::InvalidShape {
+                    reason: "combined branch layer size overflows".into(),
+                })?;
+        let mut combined = Vec::new();
+        combined
+            .try_reserve_exact(total_len)
+            .map_err(reserve_error)?;
+        let slice_head = |block: &[f32], head: usize| {
+            let stride = block.len() / heads;
+            head * stride..(head + 1) * stride
+        };
+        for head in 0..heads {
+            combined.extend_from_slice(&prefix[slice_head(&prefix, head)]);
+            for block in &tail {
+                combined.extend_from_slice(&block[slice_head(block, head)]);
             }
         }
-        Ok((keys, values))
+        Ok(combined)
     }
 }
 
@@ -1049,5 +1229,44 @@ impl Drop for BranchHandle {
     fn drop(&mut self) {
         // Branch cleanup: no shared state mutation needed.
         // The pool reference is released via Arc drop.
+    }
+}
+
+#[cfg(test)]
+mod checked_tail_tests {
+    use super::*;
+
+    #[test]
+    fn checked_tail_rejects_sequence_overflow_without_changing_branch() {
+        let shape = KvTensorShape::gqa(
+            1,
+            1,
+            1,
+            1,
+            1,
+            KvLayout::LayersHeadsTokensDim,
+            crate::DType::F32,
+        )
+        .unwrap();
+        let blocks: Vec<_> = [KvRole::Key, KvRole::Value]
+            .into_iter()
+            .map(|role| ExactKvBlock::new(role, LayerId(0), shape.clone(), vec![1.0]).unwrap())
+            .collect();
+        let pool = SharedKvPool::builder()
+            .shape(shape)
+            .model_fingerprint(ModelFingerprint::new("synthetic:checked-overflow").unwrap())
+            .tokenizer_fingerprint(TokenizerFingerprint::new("synthetic:checked-overflow").unwrap())
+            .exact_fallback(ExactFallback::from_blocks(blocks.clone()))
+            .build_from_blocks(blocks.clone())
+            .unwrap();
+        let mut branch = pool.fork(BranchConfig::new("checked-overflow")).unwrap();
+        branch.current_seq_len = u64::MAX;
+        assert!(matches!(
+            branch.append_checked(&[1], blocks),
+            Err(PolyKvError::InvalidShape { reason }) if reason.contains("sequence length overflows")
+        ));
+        assert_eq!(branch.current_seq_len(), u64::MAX);
+        assert!(branch.tail_tokens.is_empty());
+        assert!(branch.tail_blocks.is_empty());
     }
 }

@@ -30,6 +30,8 @@ uuid = { workspace = true, features = ["v4"] }
 schemars = { workspace = true }
 
 [dev-dependencies]
+agent-evidence-workbench = { path = "../agent-evidence-workbench" }
+claim-ledger = { path = "../claim-ledger" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile = { workspace = true }
 semantic-memory-forge = { path = "../semantic-memory-forge" }

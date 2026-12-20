@@ -7,11 +7,8 @@
 //! and fixed-rate codec path described in `FibQuant: Universal Vector
 //! Quantization for Random-Access KV-Cache Compression`.
 //!
-//! The `0.1.0-alpha.1` surface is deliberately narrow. It is not a production
-//! KV-cache compressor, not a benchmark reproduction package, and not
-//! integrated with any parent workspace memory crate. Profiles are validated
-//! against explicit alpha resource limits before allocation-heavy paths run.
-//!
+//! This experimental CPU implementation supports a typed KV adapter.
+//! Profiles are validated against resource limits before allocation.
 //! ```
 //! use fib_quant::{FibQuantProfileV1, FibQuantizer};
 //!
@@ -33,6 +30,7 @@ pub mod beta_inv;
 pub mod bitpack;
 pub mod codebook;
 pub mod codec;
+pub mod compact;
 pub mod digest;
 pub mod directions;
 pub mod error;

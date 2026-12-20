@@ -1,0 +1,37 @@
+[package]
+name = "aidens-desktop"
+version = "0.1.0"
+description = "Local desktop app for AiDENs: runs and receipts, approvals, queue and schedules, profiles"
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "aidens-desktop"
+path = "src/main.rs"
+
+[dependencies]
+aidens-app-kit = { path = "../aidens-app-kit" }
+aidens-cli = { path = "../aidens-cli" }
+aidens-contracts = { path = "../aidens-contracts" }
+aidens-daemon-kit = { path = "../aidens-daemon-kit" }
+aidens-permit-kit = { path = "../aidens-permit-kit" }
+aidens-profile-desktop = { path = "../aidens-profile-desktop" }
+aidens-queue-kit = { path = "../aidens-queue-kit" }
+aidens-receipts = { path = "../aidens-receipts" }
+aidens-schedule-kit = { path = "../aidens-schedule-kit" }
+anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "query", "tokio"] }
+chrono.workspace = true
+clap.workspace = true
+getrandom = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

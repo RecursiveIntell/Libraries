@@ -18,6 +18,28 @@ pub const TURBO_CODE_WIRE_MAGIC: &[u8; 4] = b"TQW1";
 const VERSION: u16 = 1;
 const VARIANT_TURBO_CODE: u8 = 1;
 
+/// Structurally parsed profile metadata. Validate the full payload with
+/// [`TurboCodeWireV1::decode`] before using any encoded values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurboCodeWireHeader {
+    /// Original vector dimension.
+    pub dim: usize,
+    /// Polar-code bits per angle (b in the paper; b-1 for PolarWithQjl mode).
+    pub polar_bits: u8,
+    /// QJL projection count for the residual sketch.
+    pub qjl_projections: usize,
+    /// Seed used to derive the projection state.
+    pub seed: u64,
+    /// Number of polar code blocks (≈ dim / 2).
+    pub polar_block_count: usize,
+    /// QJL sign count (0 for PolarOnly mode).
+    pub qjl_sign_count: usize,
+    /// Length of the payload section following the header.
+    pub payload_len: u64,
+    /// Rotation kind embedded in the wire.
+    pub rotation_kind: RotationKind,
+}
+
 /// Encoder/decoder for TurboCode wire format v1.
 pub struct TurboCodeWireV1;
 
@@ -53,7 +75,7 @@ impl TurboCodeWireV1 {
             "payload length",
         )?;
 
-        let mut bytes = Vec::with_capacity(42 + payload_len as usize);
+        let mut bytes = Vec::with_capacity(46 + payload_len as usize);
         bytes.extend_from_slice(TURBO_CODE_WIRE_MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.extend_from_slice(&rotation_flag(profile.rotation_kind()).to_le_bytes());
@@ -76,9 +98,12 @@ impl TurboCodeWireV1 {
         Ok(bytes)
     }
 
-    /// Decode and validate TurboCode wire bytes against the supplied profile.
-    pub fn decode(bytes: &[u8], profile: &TurboQuantizer) -> Result<TurboCode> {
-        let mut cursor = WireCursor::new(bytes);
+    /// Read the fixed 46-byte header without allocating or interpreting payload data.
+    pub fn parse_header(bytes: &[u8]) -> Result<TurboCodeWireHeader> {
+        Self::read_header(&mut WireCursor::new(bytes))
+    }
+
+    fn read_header(cursor: &mut WireCursor<'_>) -> Result<TurboCodeWireHeader> {
         if cursor.read_exact(TURBO_CODE_WIRE_MAGIC.len())? != TURBO_CODE_WIRE_MAGIC {
             return Err(TurboQuantError::MalformedCode {
                 reason: "wrong TurboQuant wire magic".into(),
@@ -91,14 +116,16 @@ impl TurboCodeWireV1 {
             });
         }
         let wire_rotation_flag = cursor.read_u16()?;
-        let expected_rotation_flag = rotation_flag(profile.rotation_kind());
-        if wire_rotation_flag != expected_rotation_flag {
-            return Err(TurboQuantError::MalformedCode {
-                reason: format!(
-                    "wire rotation flag {wire_rotation_flag} does not match quantizer profile flag {expected_rotation_flag}"
-                ),
-            });
-        }
+        let rotation_kind = match wire_rotation_flag {
+            0 => RotationKind::Auto,
+            1 => RotationKind::FastHadamard,
+            2 => RotationKind::StoredQr,
+            _ => {
+                return Err(TurboQuantError::MalformedCode {
+                    reason: format!("unknown TurboQuant rotation flag {wire_rotation_flag}"),
+                })
+            }
+        };
         let variant = cursor.read_u8()?;
         if variant != VARIANT_TURBO_CODE {
             return Err(TurboQuantError::MalformedCode {
@@ -125,6 +152,40 @@ impl TurboCodeWireV1 {
         let polar_block_count = cursor.read_u32()? as usize;
         let qjl_sign_count = cursor.read_u32()? as usize;
         let payload_len = cursor.read_u64()?;
+        Ok(TurboCodeWireHeader {
+            dim,
+            polar_bits,
+            qjl_projections,
+            seed,
+            polar_block_count,
+            qjl_sign_count,
+            payload_len,
+            rotation_kind,
+        })
+    }
+
+    /// Decode and validate TurboCode wire bytes against the supplied profile.
+    pub fn decode(bytes: &[u8], profile: &TurboQuantizer) -> Result<TurboCode> {
+        let mut cursor = WireCursor::new(bytes);
+        let TurboCodeWireHeader {
+            dim,
+            polar_bits,
+            qjl_projections,
+            seed,
+            polar_block_count,
+            qjl_sign_count,
+            payload_len,
+            rotation_kind,
+        } = Self::read_header(&mut cursor)?;
+        let wire_rotation_flag = rotation_flag(rotation_kind);
+        let expected_rotation_flag = rotation_flag(profile.rotation_kind());
+        if wire_rotation_flag != expected_rotation_flag {
+            return Err(TurboQuantError::MalformedCode {
+                reason: format!(
+                    "wire rotation flag {wire_rotation_flag} does not match quantizer profile flag {expected_rotation_flag}"
+                ),
+            });
+        }
         let payload_start = cursor.offset();
 
         let expected_polar_bits = match profile.mode() {
@@ -325,6 +386,32 @@ impl<'a> WireCursor<'a> {
                 reason: "trailing bytes in TurboQuant wire artifact".into(),
             });
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn every_short_header_is_rejected() -> Result<()> {
+        let q = TurboQuantizer::new(64, 8, 32, 42)?;
+        let code = q.encode(&[0.1; 64])?;
+        let mut bytes = TurboCodeWireV1::encode(&code, &q)?;
+        for len in 0..46 {
+            assert!(TurboCodeWireV1::parse_header(&bytes[..len]).is_err());
+        }
+        let header = TurboCodeWireV1::parse_header(&bytes[..46])?;
+        assert_eq!(header.dim, 64);
+        assert_eq!(header.seed, 42);
+        assert_eq!(header.payload_len, (bytes.len() - 46) as u64);
+        assert_eq!(header.rotation_kind, q.rotation_kind());
+        assert!(TurboCodeWireV1::decode(&bytes[..46], &q).is_err());
+        TurboCodeWireV1::decode(&bytes, &q)?;
+        bytes[6] = 255;
+        assert!(TurboCodeWireV1::parse_header(&bytes).is_err());
+        assert!(TurboCodeWireV1::decode(&bytes, &q).is_err());
         Ok(())
     }
 }

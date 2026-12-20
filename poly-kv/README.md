@@ -4,6 +4,16 @@ Shared KV-cache pool primitives for receipt-bearing compression experiments.
 
 This nested Rust workspace implements pool construction, typed tensor shapes, per-reader access, exact fallback, memory accounting, and persistence. Its `poly-kv` crate uses q8 key blocks and a pluggable value-codec boundary. FibQuant is an optional value adapter; the TurboQuant adapter is currently an explicit unsupported stub.
 
+## Moving from the registry pool
+
+The pool and quant-codec-core target 0.2.0-alpha.1 in this checkout.
+Keep poly-kv 0.1.0-alpha.3 for previously serialized SharedKVPool data.
+To rebuild from the original f32 token corpus, call
+`adapters::import_interleaved` with an explicit shape and keep its token IDs.
+Supply the returned exact key and value blocks to the pool builder. The
+adapter never promotes a lossy reconstruction to exact fallback. Reader
+state, compression policies and receipts must be created afresh.
+
 ## Workspace components
 
 | Component | Purpose |

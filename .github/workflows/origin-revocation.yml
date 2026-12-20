@@ -4,6 +4,9 @@ on:
     paths:
       - 'semantic-memory/**'
       - '.github/workflows/origin-revocation.yml'
+permissions:
+  contents: read
+
 jobs:
   owner-regressions:
     runs-on: ubuntu-latest

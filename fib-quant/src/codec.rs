@@ -59,9 +59,10 @@ impl FibQuantizer {
 
     /// Build a quantizer from a validated codebook.
     pub fn from_codebook(codebook: FibCodebookV1) -> Result<Self> {
-        codebook.validate()?;
+        // Retain the exact rotation validated against the immutable codebook's
+        // digest so neither encode nor decode needs to serialize it again.
+        let rotation = codebook.validated_rotation()?;
         let profile = codebook.profile.clone();
-        let rotation = StoredRotation::new(profile.ambient_dim as usize, profile.rotation_seed)?;
         Ok(Self {
             profile,
             codebook,
@@ -116,7 +117,7 @@ impl FibQuantizer {
             schema_version: CODE_SCHEMA.into(),
             profile_digest: self.profile.digest()?,
             codebook_digest: self.codebook.codebook_digest.clone(),
-            rotation_digest: self.rotation.digest()?,
+            rotation_digest: self.codebook.rotation_digest.clone(),
             ambient_dim: self.profile.ambient_dim,
             block_dim: self.profile.block_dim,
             norm_format: self.profile.norm_format.clone(),
@@ -216,12 +217,9 @@ impl FibQuantizer {
                 actual: code.codebook_digest.clone(),
             });
         }
-        let expected_rotation = self.rotation.digest()?;
-        if code.rotation_digest != expected_rotation
-            || code.rotation_digest != self.codebook.rotation_digest
-        {
+        if code.rotation_digest != self.codebook.rotation_digest {
             return Err(FibQuantError::RotationDigestMismatch {
-                expected: expected_rotation,
+                expected: self.codebook.rotation_digest.clone(),
                 actual: code.rotation_digest.clone(),
             });
         }
