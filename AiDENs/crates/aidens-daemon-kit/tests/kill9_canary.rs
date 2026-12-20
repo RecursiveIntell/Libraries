@@ -27,11 +27,14 @@ const TOKEN_ENV: &str = "G6_KILL9_TOKEN";
 const TTL_SECONDS: i64 = 2;
 
 fn permit() -> PermitPolicyV1 {
-    PermitPolicyV1::default().with_grant(PermitGrantV1::new(
+    // Unattended work needs a bounded permit; an hour covers this test.
+    let mut grant = PermitGrantV1::new(
         CanonicalToolSideEffectClass::Write,
         "g6-kill9-scope",
         "operator-test",
-    ))
+    );
+    grant.expires_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+    PermitPolicyV1::default().with_grant(grant)
 }
 
 fn namespace(root: &Path) -> DaemonNamespaceV1 {

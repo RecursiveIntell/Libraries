@@ -148,10 +148,12 @@ impl PermitPolicyV1 {
         self.grants.iter().find(|grant| &grant.risk_class == risk)
     }
 
-    /// A grant for `risk` that is usable at `now`: not expired and not
-    /// revoked. Callers that admit work on a risk class alone (the unattended
-    /// queue worker, which has no tool or sandbox scope to match) must use
-    /// this, never [`Self::grant_for_risk`], which ignores the lifecycle.
+    /// A grant for `risk` that is usable at `now`: it carries an expiry that
+    /// has not passed, and it is not revoked. A grant with no expiry is NOT
+    /// live here: this is the gate for work admitted on a risk class alone
+    /// (the unattended queue worker, which has no tool or sandbox scope to
+    /// match), and that authority must be bounded in time. Such callers must
+    /// use this, never [`Self::grant_for_risk`], which ignores the lifecycle.
     pub fn live_grant_for_risk(
         &self,
         risk: &CanonicalToolSideEffectClass,
@@ -159,7 +161,7 @@ impl PermitPolicyV1 {
     ) -> Option<&PermitGrantV1> {
         self.grants.iter().find(|grant| {
             &grant.risk_class == risk
-                && grant.expires_at.map_or(true, |expires_at| expires_at > now)
+                && grant.expires_at.is_some_and(|expires_at| expires_at > now)
                 && !self.is_revoked(&grant.permit_id)
         })
     }

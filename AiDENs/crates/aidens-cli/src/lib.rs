@@ -747,8 +747,10 @@ pub enum DaemonCommand {
         reason: String,
     },
     /// Run at most `--max-runs` queued jobs through the worker lifecycle.
-    /// Risky jobs run only with a pre-issued `--permit-json` grant. The demo
-    /// effect appends one receipt line per job to `--effect-log`.
+    /// Risky jobs run only with a pre-issued `--permit-json` grant that
+    /// carries an `expires_at` in the future and has not been revoked; a
+    /// grant with no expiry is refused for unattended work. The demo effect
+    /// appends one receipt line per job to `--effect-log`.
     Tick {
         #[arg(long)]
         root: String,

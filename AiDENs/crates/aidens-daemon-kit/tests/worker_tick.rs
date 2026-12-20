@@ -29,11 +29,13 @@ fn job(ns: &DaemonNamespaceV1, key: &str, risk: CanonicalToolSideEffectClass) ->
 }
 
 fn write_permit() -> PermitPolicyV1 {
-    PermitPolicyV1::default().with_grant(PermitGrantV1::new(
+    let mut grant = PermitGrantV1::new(
         CanonicalToolSideEffectClass::Write,
         "g6-test-scope",
         "operator-test",
-    ))
+    );
+    grant.expires_at = Some(chrono::Utc::now() + chrono::Duration::minutes(15));
+    PermitPolicyV1::default().with_grant(grant)
 }
 
 #[test]
@@ -345,5 +347,40 @@ fn tick_revoked_permit_does_not_admit_risky_job() {
         "revoked permit must not admit a write job, got {tick:?}"
     );
     assert_eq!(calls, 0, "effect must not run on a revoked permit");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Unattended work needs a bounded permit. A grant with no expiry would admit
+/// writes for as long as the worker runs, so the worker refuses it.
+#[test]
+fn tick_permit_without_expiry_does_not_admit_unattended_risky_job() {
+    let root = temp_root("unbounded-permit");
+    let ns = ns(&root);
+    let daemon = DaemonControllerV1::open(&root, ns.clone(), "daemon-a").unwrap();
+    daemon
+        .enqueue_job(job(
+            &ns,
+            "g6:write-unbounded",
+            CanonicalToolSideEffectClass::Write,
+        ))
+        .unwrap();
+    let permits = PermitPolicyV1::default().with_grant(PermitGrantV1::new(
+        CanonicalToolSideEffectClass::Write,
+        "g6-test-scope",
+        "operator-test",
+    ));
+    let mut budget = WorkerBudgetV1 { remaining_runs: 5 };
+    let mut calls = 0u32;
+    let tick = daemon
+        .tick("daemon-a", 60, &permits, &mut budget, &mut |_| {
+            calls += 1;
+            EffectResultV1::Succeeded
+        })
+        .unwrap();
+    assert!(
+        matches!(tick, WorkerTickV1::BlockedByPermit { .. }),
+        "a permit with no expiry must not admit unattended writes, got {tick:?}"
+    );
+    assert_eq!(calls, 0);
     let _ = std::fs::remove_dir_all(&root);
 }
