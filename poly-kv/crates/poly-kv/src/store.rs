@@ -1,8 +1,9 @@
-use crate::codecs::q8_keys::{Q8KeyBlock, Q8KeyCodec};
+use crate::codecs::key::{KeyCodec, KeyCodecAdmission};
+use crate::codecs::q8_keys::Q8KeyBlock;
 use crate::codecs::value::ValueCodec;
 use crate::pool::{EncodedBlock, EncodedPoolBlock, SharedKvPoolInner};
 use crate::{KvPoolManifestV1, PolyKvError, PoolBuildReceiptV1, SharedKvPool};
-use quant_codec_core::{ArtifactDigest, CodecProfile, KvRole, LayerId};
+use quant_codec_core::{ArtifactDigest, KvRole, LayerId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -36,6 +37,32 @@ enum StoredBlock {
         layer: LayerId,
         bytes: Vec<u8>,
     },
+    // Keep this last: Q8 and Raw retain their existing bincode discriminants.
+    CustomKey {
+        layer: LayerId,
+        bytes: Vec<u8>,
+    },
+}
+
+impl From<&EncodedPoolBlock> for StoredBlock {
+    fn from(block: &EncodedPoolBlock) -> Self {
+        match &block.encoded {
+            EncodedBlock::Q8Key(value) => Self::Q8 {
+                role: block.role,
+                layer: block.layer,
+                block: value.clone(),
+            },
+            EncodedBlock::Value(value) => Self::Raw {
+                role: block.role,
+                layer: block.layer,
+                bytes: value.clone(),
+            },
+            EncodedBlock::CustomKey(value) => Self::CustomKey {
+                layer: block.layer,
+                bytes: value.clone(),
+            },
+        }
+    }
 }
 
 const POOL_BUNDLE_SCHEMA_V1: u16 = 1;
@@ -62,18 +89,7 @@ pub fn encode_pool_bundle(pool: &SharedKvPool) -> Result<Vec<u8>, PolyKvError> {
         .inner
         .encoded_blocks
         .iter()
-        .map(|block| match &block.encoded {
-            EncodedBlock::Q8Key(value) => StoredBlock::Q8 {
-                role: block.role,
-                layer: block.layer,
-                block: value.clone(),
-            },
-            EncodedBlock::Value(value) => StoredBlock::Raw {
-                role: block.role,
-                layer: block.layer,
-                bytes: value.clone(),
-            },
-        })
+        .map(StoredBlock::from)
         .collect();
     let core = PoolBundleCoreV1 {
         schema_version: POOL_BUNDLE_SCHEMA_V1,
@@ -100,7 +116,25 @@ where
     V: ValueCodec + 'static,
 {
     let core = decode_pool_bundle_core(bytes)?;
-    pool_from_components(core, Arc::new(value_codec))
+    pool_from_components(core, KeyCodecAdmission::default(), Arc::new(value_codec))
+}
+
+/// Decode and admit an owner-controlled bundle using its explicitly supplied custom key
+/// codec and value codec. Both profiles must match the stored policy before decoding.
+pub fn decode_pool_bundle_with_codecs<K, V>(
+    bytes: &[u8],
+    key_codec: K,
+    value_codec: V,
+) -> Result<SharedKvPool, PolyKvError>
+where
+    K: KeyCodec + 'static,
+    V: ValueCodec + 'static,
+{
+    pool_from_components(
+        decode_pool_bundle_core(bytes)?,
+        KeyCodecAdmission::custom(key_codec),
+        Arc::new(value_codec),
+    )
 }
 
 /// Decode and admit a FibQuant pool bundle using the profile embedded in its value wire.
@@ -110,6 +144,7 @@ pub fn decode_fibquant_pool_bundle(
     max_mse: f64,
 ) -> Result<SharedKvPool, PolyKvError> {
     let core = decode_pool_bundle_core(bytes)?;
+    require_legacy_key_codec(&core.manifest)?;
     let value_wire = core
         .blocks
         .iter()
@@ -124,7 +159,7 @@ pub fn decode_fibquant_pool_bundle(
         .ok_or_else(|| PolyKvError::Manifest("FibQuant value block is missing".into()))?;
     let codec =
         crate::adapters::fibquant::FibQuantValueCodec::from_encoded_wire(value_wire, max_mse)?;
-    pool_from_components(core, Arc::new(codec))
+    pool_from_components(core, KeyCodecAdmission::default(), Arc::new(codec))
 }
 
 fn decode_pool_bundle_core(bytes: &[u8]) -> Result<PoolBundleCoreV1, PolyKvError> {
@@ -155,6 +190,16 @@ fn decode_pool_bundle_core(bytes: &[u8]) -> Result<PoolBundleCoreV1, PolyKvError
     Ok(core)
 }
 
+#[cfg(feature = "fibquant-adapter")]
+fn require_legacy_key_codec(manifest: &KvPoolManifestV1) -> Result<(), PolyKvError> {
+    if manifest.policy.key_codec_id != KeyCodecAdmission::default().codec_id() {
+        return Err(PolyKvError::Manifest(
+            "persisted custom key codec requires explicit codec admission".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl KvPoolStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PolyKvError> {
         let store = Self { root: root.into() };
@@ -169,18 +214,7 @@ impl KvPoolStore {
         let mut paths = Vec::new();
         let mut block_names: Vec<String> = Vec::with_capacity(pool.inner.encoded_blocks.len());
         for block in &pool.inner.encoded_blocks {
-            let stored = match &block.encoded {
-                crate::pool::EncodedBlock::Q8Key(value) => StoredBlock::Q8 {
-                    role: block.role,
-                    layer: block.layer,
-                    block: value.clone(),
-                },
-                crate::pool::EncodedBlock::Value(value) => StoredBlock::Raw {
-                    role: block.role,
-                    layer: block.layer,
-                    bytes: value.clone(),
-                },
-            };
+            let stored = StoredBlock::from(block);
             let bytes = serde_json::to_vec(&stored)
                 .map_err(|e| PolyKvError::Serialization(e.to_string()))?;
             let digest = blake3::hash(&bytes).to_hex().to_string();
@@ -267,6 +301,7 @@ impl KvPoolStore {
             let (role, layer, encoded_bytes) = match stored {
                 StoredBlock::Q8 { role, layer, block } => (role, layer, block.encoded_bytes()),
                 StoredBlock::Raw { role, layer, bytes } => (role, layer, bytes.len() as u64),
+                StoredBlock::CustomKey { layer, bytes } => (KvRole::Key, layer, bytes.len() as u64),
             };
             let entry = &manifest.blocks[blocks.len()];
             if entry.role != role || entry.layer != layer.0 || entry.encoded_bytes != encoded_bytes
@@ -305,7 +340,35 @@ impl KvPoolStore {
         V: ValueCodec + 'static,
     {
         let (manifest, block_files) = self.load(digest)?;
-        self.load_pool_from_parts(digest, manifest, block_files, Arc::new(value_codec))
+        self.load_pool_from_parts(
+            digest,
+            manifest,
+            block_files,
+            KeyCodecAdmission::default(),
+            Arc::new(value_codec),
+        )
+    }
+
+    /// Load a persisted pool with an explicitly supplied custom key codec and value codec.
+    /// IDs and the complete profiles must match the stored policy before decoding.
+    pub fn load_pool_with_codecs<K, V>(
+        &self,
+        digest: &ArtifactDigest,
+        key_codec: K,
+        value_codec: V,
+    ) -> Result<SharedKvPool, PolyKvError>
+    where
+        K: KeyCodec + 'static,
+        V: ValueCodec + 'static,
+    {
+        let (manifest, block_files) = self.load(digest)?;
+        self.load_pool_from_parts(
+            digest,
+            manifest,
+            block_files,
+            KeyCodecAdmission::custom(key_codec),
+            Arc::new(value_codec),
+        )
     }
 
     /// Load a persisted FibQuant pool by deriving the exact codec profile from the
@@ -317,6 +380,7 @@ impl KvPoolStore {
         max_mse: f64,
     ) -> Result<SharedKvPool, PolyKvError> {
         let (manifest, block_files) = self.load(digest)?;
+        require_legacy_key_codec(&manifest)?;
         let value_wire = block_files
             .iter()
             .find_map(
@@ -334,7 +398,13 @@ impl KvPoolStore {
             })?;
         let codec =
             crate::adapters::fibquant::FibQuantValueCodec::from_encoded_wire(&value_wire, max_mse)?;
-        self.load_pool_from_parts(digest, manifest, block_files, Arc::new(codec))
+        self.load_pool_from_parts(
+            digest,
+            manifest,
+            block_files,
+            KeyCodecAdmission::default(),
+            Arc::new(codec),
+        )
     }
 
     fn load_pool_from_parts(
@@ -342,6 +412,7 @@ impl KvPoolStore {
         digest: &ArtifactDigest,
         manifest: KvPoolManifestV1,
         block_files: Vec<Vec<u8>>,
+        key_codec: KeyCodecAdmission,
         value_codec: Arc<dyn ValueCodec>,
     ) -> Result<SharedKvPool, PolyKvError> {
         let fallback = self.load_fallback(digest)?;
@@ -364,6 +435,7 @@ impl KvPoolStore {
                 fallback,
                 blocks,
             },
+            key_codec,
             value_codec,
         )
     }
@@ -473,6 +545,7 @@ impl KvPoolStore {
 
 fn pool_from_components(
     core: PoolBundleCoreV1,
+    key_codec: KeyCodecAdmission,
     value_codec: Arc<dyn ValueCodec>,
 ) -> Result<SharedKvPool, PolyKvError> {
     let PoolBundleCoreV1 {
@@ -522,11 +595,13 @@ fn pool_from_components(
         ));
     }
 
-    let key_codec = Q8KeyCodec::symmetric_per_block();
+    key_codec.validate()?;
     if manifest.policy.key_codec_id != key_codec.codec_id()
         || manifest.policy.value_codec_id != value_codec.codec_id()
         || manifest.policy.profile_digest
             != crate::pool::combined_profile_digest(&key_codec, value_codec.as_ref())
+        || manifest.policy.lossy_keys != key_codec.is_lossy()
+        || manifest.policy.lossy_values != value_codec.is_lossy()
     {
         return Err(PolyKvError::Manifest(
             "persisted codec/profile identity does not match admitted codecs".into(),
@@ -534,40 +609,77 @@ fn pool_from_components(
     }
 
     let mut encoded_blocks = Vec::with_capacity(blocks.len());
-    for (index, stored) in blocks.into_iter().enumerate() {
-        let entry = manifest.blocks.get(index).ok_or_else(|| {
-            PolyKvError::Manifest("persisted block index exceeds manifest".into())
-        })?;
+    let mut coordinates = HashSet::with_capacity(blocks.len());
+    if blocks.len() != fallback.blocks.len() {
+        return Err(PolyKvError::Manifest(
+            "persisted blocks do not cover the exact layers".into(),
+        ));
+    }
+    for (stored, entry) in blocks.into_iter().zip(&manifest.blocks) {
+        if !coordinates.insert((entry.role, entry.layer)) {
+            return Err(PolyKvError::Manifest(
+                "duplicate persisted block coordinates".into(),
+            ));
+        }
         let exact = fallback
-            .blocks
-            .iter()
-            .find(|block| block.role == entry.role && block.layer.0 == entry.layer)
+            .find(entry.role, LayerId(entry.layer))
             .ok_or_else(|| {
                 PolyKvError::Manifest("persisted block has no matching exact fallback block".into())
             })?;
-        let (encoded, actual_digest) = match stored {
+        let (encoded, encoded_bytes, metadata_bytes, ideal_bits, actual_digest) = match stored {
             StoredBlock::Q8 { role, layer, block }
-                if role == entry.role
+                if role == KvRole::Key
+                    && role == entry.role
+                    && layer.0 == entry.layer
+                    && entry.codec_id == key_codec.codec_id()
+                    && matches!(&key_codec, KeyCodecAdmission::LegacyQ8(_)) =>
+            {
+                let digest = crate::pool::digest_encoded_q8(exact, &block);
+                let nbytes = block.encoded_bytes();
+                let metadata = block.metadata_bytes();
+                (
+                    EncodedBlock::Q8Key(block),
+                    nbytes,
+                    metadata,
+                    key_codec.fixed_rate_bits(),
+                    digest,
+                )
+            }
+            StoredBlock::CustomKey { layer, bytes }
+                if entry.role == KvRole::Key
                     && layer.0 == entry.layer
                     && entry.codec_id == key_codec.codec_id() =>
             {
-                let digest = crate::pool::digest_encoded_q8(exact, &block);
-                (EncodedBlock::Q8Key(block), digest)
+                let KeyCodecAdmission::Custom(codec) = &key_codec else {
+                    return Err(PolyKvError::Manifest(
+                        "custom key payload requires the admitted custom key codec".into(),
+                    ));
+                };
+                let digest = crate::pool::digest_encoded_custom_key(exact, codec.as_ref(), &bytes);
+                let nbytes = bytes.len() as u64;
+                (
+                    EncodedBlock::CustomKey(bytes),
+                    nbytes,
+                    0,
+                    key_codec.fixed_rate_bits(),
+                    digest,
+                )
             }
             StoredBlock::Raw { role, layer, bytes }
-                if role == entry.role
+                if role == KvRole::Value
+                    && role == entry.role
                     && layer.0 == entry.layer
                     && entry.codec_id == value_codec.codec_id() =>
             {
-                let mut decoded = vec![0.0f32; exact.data.len()];
-                value_codec.decode_values(&bytes, &mut decoded)?;
-                if decoded.iter().any(|value| !value.is_finite()) {
-                    return Err(PolyKvError::Codec(
-                        "persisted value block decoded non-finite values".into(),
-                    ));
-                }
                 let digest = crate::pool::digest_encoded_raw(exact, &bytes);
-                (EncodedBlock::Value(bytes), digest)
+                let nbytes = bytes.len() as u64;
+                (
+                    EncodedBlock::Value(bytes),
+                    nbytes,
+                    0,
+                    value_codec.fixed_rate_bits(),
+                    digest,
+                )
             }
             _ => {
                 return Err(PolyKvError::Manifest(
@@ -579,6 +691,41 @@ fn pool_from_components(
             return Err(PolyKvError::Manifest(
                 "persisted encoded block artifact digest mismatch".into(),
             ));
+        }
+        if entry.encoded_bytes != encoded_bytes
+            || entry.realized_encoded_bytes != encoded_bytes
+            || entry.exact_bytes != exact.exact_bytes()
+            || entry.metadata_bytes != metadata_bytes
+            || entry.ideal_codec_bits_per_scalar != ideal_bits.map(f32::from)
+        {
+            return Err(PolyKvError::Manifest(
+                "persisted derived block metadata mismatch".into(),
+            ));
+        }
+        match &encoded {
+            EncodedBlock::CustomKey(bytes) => {
+                let KeyCodecAdmission::Custom(codec) = &key_codec else {
+                    return Err(PolyKvError::Manifest(
+                        "custom key payload requires the admitted custom key codec".into(),
+                    ));
+                };
+                crate::pool::eval_custom_keys(
+                    codec.as_ref(),
+                    bytes,
+                    exact,
+                    manifest.policy.quality_gate.max_key_mse,
+                )?;
+            }
+            EncodedBlock::Value(bytes) => {
+                let mut decoded = vec![0.0f32; exact.data.len()];
+                value_codec.decode_values(bytes, &mut decoded)?;
+                if decoded.iter().any(|value| !value.is_finite()) {
+                    return Err(PolyKvError::Codec(
+                        "persisted value block decoded non-finite values".into(),
+                    ));
+                }
+            }
+            EncodedBlock::Q8Key(_) => {}
         }
         encoded_blocks.push(EncodedPoolBlock {
             role: entry.role,
@@ -595,6 +742,7 @@ fn pool_from_components(
             build_receipt,
             fallback,
             encoded_blocks,
+            key_codec,
             value_codec,
             active_readers: AtomicUsize::new(0),
             active_reader_scratch_bytes: AtomicU64::new(0),

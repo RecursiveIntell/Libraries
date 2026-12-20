@@ -1,4 +1,5 @@
 use crate::adapters::fibquant::FibQuantValueCodec;
+use crate::codecs::key::KeyCodecAdmission;
 use crate::pool::{
     CompressedAttentionHit, CompressedAttentionSelection, EncodedBlock, EncodedPoolBlock,
     SharedKvPool, SharedKvPoolInner,
@@ -42,7 +43,8 @@ impl AttentionCoordinates {
 impl SharedKvPool {
     /// Rank one layer's tokens by Q8 key inner product and decode matching Fib values.
     ///
-    /// Only the two built-in F32 layouts with equal K/V head counts are supported.
+    /// Requires the legacy Q8 key codec and one of the two built-in F32 layouts
+    /// with equal K/V head counts.
     /// This returns a shortlist, not softmax, masking, or a model attention output.
     pub fn attention_topk_q8_fib(
         &self,
@@ -64,6 +66,12 @@ impl SharedKvPool {
         layer_idx: usize,
         head_idx: usize,
     ) -> Result<PreparedQ8FibAttentionIndex, PolyKvError> {
+        if !matches!(&self.inner.key_codec, KeyCodecAdmission::LegacyQ8(_)) {
+            return Err(PolyKvError::UnsupportedAdapter {
+                adapter: "q8-fib-attention",
+                reason: "requires the legacy Q8 key codec; custom key codecs have no Q8 attention scorer".into(),
+            });
+        }
         let shape = &self.inner.manifest.shape;
         if shape.key_heads != shape.value_heads || shape.dtype != DType::F32 {
             return Err(invalid_shape(
