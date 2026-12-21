@@ -119,7 +119,7 @@ More bits or projections also cost bytes and computation. A nominal bit budget i
 turbo-quant = "0.2"
 ```
 
-The local manifest is version 0.2.0 and declares Rust 1.75.0. Registry releases and this workspace checkout can differ; use a path dependency when evaluating the exact source in this tree.
+The local manifest is version 0.2.4 and declares Rust 1.75.0. Registry releases and this workspace checkout can differ; use a path dependency when evaluating the exact source in this tree.
 
 ## Testing
 
