@@ -271,24 +271,15 @@ impl KvPoolStore {
         {
             return Err(PolyKvError::Manifest("manifest digest mismatch".into()));
         }
-        // Load block index for direct O(1) lookup.
-        let block_index_path = self
-            .root
-            .join("manifests")
-            .join(format!("{}.blocks.json", digest));
-        let block_names: Vec<String> =
-            serde_json::from_slice(&fs::read(&block_index_path).map_err(io_err)?)
-                .map_err(|e| PolyKvError::Serialization(e.to_string()))?;
-        if block_names.len() != manifest.blocks.len() {
-            return Err(PolyKvError::Manifest(format!(
-                "block index count {} != manifest entry count {}",
-                block_names.len(),
-                manifest.blocks.len()
-            )));
-        }
+        let block_names = self.read_block_index(&manifest)?;
         let mut blocks = Vec::with_capacity(block_names.len());
         for name in &block_names {
             let block_path = self.root.join("blocks").join(name);
+            if !fs::symlink_metadata(&block_path).map_err(io_err)?.is_file() {
+                return Err(PolyKvError::Manifest(
+                    "block index target is not a regular file".into(),
+                ));
+            }
             let data = fs::read(&block_path).map_err(io_err)?;
             let actual_digest = blake3::hash(&data).to_hex().to_string();
             if &actual_digest != name {
@@ -485,22 +476,59 @@ impl KvPoolStore {
         self.journal("delete", digest)
     }
 
+    fn read_block_index(&self, manifest: &KvPoolManifestV1) -> Result<Vec<String>, PolyKvError> {
+        let block_index_path = self
+            .root
+            .join("manifests")
+            .join(format!("{}.blocks.json", manifest.manifest_digest));
+        let names: Vec<String> =
+            serde_json::from_slice(&fs::read(&block_index_path).map_err(io_err)?)
+                .map_err(|e| PolyKvError::Serialization(e.to_string()))?;
+        if names.len() != manifest.blocks.len() {
+            return Err(PolyKvError::Manifest(format!(
+                "block index count {} != manifest entry count {}",
+                names.len(),
+                manifest.blocks.len()
+            )));
+        }
+        for name in &names {
+            // Names are BLAKE3 hex digests produced by persist(), never paths.
+            if name.len() != 64
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(PolyKvError::Manifest("invalid block index digest".into()));
+            }
+        }
+        Ok(names)
+    }
+
     pub fn gc_unreferenced(&self, keep: &HashSet<ArtifactDigest>) -> Result<u64, PolyKvError> {
+        // Validate every retained manifest and index before deleting anything.
+        // Missing metadata must not turn a live pool into an empty reference set.
+        self.list_pools()?;
         let mut referenced: HashSet<String> = HashSet::new();
-        for manifest in self.list_pools()? {
-            if keep.contains(&manifest.manifest_digest) {
-                // Load the block index to find which files this pool references.
-                let block_index_path = self
-                    .root
-                    .join("manifests")
-                    .join(format!("{}.blocks.json", manifest.manifest_digest));
-                if block_index_path.exists() {
-                    let names: Vec<String> =
-                        serde_json::from_slice(&fs::read(&block_index_path).map_err(io_err)?)
-                            .map_err(|e| PolyKvError::Serialization(e.to_string()))?;
-                    referenced.extend(names);
+        for digest in keep {
+            let path = self.manifest_path(digest);
+            let bytes = fs::read(&path).map_err(io_err)?;
+            let manifest: KvPoolManifestV1 = serde_json::from_slice(&bytes)
+                .map_err(|e| PolyKvError::Serialization(e.to_string()))?;
+            if manifest.manifest_digest != *digest
+                || manifest.canonical_digest_without_self() != *digest
+            {
+                return Err(PolyKvError::Manifest("manifest digest mismatch".into()));
+            }
+            let names = self.read_block_index(&manifest)?;
+            for name in &names {
+                let path = self.root.join("blocks").join(name);
+                if !fs::symlink_metadata(path).map_err(io_err)?.is_file() {
+                    return Err(PolyKvError::Manifest(
+                        "retained block is not a regular file".into(),
+                    ));
                 }
             }
+            referenced.extend(names);
         }
         let mut removed = 0u64;
         let blocks_dir = self.root.join("blocks");
