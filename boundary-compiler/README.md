@@ -15,6 +15,10 @@ This crate implements [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html) â€
 
 Replaces `semantic_memory::graph::canonical_json_string()` with a standards-compliant JCS implementation.
 
+## 0.2.0
+
+The crate root is the v2 canonicalizer (`canonical_v2`, tuple `ContentDigest`, v2 `BoundaryProfile`). The 0.1.1 admission profile, digest metadata, and domain constants remain available as `boundary_compiler::registry_v1` so previously issued receipts can still be checked. See `CHANGELOG.md`.
+
 ## Modules
 
 - `canonicalizer` â€” Core RFC 8785 JCS canonicalization (strict JSON parser, duplicate-key detection, RFC 8785 escaping rules)
