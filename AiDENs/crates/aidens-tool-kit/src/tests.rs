@@ -883,6 +883,166 @@ async fn p28_file_stat_fails_on_unreadable_digest_input() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn repo_search_v1_schema_accepts_legacy_results_but_rejects_malformed_coverage() {
+    let schema = crate::descriptors::repo_search_descriptor()
+        .schema
+        .output_schema;
+    let legacy = serde_json::json!({
+        "tool_id": "aidens:repo-search:1", "query": "needle", "path": ".", "matches": []
+    });
+    let report = aidens_boundary_kit::validate_json_schema(&schema, &legacy);
+    assert!(
+        report.valid,
+        "legacy V1 output must remain valid: {:?}",
+        report.errors
+    );
+
+    let mut malformed = legacy;
+    malformed["coverage"] = serde_json::json!({"complete": true});
+    let report = aidens_boundary_kit::validate_json_schema(&schema, &malformed);
+    assert!(!report.valid, "partial coverage must not validate");
+}
+
+#[tokio::test]
+async fn repo_search_reports_clean_coverage_for_readable_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("readable.txt"), "needle\n").unwrap();
+    let dispatcher =
+        ToolDispatcher::new(ToolRegistryV1::safe_coding_with_dispatchers(dir.path()).unwrap());
+    let search = dispatcher
+        .invoke(
+            "aidens:repo-search:1",
+            serde_json::json!({"query":"needle"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.output["coverage"]["complete"], true);
+    assert_eq!(
+        search.output["coverage"]["scope"],
+        "permitted_non_symlink_paths"
+    );
+    assert_eq!(search.output["coverage"]["non_utf8_files"], 0);
+    assert_eq!(search.output["coverage"]["unreadable_files"], 0);
+    assert_eq!(search.output["coverage"]["oversized_files"], 0);
+    assert_eq!(search.output["coverage"]["limit_reached"], false);
+    let mut schema = crate::descriptors::repo_search_descriptor()
+        .schema
+        .output_schema;
+    assert!(aidens_boundary_kit::validate_json_schema(&schema, &search.output).valid);
+    schema["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("coverage");
+    assert!(aidens_boundary_kit::validate_json_schema(&schema, &search.output).valid);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires an unprivileged Unix user; run explicitly to exercise OS denial"]
+async fn repo_search_reports_unreadable_files_as_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unreadable.txt");
+    std::fs::write(&path, "needle\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let error = std::fs::read_to_string(&path).expect_err("witness requires a non-root user");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    let dispatcher =
+        ToolDispatcher::new(ToolRegistryV1::safe_coding_with_dispatchers(dir.path()).unwrap());
+    let search = dispatcher
+        .invoke(
+            "aidens:repo-search:1",
+            serde_json::json!({"query":"needle"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.output["coverage"]["complete"], false);
+    assert_eq!(search.output["coverage"]["unreadable_files"], 1);
+    assert_eq!(search.output["coverage"]["non_utf8_files"], 0);
+    assert_eq!(search.receipt.output.as_ref(), Some(&search.output));
+}
+
+#[tokio::test]
+async fn repo_search_reports_oversized_files_as_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("large.txt"), vec![b'x'; 1_048_577]).unwrap();
+    let dispatcher =
+        ToolDispatcher::new(ToolRegistryV1::safe_coding_with_dispatchers(dir.path()).unwrap());
+    let search = dispatcher
+        .invoke(
+            "aidens:repo-search:1",
+            serde_json::json!({"query":"needle"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.output["coverage"]["complete"], false);
+    assert_eq!(search.output["coverage"]["oversized_files"], 1);
+    assert_eq!(search.output["coverage"]["limit_reached"], false);
+}
+
+#[tokio::test]
+async fn repo_search_reports_match_limit_on_single_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("readable.txt"), "needle\nneedle\n").unwrap();
+    let dispatcher =
+        ToolDispatcher::new(ToolRegistryV1::safe_coding_with_dispatchers(dir.path()).unwrap());
+    let search = dispatcher
+        .invoke(
+            "aidens:repo-search:1",
+            serde_json::json!({"query":"needle","path":"readable.txt","max_matches":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.output["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(search.output["coverage"]["complete"], false);
+    assert_eq!(search.output["coverage"]["limit_reached"], true);
+}
+
+#[tokio::test]
+async fn repo_search_exact_limit_is_conservatively_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("readable.txt"), "needle\n").unwrap();
+    let dispatcher =
+        ToolDispatcher::new(ToolRegistryV1::safe_coding_with_dispatchers(dir.path()).unwrap());
+    let search = dispatcher
+        .invoke(
+            "aidens:repo-search:1",
+            serde_json::json!({"query":"needle","path":"readable.txt","max_matches":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.output["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(search.output["coverage"]["complete"], false);
+    assert_eq!(search.output["coverage"]["limit_reached"], true);
+}
+
+#[tokio::test]
+async fn repo_search_discloses_non_utf8_coverage_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("readable.txt"), "needle\n").unwrap();
+    std::fs::write(dir.path().join("binary.dat"), [0xff, 0xfe, 0xfd]).unwrap();
+    let registry = ToolRegistryV1::safe_coding_with_dispatchers(dir.path()).unwrap();
+    let dispatcher = ToolDispatcher::new(registry);
+    let search = dispatcher
+        .invoke(
+            "aidens:repo-search:1",
+            serde_json::json!({"query":"needle","path":"."}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.output["coverage"]["non_utf8_files"], 1);
+    assert_eq!(search.output["coverage"]["complete"], false);
+    assert_eq!(search.output["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(search.receipt.output.as_ref(), Some(&search.output));
+    assert!(search.receipt.output_digest.is_some());
+    assert_eq!(
+        search.receipt.receipt_id,
+        search.receipt.content_receipt_id()
+    );
+}
+
 #[tokio::test]
 async fn p28_repo_search_skips_denied_components_anywhere_in_path() {
     let dir = std::env::temp_dir().join(format!(
