@@ -1,6 +1,8 @@
 [package]
 name = "aidens-profile-research"
 version = "0.2.0"
+description = "Starter plan for a permit-gated AiDENs research workbench profile"
+readme = "README.md"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,4 +12,4 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aidens-contracts = { path = "../aidens-contracts" }
+aidens-contracts = { version = "0.1.0", path = "../aidens-contracts" }
