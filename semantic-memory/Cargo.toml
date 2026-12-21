@@ -119,7 +119,7 @@ chrono = { workspace = true, features = ["serde"] }
 stack-ids = { version = "0.1.3", path = "../stack-ids" }
 forge-memory-bridge = { version = "0.1.1", path = "../forge-memory-bridge" }
 schemars = { workspace = true }
-boundary-compiler = { version = "0.1.0", path = "../boundary-compiler" }
+boundary-compiler = { version = "0.2.0", path = "../boundary-compiler" }
 bitemporal-runtime = { version = "0.1.0", path = "../bitemporal-runtime" }
 
 # Vector search backends may be compiled together intentionally. Runtime dispatch has explicit,
