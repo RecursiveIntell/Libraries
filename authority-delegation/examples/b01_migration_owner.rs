@@ -616,10 +616,8 @@ mod query_replay_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "b01-query-replay-{}-{nonce}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("b01-query-replay-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("state.json");
         let mut owner = Owner::new("host-sender", &path);
@@ -640,7 +638,10 @@ mod query_replay_tests {
         let live = owner.op_query(&request);
         assert_eq!(live["result"], initial["result"]);
         assert_eq!(live["replayed"], true);
-        assert_eq!(owner.op_query(&conflict)["error"], "QUERY_IDENTITY_CONFLICT");
+        assert_eq!(
+            owner.op_query(&conflict)["error"],
+            "QUERY_IDENTITY_CONFLICT"
+        );
         drop(owner);
 
         let mut recovered = Owner::new("host-sender", &path);
