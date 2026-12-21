@@ -285,7 +285,10 @@ impl Owner {
                 }
                 "resolved" => {
                     let operation = str_field(&entry, "operation");
-                    self.resolved.insert(operation, entry.clone());
+                    // Replay the same bare resolution as the live query path.
+                    if let Some(result) = entry.get("result") {
+                        self.resolved.insert(operation, result.clone());
+                    }
                 }
                 _ => {}
             }
@@ -489,10 +492,16 @@ impl Owner {
     /// The operation id is stable, so the answer is stable too.
     fn op_query(&mut self, request: &Value) -> Value {
         let operation = str_field(request, "operation");
+        let grant_id = str_field(request, "grant_id");
+        if operation.is_empty() || grant_id.is_empty() {
+            return json!({"status": "refused", "error": "INVALID_QUERY_IDENTITY"});
+        }
         if let Some(found) = self.resolved.get(&operation) {
+            if found.get("grant_id").and_then(Value::as_str) != Some(grant_id.as_str()) {
+                return json!({"status": "refused", "error": "QUERY_IDENTITY_CONFLICT"});
+            }
             return json!({"status": "ok", "replayed": true, "result": found});
         }
-        let grant_id = str_field(request, "grant_id");
         let grant = match self.grants.get(&grant_id) {
             Some(grant) => grant.clone(),
             None => return json!({"status": "refused", "error": "UNKNOWN_GRANT"}),
@@ -594,5 +603,58 @@ fn main() {
         )
         .unwrap();
         stdout.flush().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod query_replay_tests {
+    use super::*;
+
+    #[test]
+    fn query_replay_is_stable_and_bound_to_the_grant_across_restart() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "b01-query-replay-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let mut owner = Owner::new("host-sender", &path);
+        let checkpoint = json!({
+            "destination": "host-receiver",
+            "snapshot": {"objective": "test"},
+            "not_before": 1,
+            "expires_at": 2000
+        });
+        let first = owner.op_checkpoint(&checkpoint);
+        let second = owner.op_checkpoint(&checkpoint);
+        assert_eq!(first["status"], "ok");
+        assert_eq!(second["status"], "ok");
+        let request = json!({"operation": "op:test", "grant_id": first["grant_id"]});
+        let conflict = json!({"operation": "op:test", "grant_id": second["grant_id"]});
+        let initial = owner.op_query(&request);
+        assert_eq!(initial["status"], "ok");
+        let live = owner.op_query(&request);
+        assert_eq!(live["result"], initial["result"]);
+        assert_eq!(live["replayed"], true);
+        assert_eq!(owner.op_query(&conflict)["error"], "QUERY_IDENTITY_CONFLICT");
+        drop(owner);
+
+        let mut recovered = Owner::new("host-sender", &path);
+        let replayed = recovered.op_query(&request);
+        assert_eq!(replayed["replayed"], true);
+        assert_eq!(replayed["result"], initial["result"]);
+        assert_eq!(
+            recovered.op_query(&conflict)["error"],
+            "QUERY_IDENTITY_CONFLICT"
+        );
+        assert_eq!(
+            recovered.op_query(&json!({"operation": "", "grant_id": first["grant_id"]}))["error"],
+            "INVALID_QUERY_IDENTITY"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
