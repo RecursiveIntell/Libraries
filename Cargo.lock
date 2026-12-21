@@ -6414,7 +6414,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-memory"
-version = "0.5.15"
+version = "0.7.0"
 dependencies = [
  "bitemporal-runtime",
  "blake3",

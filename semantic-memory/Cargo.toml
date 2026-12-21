@@ -1,6 +1,6 @@
 [package]
 name = "semantic-memory"
-version = "0.5.15"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Local-first hybrid semantic search (SQLite + FTS5 + usearch 2.25) with bitemporal truth and typed receipts"
@@ -8,7 +8,7 @@ license = "Apache-2.0"
 authors = ["Josh Stevenson <j.stevenson.cs@gmail.com>"]
 readme = "README.md"
 repository = "https://github.com/RecursiveIntell/Libraries"
-homepage = "https://github.com/RecursiveIntell/semantic-memory"
+homepage = "https://github.com/RecursiveIntell/Libraries"
 documentation = "https://docs.rs/semantic-memory"
 keywords = ['search', 'semantic', 'sqlite', 'vector', 'usearch']
 categories = ["database", "text-processing", "data-structures"]

@@ -22,7 +22,7 @@ chrono = { workspace = true, features = ["serde"] }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 llm-tool-runtime = { version = "0.1.0", path = "../llm-tool-runtime", optional = true }
-semantic-memory = { version = "0.5.15", path = "../semantic-memory", default-features = false, features = ["brute-force"], optional = true }
+semantic-memory = { version = "0.7.0", path = "../semantic-memory", default-features = false, features = ["brute-force"], optional = true }
 anyhow = "1"
 uuid = { workspace = true, features = ["v4"] }
 blake3 = "1.8.3"
