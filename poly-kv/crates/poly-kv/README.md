@@ -2,16 +2,27 @@
 
 Shared KV-cache pool primitives with typed shapes, per-reader access, explicit exact fallback, quality checks, and receipts.
 
+## Install from crates.io
+
+This crate is published as a prerelease:
+
+```toml
+[dependencies]
+poly-kv = "=0.2.0-alpha.1"
+```
+
+The default feature is `serde`. Enable `fibquant-adapter` explicitly for the FibQuant value codec; published packages resolve `fib-quant = "=0.2.0-alpha.1"` from crates.io. `turbo-quant-adapter` currently exposes an unsupported stub, not a working TurboQuant value codec. Features named `turbo` and `fib` are not defined by this manifest.
+
 ## Use the checked-out source
 
-This crate lives in the [poly-kv workspace](../../README.md), within RecursiveIntell Libraries. From a separate Rust project's manifest, use the actual path to this checkout:
+This crate lives in the [poly-kv workspace](../../README.md), within RecursiveIntell Libraries. From a separate Rust project's manifest, use the actual path to this checkout when developing against local source:
 
 ```toml
 [dependencies]
 poly-kv = { path = "/path/to/Libraries/poly-kv/crates/poly-kv" }
 ```
 
-The default feature is `serde`. Enable `fibquant-adapter` explicitly for the FibQuant value codec; it depends on the sibling `Libraries/fib-quant` source. `turbo-quant-adapter` currently exposes an unsupported stub, not a working TurboQuant value codec. Features named `turbo` and `fib` are not defined by this manifest.
+When using `fibquant-adapter` from a source checkout, the optional dependency resolves the sibling `Libraries/fib-quant` source.
 
 ## Build a reference pool
 
@@ -72,4 +83,4 @@ The [tests](tests/) cover shape rejection, synthetic roundtrips, codec profiles,
 
 ## Licensing
 
-The [package manifest](Cargo.toml) declares `MIT OR Apache-2.0`. Consult the applicable license notices before redistribution.
+The [package manifest](Cargo.toml) declares `MIT OR Apache-2.0`. See `LICENSE-MIT` and `LICENSE-APACHE` in this package.
