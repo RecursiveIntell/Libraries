@@ -141,12 +141,21 @@ pub(crate) fn repo_search(sandbox_root: &Path, input: &Value) -> anyhow::Result<
         .min(200) as usize;
     let resolved = resolve_existing_sandboxed_path(sandbox_root, relative)?;
     let mut matches = Vec::new();
-    collect_search_matches(sandbox_root, &resolved, query, max_matches, &mut matches)?;
+    let mut coverage = RepoSearchCoverage::default();
+    collect_search_matches(
+        sandbox_root,
+        &resolved,
+        query,
+        max_matches,
+        &mut matches,
+        &mut coverage,
+    )?;
     Ok(serde_json::json!({
         "tool_id": "aidens:repo-search:1",
         "query": query,
         "path": display_sandbox_path(sandbox_root, &resolved),
         "matches": matches,
+        "coverage": coverage,
     }))
 }
 
@@ -807,14 +816,73 @@ pub(crate) fn display_sandbox_path(sandbox_root: &Path, path: &Path) -> String {
         .unwrap_or_else(|_| display_redacted_path(path))
 }
 
-pub(crate) fn collect_search_matches(
+/// Coverage over visited files within the permitted search scope.
+/// Counts are lower bounds when the match limit stops traversal.
+#[derive(serde::Serialize)]
+struct RepoSearchCoverage {
+    scope: &'static str,
+    complete: bool,
+    non_utf8_files: u64,
+    unreadable_files: u64,
+    oversized_files: u64,
+    limit_reached: bool,
+}
+
+impl Default for RepoSearchCoverage {
+    fn default() -> Self {
+        Self {
+            scope: "permitted_non_symlink_paths",
+            complete: true,
+            non_utf8_files: 0,
+            unreadable_files: 0,
+            oversized_files: 0,
+            limit_reached: false,
+        }
+    }
+}
+
+impl RepoSearchCoverage {
+    fn record_read_error(&mut self, kind: std::io::ErrorKind) {
+        if kind == std::io::ErrorKind::InvalidData {
+            self.non_utf8_files = self.non_utf8_files.saturating_add(1);
+        } else {
+            self.unreadable_files = self.unreadable_files.saturating_add(1);
+        }
+        self.complete = false;
+    }
+}
+
+#[cfg(test)]
+mod search_coverage_tests {
+    use super::RepoSearchCoverage;
+
+    #[test]
+    fn read_errors_are_classified_without_filesystem_privileges() {
+        let mut coverage = RepoSearchCoverage::default();
+        coverage.record_read_error(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(coverage.unreadable_files, 1);
+        assert_eq!(coverage.non_utf8_files, 0);
+        assert!(!coverage.complete);
+        coverage.record_read_error(std::io::ErrorKind::InvalidData);
+        assert_eq!(coverage.non_utf8_files, 1);
+        assert_eq!(coverage.unreadable_files, 1);
+    }
+}
+
+fn collect_search_matches(
     sandbox_root: &Path,
     current: &Path,
     query: &str,
     max_matches: usize,
     matches: &mut Vec<Value>,
+    coverage: &mut RepoSearchCoverage,
 ) -> anyhow::Result<()> {
-    if matches.len() >= max_matches || path_is_denied_by_prefix(sandbox_root, current) {
+    if matches.len() >= max_matches {
+        coverage.complete = false;
+        coverage.limit_reached = true;
+        return Ok(());
+    }
+    if path_is_denied_by_prefix(sandbox_root, current) {
         return Ok(());
     }
     let metadata = std::fs::symlink_metadata(current)?;
@@ -829,14 +897,25 @@ pub(crate) fn collect_search_matches(
             if path_has_denied_component(Path::new(&display)) {
                 continue;
             }
-            collect_search_matches(sandbox_root, &path, query, max_matches, matches)?;
+            collect_search_matches(sandbox_root, &path, query, max_matches, matches, coverage)?;
             if matches.len() >= max_matches {
+                coverage.complete = false;
+                coverage.limit_reached = true;
                 break;
             }
         }
-    } else if metadata.is_file() && metadata.len() <= 1_048_576 {
-        let Ok(content) = std::fs::read_to_string(current) else {
+    } else if metadata.is_file() {
+        if metadata.len() > 1_048_576 {
+            coverage.oversized_files = coverage.oversized_files.saturating_add(1);
+            coverage.complete = false;
             return Ok(());
+        }
+        let content = match std::fs::read_to_string(current) {
+            Ok(content) => content,
+            Err(error) => {
+                coverage.record_read_error(error.kind());
+                return Ok(());
+            }
         };
         for (line_index, line) in content.lines().enumerate() {
             if line.contains(query) {
@@ -846,6 +925,8 @@ pub(crate) fn collect_search_matches(
                     "text": line,
                 }));
                 if matches.len() >= max_matches {
+                    coverage.complete = false;
+                    coverage.limit_reached = true;
                     break;
                 }
             }

@@ -186,7 +186,7 @@ pub fn repo_search_descriptor() -> ToolDescriptorV1 {
         namespace: "aidens".into(),
         name: "repo-search".into(),
         version: "1".into(),
-        description: "Search UTF-8 files inside the sandbox for a literal string.".into(),
+        description: "Search UTF-8 files inside the sandbox for a literal string. Coverage reports encountered omissions and match-limit stops; absent coverage means unknown. Symlinks and policy-denied paths are excluded from scope.".into(),
         risk_class: CanonicalToolSideEffectClass::ReadOnly,
         read_only: true,
         hidden: false,
@@ -209,7 +209,20 @@ pub fn repo_search_descriptor() -> ToolDescriptorV1 {
                     "tool_id": { "type": "string" },
                     "query": { "type": "string" },
                     "path": { "type": "string" },
-                    "matches": { "type": "array" }
+                    "matches": { "type": "array" },
+                    "coverage": {
+                        "type": "object",
+                        "description": "Counts describe visited files only and are lower bounds if the match limit is reached. Policy-denied paths and symlinks are outside scope.",
+                        "required": ["scope", "complete", "non_utf8_files", "unreadable_files", "oversized_files", "limit_reached"],
+                        "properties": {
+                            "scope": { "const": "permitted_non_symlink_paths", "description": "The search policy excludes denied paths and symbolic links." },
+                            "complete": { "type": "boolean" },
+                            "non_utf8_files": { "type": "integer", "minimum": 0 },
+                            "unreadable_files": { "type": "integer", "minimum": 0 },
+                            "oversized_files": { "type": "integer", "minimum": 0 },
+                            "limit_reached": { "type": "boolean", "description": "The match cap was reached and traversal stopped; does not prove additional matches exist." }
+                        }
+                    }
                 }
             }),
             parser_fallback_hint:
