@@ -72,11 +72,20 @@ pub struct CodecDecision {
     /// True if exact fallback was triggered (compressed to raw)
     pub exact_fallback: bool,
 
-    /// Allowed degradation budget for this decision
+    /// Routing allowance or selected profile threshold; not measured degradation.
     pub degradation_budget: f64,
 
     /// Receipt containing detailed tracking information
     pub receipt: CodecReceipt,
+}
+
+/// Reason for a direct, pre-compression policy selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectSelectionReason {
+    /// The selected profile's heuristic threshold exceeds the policy limit.
+    /// This is not an observation of actual degradation.
+    PolicyDegradationLimit,
 }
 
 /// Receipt variants for codec decisions.
@@ -95,6 +104,9 @@ pub enum CodecReceipt {
         timestamp: DateTime<Utc>,
         /// Profile selected
         profile: CodecProfile,
+        /// Optional reason for a pre-compression policy selection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_reason: Option<DirectSelectionReason>,
     },
 }
 
@@ -108,8 +120,25 @@ impl CodecDecision {
             receipt: CodecReceipt::Direct {
                 timestamp: Utc::now(),
                 profile: codec,
+                selection_reason: None,
             },
         }
+    }
+
+    /// Create a direct decision with an explicit pre-compression reason.
+    pub fn direct_with_reason(
+        codec: CodecProfile,
+        degradation_budget: f64,
+        reason: DirectSelectionReason,
+    ) -> Self {
+        let mut decision = Self::direct(codec, degradation_budget);
+        if let CodecReceipt::Direct {
+            selection_reason, ..
+        } = &mut decision.receipt
+        {
+            *selection_reason = Some(reason);
+        }
+        decision
     }
 
     /// Create a codec decision with exact fallback.
@@ -174,6 +203,42 @@ mod tests {
         assert_eq!(decision.codec, CodecProfile::Q8);
         assert!(!decision.exact_fallback);
         assert!(!decision.had_fallback());
+    }
+
+    #[test]
+    fn direct_receipt_legacy_and_reasoned_roundtrip() {
+        let legacy = serde_json::json!({"timestamp": "2026-01-01T00:00:00Z", "profile": "raw"});
+        let parsed: CodecReceipt = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+
+        let reasoned = CodecDecision::direct_with_reason(
+            CodecProfile::Raw,
+            0.0,
+            DirectSelectionReason::PolicyDegradationLimit,
+        );
+        let serialized = serde_json::to_value(&reasoned.receipt).unwrap();
+        let decoded: CodecReceipt = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), serialized);
+    }
+
+    #[test]
+    fn legacy_direct_reader_does_not_preserve_new_reason() {
+        // Models the old Direct wire shape: older serde readers ignore unknown
+        // fields. This is a compatibility limit, not a durable reason channel.
+        #[derive(Serialize, Deserialize)]
+        struct LegacyDirect {
+            timestamp: DateTime<Utc>,
+            profile: CodecProfile,
+        }
+        let receipt = CodecDecision::direct_with_reason(
+            CodecProfile::Raw,
+            0.0,
+            DirectSelectionReason::PolicyDegradationLimit,
+        );
+        let new_wire = serde_json::to_value(receipt.receipt).unwrap();
+        let old_reader: LegacyDirect = serde_json::from_value(new_wire).unwrap();
+        let projected = serde_json::to_value(old_reader).unwrap();
+        assert!(projected.get("selection_reason").is_none());
     }
 
     #[test]

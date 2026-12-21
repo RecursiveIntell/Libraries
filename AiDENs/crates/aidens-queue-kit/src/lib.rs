@@ -54,6 +54,14 @@ pub enum QueueError {
     WriterOwnerMismatch { expected: String, actual: String },
     #[error("queue opened read-only")]
     ReadOnly,
+    #[error("queue namespace mismatch: expected {expected}, got {actual}")]
+    NamespaceMismatch { expected: String, actual: String },
+    #[error("job is not a fresh queued job: {0}")]
+    InvalidEnqueueState(String),
+    #[error("job identity already belongs to another idempotency key: {0}")]
+    JobIdentityConflict(String),
+    #[error("queue record sequence mismatch: expected {expected}, got {actual}")]
+    SequenceMismatch { expected: u64, actual: u64 },
     #[error("job not found: {0}")]
     JobNotFound(String),
     #[error("job is terminal and cannot transition: {0}")]
@@ -228,9 +236,28 @@ impl DurableQueueLogV1 {
 
     pub fn enqueue_job(&self, job: JobV1) -> Result<QueueEnqueueOutcomeV1, QueueError> {
         self.ensure_writer()?;
+        ensure_namespace(&self.namespace.namespace_id, &job.namespace_id)?;
+        // Lifecycle transitions belong to the queue, not a caller-provided job.
+        if job.state != JobStateV1::Queued
+            || job.lease_id.is_some()
+            || job.attempt_count != 0
+            || job.cancelled_at.is_some()
+        {
+            return Err(QueueError::InvalidEnqueueState(
+                job.job_id.as_str().to_string(),
+            ));
+        }
         let _lock = acquire_exclusive_lock(&self.log_path)?;
         let records = self.read_records()?;
         let snapshot = self.snapshot_from_records(&records);
+        if snapshot
+            .job(&job.job_id)
+            .is_some_and(|existing| existing.idempotency_key != job.idempotency_key)
+        {
+            return Err(QueueError::JobIdentityConflict(
+                job.job_id.as_str().to_string(),
+            ));
+        }
         if snapshot.safe_mode_enabled && job.risk != CanonicalToolSideEffectClass::ReadOnly {
             let safe = SafeModeReportV1::new(
                 self.namespace.namespace_id.clone(),
@@ -1068,17 +1095,41 @@ impl DurableQueueLogV1 {
             if line.trim().is_empty() {
                 continue;
             }
-            records.push(
-                serde_json::from_str::<QueueLogEntryV1>(&line).map_err(|source| {
-                    QueueError::Json {
-                        path: self.log_path.clone(),
-                        source,
-                    }
-                })?,
-            );
+            let record = serde_json::from_str::<QueueLogEntryV1>(&line).map_err(|source| {
+                QueueError::Json {
+                    path: self.log_path.clone(),
+                    source,
+                }
+            })?;
+            let expected = records.len() as u64 + 1;
+            if record.sequence != expected {
+                return Err(QueueError::SequenceMismatch {
+                    expected,
+                    actual: record.sequence,
+                });
+            }
+            // Multiple namespaces can share a log, but a record cannot claim
+            // one namespace while carrying another namespace's job or lease.
+            if let Some(job) = &record.job {
+                ensure_namespace(&record.namespace_id, &job.namespace_id)?;
+            }
+            if let Some(lease) = &record.lease {
+                ensure_namespace(&record.namespace_id, &lease.namespace_id)?;
+            }
+            records.push(record);
         }
         Ok(records)
     }
+}
+
+fn ensure_namespace(expected: &ArtifactId, actual: &ArtifactId) -> Result<(), QueueError> {
+    if expected != actual {
+        return Err(QueueError::NamespaceMismatch {
+            expected: expected.as_str().to_string(),
+            actual: actual.as_str().to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn ensure_file(path: &Path) -> Result<(), QueueError> {
@@ -1228,6 +1279,97 @@ mod tests {
         assert!(matches!(reader.ensure_writer(), Err(QueueError::ReadOnly)));
         assert_eq!(std::fs::read(log).unwrap(), before);
         drop(writer);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enqueue_refuses_foreign_namespace_and_caller_supplied_lifecycle() {
+        let root = temp_root("enqueue-boundary");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        let foreign = DaemonNamespaceV1::new("foreign", root.display().to_string(), "daemon-b");
+        let foreign_job = JobV1::new(
+            foreign.namespace_id,
+            "foreign-job",
+            "wake",
+            serde_json::json!({"task": "test"}),
+            CanonicalToolSideEffectClass::ReadOnly,
+            None,
+            None,
+        );
+        assert!(matches!(
+            queue.enqueue_job(foreign_job),
+            Err(QueueError::NamespaceMismatch { .. })
+        ));
+        let fresh_job = JobV1::new(
+            ns.namespace_id,
+            "local-job",
+            "wake",
+            serde_json::json!({"task": "test"}),
+            CanonicalToolSideEffectClass::ReadOnly,
+            None,
+            None,
+        );
+        let mut forged = fresh_job.clone();
+        forged.attempt_count = 1;
+        assert!(matches!(
+            queue.enqueue_job(forged),
+            Err(QueueError::InvalidEnqueueState(_))
+        ));
+        let forged = fresh_job
+            .clone()
+            .with_state(JobStateV1::Running, None, "forged");
+        assert!(matches!(
+            queue.enqueue_job(forged),
+            Err(QueueError::InvalidEnqueueState(_))
+        ));
+        assert_eq!(queue.snapshot().unwrap().records_seen, 0);
+        assert!(queue.enqueue_job(fresh_job.clone()).unwrap().enqueued);
+        let mut forged = fresh_job;
+        forged.idempotency_key = "another-key".to_string();
+        assert!(matches!(
+            queue.enqueue_job(forged),
+            Err(QueueError::JobIdentityConflict(_))
+        ));
+        assert_eq!(queue.snapshot().unwrap().records_seen, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replay_refuses_namespace_mismatch_or_noncontiguous_sequence() {
+        let root = temp_root("replay-boundary");
+        let ns = namespace(&root);
+        let queue = DurableQueueLogV1::open(&root, ns.clone(), "daemon-a").unwrap();
+        let fresh_job = JobV1::new(
+            ns.namespace_id,
+            "local-job",
+            "wake",
+            serde_json::json!({"task": "test"}),
+            CanonicalToolSideEffectClass::ReadOnly,
+            None,
+            None,
+        );
+        assert!(queue.enqueue_job(fresh_job).unwrap().enqueued);
+        let mut record = queue.read_records().unwrap().remove(0);
+        record.sequence = 2;
+        let serialized = serde_json::to_string(&record).unwrap();
+        std::fs::write(&queue.log_path, format!("{serialized}\n")).unwrap();
+        assert!(matches!(
+            queue.snapshot(),
+            Err(QueueError::SequenceMismatch {
+                expected: 1,
+                actual: 2
+            })
+        ));
+        record.sequence = 1;
+        let foreign = DaemonNamespaceV1::new("foreign", root.display().to_string(), "daemon-b");
+        record.job.as_mut().unwrap().namespace_id = foreign.namespace_id;
+        let serialized = serde_json::to_string(&record).unwrap();
+        std::fs::write(&queue.log_path, format!("{serialized}\n")).unwrap();
+        assert!(matches!(
+            queue.snapshot(),
+            Err(QueueError::NamespaceMismatch { .. })
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

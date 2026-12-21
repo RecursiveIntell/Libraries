@@ -89,7 +89,8 @@ impl Default for GovernanceRequest {
 /// Governance policy for codec selection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GovernancePolicy {
-    /// Maximum degradation allowed (0.0 to 1.0)
+    /// Maximum permitted profile heuristic threshold (0.0 to 1.0).
+    /// This limit is not a guarantee of measured degradation.
     max_degradation: f64,
 
     /// Size threshold for small content bypass (bytes)
@@ -160,6 +161,12 @@ impl GovernancePolicy {
     /// compares false against every threshold, so without this check it would
     /// silently select a lossy codec instead of being refused (M-05).
     pub fn evaluate(&self, request: GovernanceRequest) -> Result<CodecDecision, GovernorError> {
+        if !self.max_degradation.is_finite() || !(0.0..=1.0).contains(&self.max_degradation) {
+            return Err(GovernorError::InvalidRequest(format!(
+                "max_degradation must be finite and within [0, 1], got {}",
+                self.max_degradation
+            )));
+        }
         if !request.accuracy_requirement.is_finite()
             || !(0.0..=1.0).contains(&request.accuracy_requirement)
         {
@@ -190,6 +197,16 @@ impl GovernancePolicy {
         let codec = self.select_codec(&request)?;
         let degradation = codec.default_degradation_threshold();
 
+        // The profile threshold is a routing heuristic, not a measured quality
+        // guarantee. If it exceeds the policy limit, select Raw before any
+        // compression has occurred; no compressed artifact exists to receipt.
+        if degradation > self.max_degradation {
+            return Ok(CodecDecision::direct_with_reason(
+                CodecProfile::Raw,
+                0.0,
+                crate::decision::DirectSelectionReason::PolicyDegradationLimit,
+            ));
+        }
         Ok(CodecDecision::direct(codec, degradation))
     }
 
@@ -314,6 +331,64 @@ mod tests {
             };
             assert!(policy.evaluate(request).is_ok(), "{ok} is a valid boundary");
         }
+    }
+
+    #[test]
+    fn codec_selection_respects_zero_degradation_policy() {
+        let policy = GovernancePolicy::new(0.0, 0, 0.99);
+        let request = GovernanceRequest {
+            content_type: ContentType::Text,
+            size_bytes: 10_000,
+            accuracy_requirement: 0.8,
+            ..GovernanceRequest::default()
+        };
+        let decision = policy.evaluate(request).unwrap();
+        assert_eq!(decision.codec, CodecProfile::Raw);
+        assert_eq!(decision.degradation_budget, 0.0);
+    }
+
+    #[test]
+    fn invalid_policy_degradation_is_rejected_before_bypass() {
+        for bad in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            let policy = GovernancePolicy::new(bad, 256, 0.99);
+            assert!(matches!(
+                policy.evaluate(GovernanceRequest::default()),
+                Err(GovernorError::InvalidRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn profile_threshold_equal_to_policy_limit_is_allowed() {
+        let policy = GovernancePolicy::new(0.05, 0, 0.99);
+        let request = GovernanceRequest {
+            content_type: ContentType::Text,
+            size_bytes: 10_000,
+            accuracy_requirement: 0.8,
+            ..GovernanceRequest::default()
+        };
+        let decision = policy.evaluate(request).unwrap();
+        assert_eq!(decision.codec, CodecProfile::Q8);
+        assert_eq!(decision.degradation_budget, 0.05);
+        let receipt = serde_json::to_value(&decision.receipt).unwrap();
+        assert!(receipt.get("selection_reason").is_none());
+    }
+
+    #[test]
+    fn policy_limit_raw_decision_records_reason_without_artifact_fallback() {
+        let policy = GovernancePolicy::new(0.0, 0, 0.99);
+        let request = GovernanceRequest {
+            content_type: ContentType::Text,
+            size_bytes: 10_000,
+            accuracy_requirement: 0.8,
+            ..GovernanceRequest::default()
+        };
+        let decision = policy.evaluate(request).unwrap();
+        assert_eq!(decision.codec, CodecProfile::Raw);
+        assert!(!decision.exact_fallback);
+        let receipt = serde_json::to_value(&decision.receipt).unwrap();
+        assert_eq!(receipt["selection_reason"], "policy_degradation_limit");
+        assert!(receipt.get("compressed_digest").is_none());
     }
 
     #[test]
