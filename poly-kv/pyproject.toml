@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "poly-kv"
 version = "0.1.0a1"
 description = "Optional Python sidecar for poly-kv bulk receipt experiments."
-requires-python = ">=3.9"
+requires-python = ">=3.14"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 classifiers = [
