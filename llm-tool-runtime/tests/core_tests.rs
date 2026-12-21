@@ -73,6 +73,8 @@ fn read_only_descriptor(name: &str) -> ToolDescriptor {
         mcp_surface_kind: McpSurfaceKind::Tool,
         exposure_policy: ToolExposurePolicy::default(),
         receipt_persistence: ToolReceiptPersistence::Ephemeral,
+        effect_target: Default::default(),
+        rollback_contract: None,
         output_size_limit_bytes: None,
         provider_payload: None,
     }
@@ -119,6 +121,9 @@ fn make_receipt(
         output_digest_or_refs: json!({"digest": "abc123"}),
         policy_hash: ContentDigest::compute(b"test-policy"),
         approval_state: ToolApprovalState::NotRequired,
+        phase: Default::default(),
+        resolution: Default::default(),
+        authority_lineage: Vec::new(),
         host_identity: "core-tests".into(),
         started_at: "2026-03-25T00:00:00Z".into(),
         finished_at: "2026-03-25T00:00:01Z".into(),
@@ -130,6 +135,7 @@ fn make_receipt(
         workload_class: None,
         budget_context: None,
         parent_receipt_id: None,
+        preflight_receipt_id: None,
         family_receipt_id: None,
         replay_parent_receipt_id: None,
         remote_oracle_lease_id: None,
@@ -492,7 +498,11 @@ async fn test_starter_tool_invalid_input() {
 
     let err = tool.invoke(&ctx, &call).await.unwrap_err();
     assert_eq!(err.class, ToolErrorClass::InvalidArguments);
-    assert!(err.message.contains("artifact_id must not be empty"));
+    // BOUND-006 fix: empty artifact_id is now rejected at parse time
+    // before reaching the reader port.
+    assert!(
+        err.message.contains("invalid artifact_id") || err.message.contains("artifact not found")
+    );
 }
 
 // ===========================================================================

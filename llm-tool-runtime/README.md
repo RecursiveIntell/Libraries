@@ -12,7 +12,7 @@ This crate exposes the typed API and validation/dispatch behavior present in its
 
 ```toml
 [dependencies]
-llm-tool-runtime = "0.1.0"
+llm-tool-runtime = "0.1.2"
 ```
 
 Rust 1.75+ and the 2021 edition are declared by the manifest where applicable. Use the workspace manifest when consuming this crate by path.
@@ -71,7 +71,7 @@ Additional source references: `tests/core_tests.rs; tests/dispatch_tests.rs`. Ex
 
 ## Status and roadmap
 
-The manifest version is `0.1.0`. This documentation describes the current source surface, not a promise of release readiness. Future work should follow the crate's existing tests, schema fixtures, and workspace integration requirements; no unsupported roadmap items are asserted here.
+The manifest version is `0.1.2`. This documentation describes the current source surface, not a promise of release readiness. Future work should follow the crate's existing tests, schema fixtures, and workspace integration requirements; no unsupported roadmap items are asserted here.
 
 ## License
 

@@ -39,7 +39,7 @@ To use the source documented here, point a separate Cargo project at the Librari
 quant-eval = { path = "/path/to/Libraries/quant-eval" }
 ```
 
-The current source crate version is `0.1.0`; a local manifest version does not establish registry release availability.
+The current source crate version is `0.1.2`; a local manifest version does not establish registry release availability.
 
 For a source checkout, build from the Libraries repository root:
 
@@ -170,7 +170,7 @@ Do not treat a synthetic result as a proxy for a real corpus, and do not publish
 
 ### Current status
 
-Version `0.1.0` is a local Rust library benchmark suite with public benchmark, profile, fingerprint, error, and receipt types. The source currently contains synthetic vector generation, simulated compression/search paths, admissibility test scaffolding, JSON receipt round-tripping, and receipt comparison.
+Version `0.1.2` is a local Rust library benchmark suite with public benchmark, profile, fingerprint, error, and receipt types. The source currently contains synthetic vector generation, simulated compression/search paths, admissibility test scaffolding, JSON receipt round-tripping, and receipt comparison.
 
 ### Roadmap
 
