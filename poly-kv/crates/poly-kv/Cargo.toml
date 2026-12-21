@@ -6,6 +6,8 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.75"
 description = "Shared compressed KV-cache pool infrastructure for Rust experiments."
+readme = "README.md"
+documentation = "https://docs.rs/poly-kv"
 
 [dependencies]
 quant-codec-core = { version = "=0.2.0-alpha.1", path = "../quant-codec-core", features = ["serde"] }

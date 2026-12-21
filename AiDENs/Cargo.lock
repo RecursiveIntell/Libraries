@@ -619,7 +619,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "attestation-exchange"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "boundary-compiler"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ryu-js",
@@ -2644,7 +2644,7 @@ checksum = "d68f2ec51b097e4c1a75b681a8bec621909b5e91f15bb7b840c4f2f7b01148b2"
 
 [[package]]
 name = "semantic-memory"
-version = "0.5.15"
+version = "0.7.0"
 dependencies = [
  "bitemporal-runtime",
  "blake3",

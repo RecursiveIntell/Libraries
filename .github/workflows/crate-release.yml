@@ -15,6 +15,11 @@ on:
           - aidens-profile-desktop@0.2.0
           - aidens-profile-memory@0.2.0
           - aidens-profile-research@0.2.0
+          - boundary-compiler@0.2.0
+          - quant-codec-core@0.2.0-alpha.1
+          - fib-quant@0.2.0-alpha.1
+          - poly-kv@0.2.0-alpha.1
+          - semantic-memory@0.7.0
   push:
     branches: [release/claim-ledger-v0.3.0]
 permissions:
@@ -58,11 +63,27 @@ jobs:
                 -p aidens-profile-daemon -p aidens-profile-desktop \
                 -p aidens-profile-memory -p aidens-profile-research
               ;;
+            boundary-compiler@0.2.0)
+              cargo test --locked -p boundary-compiler
+              ;;
+            quant-codec-core@0.2.0-alpha.1)
+              cargo test --locked --manifest-path poly-kv/Cargo.toml -p quant-codec-core --all-features
+              ;;
+            fib-quant@0.2.0-alpha.1)
+              cargo test --locked -p fib-quant --all-features
+              ;;
+            poly-kv@0.2.0-alpha.1)
+              cargo test --locked --manifest-path poly-kv/Cargo.toml -p poly-kv --all-features
+              ;;
+            semantic-memory@0.7.0)
+              cargo test --locked -p semantic-memory --no-default-features --features brute-force --lib
+              ;;
             *) exit 2 ;;
           esac
           manifest=""
           case "$REQUESTED" in
             aidens-profile-*) manifest="AiDENs/Cargo.toml" ;;
+            quant-codec-core@*|poly-kv@*) manifest="poly-kv/Cargo.toml" ;;
           esac
           if [[ -n "$manifest" ]]; then
             cargo publish --dry-run --locked --manifest-path "$manifest" -p "$REQUESTED"

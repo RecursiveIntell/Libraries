@@ -1,6 +1,6 @@
 [package]
 name = "semantic-memory"
-version = "0.5.15"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Local-first hybrid semantic search (SQLite + FTS5 + usearch 2.25) with bitemporal truth and typed receipts"
@@ -8,7 +8,7 @@ license = "Apache-2.0"
 authors = ["Josh Stevenson <j.stevenson.cs@gmail.com>"]
 readme = "README.md"
 repository = "https://github.com/RecursiveIntell/Libraries"
-homepage = "https://github.com/RecursiveIntell/semantic-memory"
+homepage = "https://github.com/RecursiveIntell/Libraries"
 documentation = "https://docs.rs/semantic-memory"
 keywords = ['search', 'semantic', 'sqlite', 'vector', 'usearch']
 categories = ["database", "text-processing", "data-structures"]
@@ -119,7 +119,7 @@ chrono = { workspace = true, features = ["serde"] }
 stack-ids = { version = "0.1.3", path = "../stack-ids" }
 forge-memory-bridge = { version = "0.1.1", path = "../forge-memory-bridge" }
 schemars = { workspace = true }
-boundary-compiler = { version = "0.1.0", path = "../boundary-compiler" }
+boundary-compiler = { version = "0.2.0", path = "../boundary-compiler" }
 bitemporal-runtime = { version = "0.1.0", path = "../bitemporal-runtime" }
 
 # Vector search backends may be compiled together intentionally. Runtime dispatch has explicit,
