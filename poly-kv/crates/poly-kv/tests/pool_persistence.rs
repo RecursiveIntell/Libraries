@@ -219,6 +219,56 @@ fn gc_preserves_referenced() {
 }
 
 #[test]
+fn gc_refuses_missing_or_invalid_retained_index_without_deleting_blocks() {
+    let dir = temp_dir();
+    let (pool, _) = build_pool();
+    let store = KvPoolStore::open(&dir).unwrap();
+    store.persist(&pool).unwrap();
+    let digest = pool.manifest().manifest_digest;
+    let keep = HashSet::from([digest]);
+    let index = dir.join("manifests").join(format!("{digest}.blocks.json"));
+    let original = fs::read(&index).unwrap();
+    let count = fs::read_dir(dir.join("blocks")).unwrap().count();
+    assert!(count > 0);
+
+    fs::remove_file(&index).unwrap();
+    assert!(store.gc_unreferenced(&keep).is_err());
+    assert_eq!(fs::read_dir(dir.join("blocks")).unwrap().count(), count);
+
+    let mut names: Vec<String> = serde_json::from_slice(&original).unwrap();
+    names[0] = "../outside".to_string();
+    fs::write(&index, serde_json::to_vec(&names).unwrap()).unwrap();
+    assert!(store.gc_unreferenced(&keep).is_err());
+    assert_eq!(fs::read_dir(dir.join("blocks")).unwrap().count(), count);
+    let error = store.load(&digest).unwrap_err();
+    assert!(error.to_string().contains("invalid block index digest"));
+
+    let mut names: Vec<String> = serde_json::from_slice(&original).unwrap();
+    names.pop();
+    fs::write(&index, serde_json::to_vec(&names).unwrap()).unwrap();
+    assert!(store.gc_unreferenced(&keep).is_err());
+    assert_eq!(fs::read_dir(dir.join("blocks")).unwrap().count(), count);
+
+    fs::write(index, original).unwrap();
+    assert_eq!(store.gc_unreferenced(&keep).unwrap(), 0);
+    store.load(&digest).unwrap();
+}
+
+#[test]
+fn gc_refuses_unknown_retained_manifest_without_deleting_blocks() {
+    let dir = temp_dir();
+    let (pool, _) = build_pool();
+    let store = KvPoolStore::open(&dir).unwrap();
+    store.persist(&pool).unwrap();
+    let keep = HashSet::from([quant_codec_core::ArtifactDigest::from_canonical_bytes(
+        b"not a persisted pool",
+    )]);
+    let count = fs::read_dir(dir.join("blocks")).unwrap().count();
+    assert!(store.gc_unreferenced(&keep).is_err());
+    assert_eq!(fs::read_dir(dir.join("blocks")).unwrap().count(), count);
+}
+
+#[test]
 fn swapped_block_key_map_is_rejected() {
     let dir = temp_dir();
     let (pool, _) = build_pool();
