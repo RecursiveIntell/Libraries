@@ -12,7 +12,10 @@ pub struct SearchEvidenceBundle {
     pub id: String,
     /// Supporting search results, ordered by relevance.
     pub items: Vec<EvidenceItem>,
-    /// Overall confidence across all items (0.0 to 1.0).
+    /// Mean of the item relevance scores, clamped to [0.0, 1.0].
+    ///
+    /// This is a relevance-score summary, not a calibrated probability of
+    /// correctness. Non-finite input scores yield 0.0 (no reliable signal).
     pub aggregate_confidence: f32,
 }
 
@@ -73,7 +76,16 @@ pub fn bundle_from_results(results: &[SearchResult]) -> SearchEvidenceBundle {
         0.0
     } else {
         let sum: f64 = items.iter().map(|i| i.score).sum();
-        (sum / items.len() as f64).min(1.0) as f32
+        let mean = sum / items.len() as f64;
+        // Clamp to [0,1] and guard non-finite values. NaN.min(1.0) == 1.0 in
+        // Rust, so an unclamped NaN mean would report maximum confidence, and
+        // a negative mean would propagate below zero. Treat non-finite as 0.0
+        // (no reliable signal) and clamp the finite mean into [0,1].
+        if mean.is_finite() {
+            mean.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
     };
 
     SearchEvidenceBundle {
@@ -125,5 +137,37 @@ mod tests {
         assert_eq!(bundle.items.len(), 2);
         assert_eq!(bundle.items[0].content, "first");
         assert_eq!(bundle.items[1].content, "second");
+    }
+
+    fn result_with_score(score: f64) -> SearchResult {
+        SearchResult {
+            content: "x".into(),
+            source: SearchSource::Fact {
+                fact_id: "f".into(),
+                namespace: "test".into(),
+            },
+            score,
+            bm25_rank: None,
+            vector_rank: None,
+            cosine_similarity: None,
+        }
+    }
+
+    #[test]
+    fn aggregate_nan_score_yields_zero_not_max_confidence() {
+        // Regression: NaN.min(1.0) == 1.0 in Rust, so the old unclamped mean
+        // reported MAXIMUM confidence (1.0) for a NaN score. A non-finite score
+        // carries no reliable signal, so the aggregate must be 0.0, not 1.0.
+        let bundle = bundle_from_results(&[result_with_score(f64::NAN)]);
+        assert_eq!(bundle.aggregate_confidence, 0.0);
+        // Also: infinite scores must not produce a finite-looking high value.
+        let bundle_inf = bundle_from_results(&[result_with_score(f64::INFINITY)]);
+        assert_eq!(bundle_inf.aggregate_confidence, 0.0);
+    }
+
+    #[test]
+    fn aggregate_never_goes_negative() {
+        let bundle = bundle_from_results(&[result_with_score(-0.5)]);
+        assert!(bundle.aggregate_confidence >= 0.0);
     }
 }

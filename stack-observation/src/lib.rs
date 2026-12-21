@@ -1,4 +1,4 @@
-//! Versioned, dependency-light observation contract for stack telemetry.
+//! Versioned observation contract for stack telemetry.
 //!
 //! This crate deliberately does not depend on SQLite, Tauri, or any upstream
 //! stack crate. Adapters translate native events into this envelope; collectors
@@ -22,7 +22,11 @@ static GLOBAL_SINK_ID: AtomicU64 = AtomicU64::new(0);
 type GlobalSinks = RwLock<Vec<(u64, Arc<dyn ObservationSink>)>>;
 static GLOBAL_SINKS: OnceLock<GlobalSinks> = OnceLock::new();
 
-/// Non-blocking sink installed by a host process that wants automatic stack coverage.
+/// Sink installed by a host process for automatic stack coverage.
+///
+/// `emit_global` invokes `submit` synchronously. Implementations should return
+/// promptly; a callback can change sink registrations without holding the
+/// registry lock during its execution.
 pub trait ObservationSink: Send + Sync {
     fn submit(&self, event: ObservationEnvelope) -> bool;
 }
@@ -73,15 +77,22 @@ pub fn clear_global_sink() {
 }
 
 /// Submit an automatically captured event. No-op until a host installs a sink.
+///
+/// Recipients are snapshotted before callbacks run. A sink removed after this
+/// snapshot may still receive this event; registration changes affect later
+/// snapshots. The return value indicates that at least one sink accepted it.
 pub fn emit_global(event: ObservationEnvelope) -> bool {
     let Some(slot) = GLOBAL_SINKS.get() else {
         return false;
     };
-    let Ok(sinks) = slot.read() else {
-        return false;
+    let sinks: Vec<Arc<dyn ObservationSink>> = {
+        let Ok(sinks) = slot.read() else {
+            return false;
+        };
+        sinks.iter().map(|(_, sink)| Arc::clone(sink)).collect()
     };
     let mut accepted = false;
-    for (_, sink) in sinks.iter() {
+    for sink in sinks {
         accepted |= sink.submit(event.clone());
     }
     accepted
@@ -648,6 +659,37 @@ mod tests {
             ObservationKind::Health,
             LifecycleStatus::Health,
             "three",
+        )));
+
+        struct Clearing;
+        impl ObservationSink for Clearing {
+            fn submit(&self, _event: ObservationEnvelope) -> bool {
+                clear_global_sink();
+                true
+            }
+        }
+        let _guard = install_global_sink(Arc::new(Clearing));
+        let follower = Arc::new(Counter(std::sync::atomic::AtomicU64::new(0)));
+        let _follower_guard =
+            install_global_sink(Arc::clone(&follower) as Arc<dyn ObservationSink>);
+        assert!(emit_global(ObservationEnvelope::metadata(
+            "producer-a",
+            "health",
+            "test",
+            4,
+            ObservationKind::Health,
+            LifecycleStatus::Health,
+            "reentrant",
+        )));
+        assert_eq!(follower.0.load(Ordering::Relaxed), 1);
+        assert!(!emit_global(ObservationEnvelope::metadata(
+            "producer-a",
+            "health",
+            "test",
+            5,
+            ObservationKind::Health,
+            LifecycleStatus::Health,
+            "after clear",
         )));
     }
 }
