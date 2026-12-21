@@ -18,7 +18,7 @@
 //! The inner product estimator operates directly on polar codes, avoiding
 //! the decode round-trip entirely.
 
-#![allow(unsafe_code)]  // Reviewed C-kernel FFI: c-kernels/*.c, called only with validated slice pointers.
+#![allow(unsafe_code)] // Reviewed C-kernel FFI: c-kernels/*.c, called only with validated slice pointers.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

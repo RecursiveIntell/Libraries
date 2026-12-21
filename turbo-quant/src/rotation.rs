@@ -9,7 +9,7 @@
 //! - [`FastHadamardRotation`]: deterministic sign rotation followed by a
 //!   normalized Hadamard transform for power-of-two dimensions.
 
-#![allow(unsafe_code)]  // Reviewed C-kernel FFI: c-kernels/*.c, called only with validated slice pointers.
+#![allow(unsafe_code)] // Reviewed C-kernel FFI: c-kernels/*.c, called only with validated slice pointers.
 
 use crate::error::{Result, TurboQuantError};
 use nalgebra::DMatrix;

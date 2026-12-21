@@ -25,7 +25,7 @@
 //!
 //! Quantized Johnson-Lindenstrauss sign-projection inner-product sketches.
 
-#![allow(unsafe_code)]  // Reviewed C-kernel FFI: c-kernels/*.c, called only with validated slice pointers.
+#![allow(unsafe_code)] // Reviewed C-kernel FFI: c-kernels/*.c, called only with validated slice pointers.
 
 use std::f32::consts::PI;
 
