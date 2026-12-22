@@ -39,6 +39,9 @@
 
 ### Changed
 
+- A summary that is over its character or token limit now drops its oldest
+  summarized items and says how many, instead of cutting the text at the end,
+  which removed the most recent ones.
 - Mixed receipt stores now discriminate on `receipt.schema`; V2 cannot be
   silently deserialized and rewritten as V1.
 - Existing V1 receipts remain unchanged and require an explicit parent locator
