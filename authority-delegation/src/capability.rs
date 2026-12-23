@@ -2,7 +2,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    require_non_empty, require_non_empty_slice, AuthorityValidationError, AuthorityValidationResult,
+    require_non_empty, require_non_empty_slice, require_subset, AuthorityValidationError,
+    AuthorityValidationResult,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -136,6 +137,23 @@ impl AuthorityLeaseV1 {
         require_non_empty_slice(&self.required_receipts, "required_receipts")?;
         Ok(())
     }
+
+    /// Checks that this lease stays inside `class`: it names that class and
+    /// grants only effect families the class governs.
+    pub fn validate_against_class(&self, class: &CapabilityClassV1) -> AuthorityValidationResult {
+        self.validate()?;
+        class.validate()?;
+        if self.capability_class_id != class.capability_class_id {
+            return Err(AuthorityValidationError::InvalidState(
+                "capability_class_id",
+            ));
+        }
+        require_subset(
+            &self.allowed_effect_families,
+            &class.governed_effect_families,
+            "allowed_effect_families",
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -178,6 +196,54 @@ impl DelegationBundleV1 {
         require_non_empty_slice(&self.delegated_rights, "delegated_rights")?;
         require_non_empty_slice(&self.replay_requirements, "replay_requirements")?;
         Ok(())
+    }
+
+    /// Checks that this bundle only narrows `lease`: it names that lease, every
+    /// delegated right is one of the lease's effect families, and every hard
+    /// ceiling of the lease is carried forward. A bundle may add ceilings, never
+    /// drop one. `validate` alone cannot see the lease and does not check this.
+    pub fn validate_against_lease(&self, lease: &AuthorityLeaseV1) -> AuthorityValidationResult {
+        self.validate()?;
+        lease.validate()?;
+        if self.authority_lease_id != lease.authority_lease_id {
+            return Err(AuthorityValidationError::InvalidState("authority_lease_id"));
+        }
+        require_subset(
+            &self.delegated_rights,
+            &lease.allowed_effect_families,
+            "delegated_rights",
+        )?;
+        require_subset(
+            &lease.hard_ceilings,
+            &self.reduced_ceilings,
+            "reduced_ceilings",
+        )
+    }
+
+    /// Checks one further delegation step: `child` may exist only when this
+    /// bundle permits it, under the same lease, with rights and ceilings that
+    /// only narrow.
+    pub fn validate_child(&self, child: &DelegationBundleV1) -> AuthorityValidationResult {
+        self.validate()?;
+        child.validate()?;
+        if !self.further_delegation_permitted {
+            return Err(AuthorityValidationError::InvalidState(
+                "further_delegation_permitted",
+            ));
+        }
+        if child.authority_lease_id != self.authority_lease_id {
+            return Err(AuthorityValidationError::InvalidState("authority_lease_id"));
+        }
+        require_subset(
+            &child.delegated_rights,
+            &self.delegated_rights,
+            "delegated_rights",
+        )?;
+        require_subset(
+            &self.reduced_ceilings,
+            &child.reduced_ceilings,
+            "reduced_ceilings",
+        )
     }
 }
 

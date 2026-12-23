@@ -95,7 +95,14 @@ impl DualControlApprovalV1 {
     pub fn validate(&self) -> AuthorityValidationResult {
         require_non_empty(&self.dual_control_approval_id, "dual_control_approval_id")?;
         require_non_empty_slice(&self.approver_refs, "approver_refs")?;
-        if self.approver_refs.len() < 2 {
+        // Two entries naming one approver are not dual control.
+        let distinct = self
+            .approver_refs
+            .iter()
+            .map(|approver| approver.trim())
+            .filter(|approver| !approver.is_empty())
+            .collect::<std::collections::BTreeSet<_>>();
+        if distinct.len() < 2 {
             return Err(AuthorityValidationError::InvalidState("approver_refs"));
         }
         require_non_empty(&self.approval_basis, "approval_basis")?;
