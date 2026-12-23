@@ -129,6 +129,7 @@ pub enum SettlementDisposition {
 pub enum DowngradeReason {
     MissingRequiredReplay,
     NonAdmittedSurface,
+    BlockingLocalDissent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -368,6 +369,34 @@ pub fn evaluate_settlement(
                 shared_view_downgrade_id: SharedViewDowngradeId::generate(),
                 reason: DowngradeReason::MissingRequiredReplay,
                 detail: "missing replay on one side forces explicit downgrade instead of silent settlement".into(),
+                preserves_local_dissent: true,
+            }),
+            local_dissent: case.local_dissent.clone(),
+            generated_at,
+        };
+    }
+
+    if case
+        .local_dissent
+        .iter()
+        .any(|dissent| dissent.blocks_shared_settlement)
+    {
+        return SettlementReceiptV1 {
+            schema_version: SETTLEMENT_RECEIPT_V1_SCHEMA.into(),
+            settlement_receipt_id: SettlementReceiptId::generate(),
+            settlement_case_id: case.settlement_case_id.clone(),
+            citation: case.citation.clone(),
+            disposition: SettlementDisposition::AdvisoryOnly,
+            settlement_allowed: false,
+            advisory_only: true,
+            non_admitted: false,
+            degraded: false,
+            shared_disposition_id: None,
+            downgrade: Some(SharedViewDowngradeV1 {
+                schema_version: SHARED_VIEW_DOWNGRADE_V1_SCHEMA.into(),
+                shared_view_downgrade_id: SharedViewDowngradeId::generate(),
+                reason: DowngradeReason::BlockingLocalDissent,
+                detail: "a party recorded dissent that blocks shared settlement".into(),
                 preserves_local_dissent: true,
             }),
             local_dissent: case.local_dissent.clone(),

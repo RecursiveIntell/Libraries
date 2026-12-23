@@ -4,7 +4,8 @@
     "DowngradeReason": {
       "enum": [
         "missing_required_replay",
-        "non_admitted_surface"
+        "non_admitted_surface",
+        "blocking_local_dissent"
       ],
       "type": "string"
     }

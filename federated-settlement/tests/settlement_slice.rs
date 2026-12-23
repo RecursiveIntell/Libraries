@@ -48,3 +48,16 @@ fn degraded_fixture_forces_explicit_shared_view_downgrade() {
     assert!(!receipt.settlement_allowed);
     assert!(receipt.downgrade.is_some());
 }
+
+#[test]
+fn blocking_dissent_prevents_settlement_even_with_full_replay() {
+    let fixture = load_bundle("happy-path.json");
+    let mut case: SettlementCaseV1 =
+        serde_json::from_value(fixture["settlement_case"].clone()).unwrap();
+    case.local_dissent[0].blocks_shared_settlement = true;
+
+    let receipt = evaluate_settlement(&case, "2026-12-22T00:00:00Z");
+    assert!(!receipt.settlement_allowed);
+    assert!(receipt.shared_disposition_id.is_none());
+    assert_eq!(receipt.disposition, SettlementDisposition::AdvisoryOnly);
+}
