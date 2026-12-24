@@ -37,9 +37,6 @@ pub use patch_verify::PatchVerifier;
 pub use web::*;
 pub use web_provider::*;
 
-#[cfg(test)]
-mod patch_verify_tests;
-
 // Delegate tool-runtime types to the canonical llm_tool_runtime crate.
 pub use llm_tool_runtime;
 
@@ -205,6 +202,8 @@ fn canonical_descriptor_from_aidens(
             canonical_stack::ToolReceiptPersistence::Ephemeral
         },
         output_size_limit_bytes: None,
+        rollback_contract: None,
+        effect_target: Default::default(),
         provider_payload: Some(serde_json::json!({
             "aidens_namespace": descriptor.namespace,
             "aidens_name": descriptor.name,
@@ -1237,9 +1236,13 @@ fn executor_reason_code(error: String) -> String {
 }
 
 #[cfg(test)]
+mod patch_verify_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod untrusted_tests;
+
 #[cfg(test)]
 mod web_tests;

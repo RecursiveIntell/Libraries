@@ -730,6 +730,23 @@ impl CanonicalEventLog {
 
 #[async_trait]
 impl ToolReceiptSink for CanonicalEventLog {
+    async fn health_check(&self) -> Result<(), ToolError> {
+        ensure_file(&self.config.records_path).map_err(|error| {
+            ToolError::new(
+                ToolErrorClass::ReceiptPersistence,
+                format!("canonical receipt log unavailable: {error}"),
+            )
+        })
+    }
+
+    async fn mark_unresolved(&self, _preflight_receipt_id: &str) -> Result<(), ToolError> {
+        // The log is an append-only digest chain; report that nothing changed.
+        Err(ToolError::new(
+            ToolErrorClass::ReceiptPersistence,
+            "canonical event log is append-only; preflight receipt was not rewritten",
+        ))
+    }
+
     async fn persist(&self, receipt: &CanonicalRuntimeToolReceipt) -> Result<(), ToolError> {
         self.append_runtime_tool_receipt(receipt)
             .map(|_| ())

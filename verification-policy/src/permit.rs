@@ -281,14 +281,28 @@ impl PolicyDecision {
     }
 }
 
-impl From<&ExecutionPermit> for llm_tool_runtime::ToolExecutionPermit {
-    fn from(permit: &ExecutionPermit) -> Self {
+impl ExecutionPermit {
+    /// Builds the runtime permit for one concrete tool effect.
+    ///
+    /// The runtime refuses a permit whose method or effect digest differs from
+    /// the call it authorizes, so the caller must supply both from the tool
+    /// descriptor and effect intent; this policy permit does not carry them.
+    /// The execution permit id is used as the replay nonce.
+    pub fn to_tool_execution_permit(
+        &self,
+        method_digest: stack_ids::ContentDigest,
+        effect_digest: stack_ids::ContentDigest,
+    ) -> llm_tool_runtime::ToolExecutionPermit {
         llm_tool_runtime::ToolExecutionPermit::new(
-            permit.execution_permit_id().clone(),
-            permit.decision_id().clone(),
-            permit.approval_record_id().cloned(),
-            permit.scope().namespace(),
-            permit.scope().target_key(),
+            self.execution_permit_id().clone(),
+            self.decision_id().clone(),
+            self.approval_record_id().cloned(),
+            self.scope().namespace(),
+            self.scope().target_key(),
+            method_digest,
+            effect_digest,
+            None,
+            self.execution_permit_id().to_string(),
         )
     }
 }

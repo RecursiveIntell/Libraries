@@ -141,27 +141,6 @@ impl Node for LlmNode {
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod tests {
-    use super::cancellation_requested;
-    use std::sync::{atomic::AtomicBool, Arc};
-    use tokio::sync::Notify;
-
-    #[tokio::test]
-    async fn cancellation_primitive_wakes_a_pending_wait() {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancellation = Arc::new(Notify::new());
-        let waiter = tokio::spawn(cancellation_requested(cancelled, cancellation.clone()));
-        tokio::task::yield_now().await;
-        cancellation.notify_waiters();
-        assert!(waiter
-            .await
-            .expect("cancellation waiter completed")
-            .is_err());
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct TransformConfig {
     pub operations: Vec<TransformOp>,
@@ -428,5 +407,26 @@ impl Node for HumanApprovalNode {
                 serde_json::json!({"approval_required": true, "prompt_key": self.prompt_key}),
             ),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::cancellation_requested;
+    use std::sync::{atomic::AtomicBool, Arc};
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn cancellation_primitive_wakes_a_pending_wait() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = Arc::new(Notify::new());
+        let waiter = tokio::spawn(cancellation_requested(cancelled, cancellation.clone()));
+        tokio::task::yield_now().await;
+        cancellation.notify_waiters();
+        assert!(waiter
+            .await
+            .expect("cancellation waiter completed")
+            .is_err());
     }
 }

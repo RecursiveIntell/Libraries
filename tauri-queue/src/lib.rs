@@ -110,23 +110,6 @@ impl Default for EmitterConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn trace_ctx_bridge_preserves_legacy_trace_id() {
-        let trace = Some("ui-trace-123".to_string());
-        let ctx = trace_ctx_from_event_trace_id(&trace).expect("trace ctx expected");
-        assert_eq!(ctx.trace_id, "ui-trace-123");
-    }
-
-    #[test]
-    fn trace_ctx_bridge_handles_missing_trace_id() {
-        assert!(trace_ctx_from_event_trace_id(&None).is_none());
-    }
-}
-
 impl EmitterConfig {
     /// Returns true if the trace string should be kept on events.
     ///
@@ -372,5 +355,22 @@ impl QueueEventEmitter for TauriEventEmitter {
         if let Err(e) = self.app_handle.emit("queue:job_cancelled", event) {
             tracing::debug!(error = %e, "Failed to emit queue:job_cancelled event");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_ctx_bridge_preserves_legacy_trace_id() {
+        let trace = Some("ui-trace-123".to_string());
+        let ctx = trace_ctx_from_event_trace_id(&trace).expect("trace ctx expected");
+        assert_eq!(ctx.trace_id, "ui-trace-123");
+    }
+
+    #[test]
+    fn trace_ctx_bridge_handles_missing_trace_id() {
+        assert!(trace_ctx_from_event_trace_id(&None).is_none());
     }
 }

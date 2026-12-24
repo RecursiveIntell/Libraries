@@ -20,6 +20,9 @@ on:
           - fib-quant@0.2.0-alpha.1
           - poly-kv@0.2.0-alpha.1
           - semantic-memory@0.7.0
+          - quant-eval@0.1.2
+          - llm-tool-runtime@0.1.2
+          - turbo-quant@0.2.4
   push:
     branches: [release/claim-ledger-v0.3.0]
 permissions:
@@ -77,6 +80,15 @@ jobs:
               ;;
             semantic-memory@0.7.0)
               cargo test --locked -p semantic-memory --no-default-features --features brute-force --lib
+              ;;
+            quant-eval@0.1.2)
+              cargo test --locked -p quant-eval
+              ;;
+            llm-tool-runtime@0.1.2)
+              cargo test --locked -p llm-tool-runtime
+              ;;
+            turbo-quant@0.2.4)
+              cargo test --locked -p turbo-quant
               ;;
             *) exit 2 ;;
           esac
