@@ -505,14 +505,22 @@ pub(crate) fn scaffold_cargo_lock(source: &DependencySource, cargo_toml: &str) -
     Ok(lock)
 }
 
-/// Run `cargo metadata` on a temporary copy of the generated manifest, seeded with
-/// `seed_lock`, and return the lock cargo wrote. The temporary tree is always removed.
-pub(crate) fn derive_cargo_lock(cargo_toml: &str, seed_lock: &str) -> Result<String> {
+/// A work directory no other call uses. The clock alone is not enough: two threads
+/// can read the same nanosecond, and the first to finish removes the directory.
+pub(crate) fn lock_work_dir() -> std::path::PathBuf {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("aidens-lock-{}-{nonce}", std::process::id()));
+    std::env::temp_dir().join(format!("aidens-lock-{}-{nonce}-{call}", std::process::id()))
+}
+
+/// Run `cargo metadata` on a temporary copy of the generated manifest, seeded with
+/// `seed_lock`, and return the lock cargo wrote. The temporary tree is always removed.
+pub(crate) fn derive_cargo_lock(cargo_toml: &str, seed_lock: &str) -> Result<String> {
+    let dir = lock_work_dir();
     std::fs::create_dir_all(dir.join("src"))
         .with_context(|| format!("failed to create {}", dir.display()))?;
     let result = (|| -> Result<String> {
