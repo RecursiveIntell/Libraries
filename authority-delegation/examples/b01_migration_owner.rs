@@ -1,23 +1,25 @@
-//! B01: a real cross-host task migration owner.
+//! B01: a test peer for cross-host task migration. NOT a service.
 //!
-//! This is the native owner for Slice B. It is driven over stdio by two
-//! INDEPENDENT host processes, each with its own identity and its own state
-//! directory. It implements the Fabric profile's transfer rules against the
-//! real `authority-delegation` crate:
+//! Tests only. Do not put it behind a live agent. It exists so that a host
+//! adapter can be tested against the real `authority-delegation` types over
+//! stdio. It checks, in one process at a time:
 //!
-//!   * `checkpoint` freezes the sender and issues a signed, single-use grant;
-//!   * only the exact destination may `resume`, and only before expiry;
+//!   * only the named destination may `resume`, and only before expiry;
 //!   * the resume must match the checkpoint event id AND the snapshot digest;
-//!   * a grant is single use: a second resume is refused;
-//!   * a revoked scope is refused;
-//!   * a lost acknowledgement is resolved by querying the ORIGINAL owner,
-//!     never by resubmitting under a fresh id;
-//!   * concurrent resume: exactly one wins, the other is refused;
-//!   * restart recovery: the owner recovers its own state from its own
-//!     durable log, so a restarted owner still refuses a replayed grant.
+//!   * a consumed or revoked grant is refused, also after a clean restart;
+//!   * a lost acknowledgement is resolved by querying the original owner.
 //!
-//! What it does NOT do: it does not implement live host attachment, network
-//! transport, or TLS. Those remain unproven.
+//! What a real owner needs and this one does not do:
+//!
+//!   * One holder per task. A second `checkpoint` is accepted while the first
+//!     is open, so two receivers can both resume the same work.
+//!   * One winner between processes. The state file has no lock, so two owners
+//!     that share it can each accept the same grant.
+//!   * Durable state. A failed write is ignored and a damaged file reads as
+//!     empty, which forgets consumed grants.
+//!   * Authentication, signatures or its own clock. The caller states its host
+//!     and the current time, and `not_before` is not checked.
+//!   * Current answers. The first `query` for an operation is repeated for ever.
 
 use authority_delegation::capability::{
     AuthorityChainV1, AuthorityChainValidityStateV1, AuthorityLeaseV1, DelegationBundleV1,
@@ -453,8 +455,7 @@ impl Owner {
         if scope != format!("scope:{}", self.host_id) {
             return json!({"status": "refused", "error": "SCOPE_MISMATCH"});
         }
-        // Atomic consume: check and set under the same logical step. The
-        // owner is single-writer, so this is a compare-and-swap.
+        // Check and set in one step. This holds inside one process only.
         if let Some(slot) = self.grants.get_mut(&grant_id) {
             if slot.consumed {
                 return json!({"status": "refused", "error": "GRANT_ALREADY_CONSUMED"});
