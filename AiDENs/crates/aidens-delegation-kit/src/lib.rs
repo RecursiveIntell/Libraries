@@ -134,7 +134,34 @@ impl CanonicalDelegationGate {
             reason_codes.push("delegation-revoked".to_string());
         }
 
+        // The canonical owner decides whether each link only narrows the one
+        // above it; a dropped hard ceiling or an added right is a refusal.
+        if grant
+            .lease
+            .validate_against_class(grant.capability_class)
+            .is_err()
+        {
+            reason_codes.push("lease-exceeds-capability-class".to_string());
+        }
+        if grant.bundle.validate_against_lease(grant.lease).is_err() {
+            reason_codes.push("bundle-exceeds-lease".to_string());
+        }
+        if !grant
+            .chain
+            .delegated_principals
+            .contains(&grant.lease.grantee)
+            && !grant
+                .chain
+                .external_principals
+                .contains(&grant.lease.grantee)
+        {
+            reason_codes.push("lease-grantee-not-in-chain".to_string());
+        }
+
         let delegation_depth = grant.chain.delegated_principals.len();
+        if delegation_depth > 1 && !grant.bundle.further_delegation_permitted {
+            reason_codes.push("further-delegation-not-permitted".to_string());
+        }
         // A negative ceiling is rejected by the canonical validator above.
         let max_depth = usize::try_from(grant.capability_class.max_delegation_depth).unwrap_or(0);
         if delegation_depth > max_depth {
@@ -251,7 +278,7 @@ mod tests {
             "bundle:agent-write",
             "lease:alice-to-agent",
             vec!["repo.write".into()],
-            vec![],
+            vec!["no-force-push".into()],
             vec!["replay-with-lease".into()],
             false,
         )
@@ -309,6 +336,23 @@ mod tests {
             report.reason_codes,
             vec!["effect-family-not-delegated-by-bundle"]
         );
+    }
+
+    #[test]
+    fn dropped_ceiling_and_foreign_principal_are_refused() {
+        let mut f = fixture();
+        f.bundle.reduced_ceilings.clear();
+        f.chain.delegated_principals = vec!["principal:other".into()];
+        let report = CanonicalDelegationGate
+            .check(refs(&f, &[]), "repo.write")
+            .unwrap();
+        assert!(!report.within_grant());
+        assert!(report
+            .reason_codes
+            .contains(&"bundle-exceeds-lease".to_string()));
+        assert!(report
+            .reason_codes
+            .contains(&"lease-grantee-not-in-chain".to_string()));
     }
 
     #[test]

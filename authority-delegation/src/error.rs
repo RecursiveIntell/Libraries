@@ -36,3 +36,15 @@ pub(crate) fn require_non_empty_slice<T>(
     }
     Ok(())
 }
+
+pub(crate) fn require_subset(
+    inner: &[String],
+    outer: &[String],
+    field: &'static str,
+) -> AuthorityValidationResult {
+    if inner.iter().all(|value| outer.contains(value)) {
+        Ok(())
+    } else {
+        Err(AuthorityValidationError::InvalidState(field))
+    }
+}

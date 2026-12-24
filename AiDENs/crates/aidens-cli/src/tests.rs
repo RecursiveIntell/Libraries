@@ -2387,6 +2387,25 @@ fn lock_pin_verification_accepts_matching_git_pin() {
 }
 
 #[test]
+fn parallel_lock_derivations_never_share_a_work_dir() {
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            std::thread::spawn(|| {
+                (0..50_000)
+                    .map(|_| crate::scaffold::lock_work_dir())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for thread in threads {
+        for dir in thread.join().unwrap() {
+            assert!(seen.insert(dir), "two derivations got the same directory");
+        }
+    }
+}
+
+#[test]
 fn new_app_scaffold_ships_cargo_lock_pinned_to_source_lock() {
     let root = temp_root();
     std::fs::create_dir_all(&root).unwrap();

@@ -50,6 +50,7 @@ pub use sqlite_store::*;
 
 const CHARS_PER_TOKEN: usize = 4;
 const SUMMARY_PREFIX: &str = "[CONTEXT COMPACTION — RECEIPT-BACKED REFERENCE ONLY]";
+const SUMMARIZED_CONTEXT_HEADING: &str = "## Preserved / summarized context";
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
@@ -2115,7 +2116,7 @@ fn build_summary(
     }
 
     lines.push(String::new());
-    lines.push("## Preserved / summarized context".to_string());
+    lines.push(SUMMARIZED_CONTEXT_HEADING.to_string());
     for item in &plan.items {
         checks += 1;
         if dispositions.is_summarized_or_archived(item)
@@ -2143,11 +2144,15 @@ fn build_summary(
     }
     let mut summary = lines.join("\n");
     if summary.chars().count() > policy.summary_max_chars {
-        summary = summary
-            .chars()
-            .take(policy.summary_max_chars)
-            .collect::<String>();
-        summary.push_str("\n[summary truncated by context-governor budget]");
+        let fits = |text: &str| text.chars().count() <= policy.summary_max_chars;
+        summary = drop_oldest_summarized_lines(&summary, fits).unwrap_or_else(|| {
+            let mut prefix = summary
+                .chars()
+                .take(policy.summary_max_chars)
+                .collect::<String>();
+            prefix.push_str("\n[summary truncated by context-governor budget]");
+            prefix
+        });
     }
     (summary, checks)
 }
@@ -2457,6 +2462,48 @@ fn summary_fits(
     count_tokens_messages(&candidate, policy) <= target
 }
 
+/// Shortens a generated summary by dropping its oldest summarized items.
+///
+/// Items are listed oldest first, so cutting the text at a length would drop
+/// the most recent ones, which the next turn is most likely to need. The
+/// anchors above the list and any section below it stay. Returns `None` when
+/// the summary has no such list, or when dropping every item is not enough.
+fn drop_oldest_summarized_lines(summary: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    let lines = summary.lines().collect::<Vec<_>>();
+    let start = lines
+        .iter()
+        .position(|line| *line == SUMMARIZED_CONTEXT_HEADING)?
+        + 1;
+    let count = lines[start..]
+        .iter()
+        .take_while(|line| line.starts_with("- "))
+        .count();
+    let without_oldest = |dropped: usize| {
+        let note = format!(
+            "[{dropped} older items dropped to fit the budget; exact fallback remains available]"
+        );
+        let mut kept = lines[..start].to_vec();
+        kept.push(&note);
+        kept.extend_from_slice(&lines[start + dropped..]);
+        kept.join("\n")
+    };
+    // Each extra item dropped makes the text shorter, so the smallest number
+    // that fits can be found by halving.
+    let (mut low, mut high) = (1usize, count);
+    let mut best = None;
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        let candidate = without_oldest(middle);
+        if fits(&candidate) {
+            best = Some(candidate);
+            high = middle - 1;
+        } else {
+            low = middle + 1;
+        }
+    }
+    best
+}
+
 fn truncate_summary_to_fit(
     messages: &[Message],
     summary_idx: usize,
@@ -2464,6 +2511,13 @@ fn truncate_summary_to_fit(
     policy: &CompactionPolicy,
 ) -> Option<String> {
     let original = &messages[summary_idx].content;
+    let fits = |text: &str| summary_fits(messages, summary_idx, text, target, policy);
+    if fits(original) {
+        return Some(original.clone());
+    }
+    if let Some(shorter) = drop_oldest_summarized_lines(original, fits) {
+        return Some(shorter);
+    }
     let char_count = original.chars().count();
     let mut low = 0usize;
     let mut high = char_count;
