@@ -165,6 +165,8 @@ impl AvailableParallelismTool {
                 receipt_persistence: ToolReceiptPersistence::ForgeRaw,
                 output_size_limit_bytes: Some(1024),
                 provider_payload: None,
+                rollback_contract: None,
+                effect_target: llm_tool_runtime::EffectTargetSpec::default(),
             },
         }
     }

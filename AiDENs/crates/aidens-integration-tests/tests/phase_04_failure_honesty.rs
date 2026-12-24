@@ -289,6 +289,8 @@ impl EffectfulCanonicalTool {
                 exposure_policy: ToolExposurePolicy::default(),
                 receipt_persistence: ToolReceiptPersistence::Ephemeral,
                 output_size_limit_bytes: None,
+                rollback_contract: None,
+                effect_target: Default::default(),
                 provider_payload: None,
             },
             invoked: AtomicBool::new(false),

@@ -34,7 +34,7 @@ def main() -> int:
     failures = [
         require_pattern(
             "llm-tool-runtime/src/runtime.rs",
-            r"pub\s+async\s+fn\s+execute\s*\(\s*&self,\s*ctx:\s*&crate::ToolCtx,\s*call:\s*&ToolCall,\s*permit:\s*Option<&ToolExecutionPermit>",
+            r"pub\s+async\s+fn\s+execute\s*\(\s*&self,\s*ctx:\s*&crate::ToolCtx,\s*call:\s*&ToolCall,\s*permit:\s*Option<Arc<ToolExecutionPermit>>",
             "permit-bearing ToolRuntime::execute signature",
         ),
         require_pattern(

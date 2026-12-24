@@ -99,6 +99,29 @@ impl ForgeToolReceiptSink {
 
 #[async_trait]
 impl ToolReceiptSink for ForgeToolReceiptSink {
+    async fn health_check(&self) -> Result<(), ToolError> {
+        // A real read against the receipt table, so an unusable store blocks
+        // the effect before it runs.
+        self.store
+            .get_tool_receipt("health-check")
+            .map(|_| ())
+            .map_err(|err| {
+                ToolError::new(
+                    ToolErrorClass::ReceiptPersistence,
+                    format!("Forge receipt store unavailable: {}", err),
+                )
+            })
+    }
+
+    async fn mark_unresolved(&self, _preflight_receipt_id: &str) -> Result<(), ToolError> {
+        // Forge receipts are immutable. Report that nothing was rewritten; the
+        // preflight row without a matching final receipt stays on record.
+        Err(ToolError::new(
+            ToolErrorClass::ReceiptPersistence,
+            "Forge receipts are append-only; preflight receipt was not rewritten",
+        ))
+    }
+
     async fn persist(&self, receipt: &ToolReceipt) -> Result<(), ToolError> {
         let observation_scope = match &self.observation_admission {
             Some((tool_name, namespace)) if receipt.tool_name == *tool_name => {

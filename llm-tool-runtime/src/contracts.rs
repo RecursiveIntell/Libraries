@@ -75,6 +75,8 @@ pub struct ToolExecutionPermit {
 
 impl ToolExecutionPermit {
     /// Builds a runtime execution permit snapshot for effectful tool dispatch.
+    // Signature matches the published 0.1.1 release.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         execution_permit_id: ExecutionPermitId,
         decision_id: PolicyDecisionId,

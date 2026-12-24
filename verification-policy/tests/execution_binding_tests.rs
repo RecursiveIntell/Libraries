@@ -88,3 +88,23 @@ fn modifying_public_decision_flags_cannot_turn_denial_into_permission() {
         "modified report flags authorized dispatch"
     );
 }
+
+#[test]
+fn runtime_permit_carries_caller_bindings_and_rejects_others() {
+    use stack_ids::ContentDigest;
+    let (case, plan, policy) = fixture();
+    let decision = evaluate_policy(&policy, &case, &plan, &[], false, false);
+    let Ok(permit) = decision.issue_execution_permit(&case, &plan, &[]) else {
+        panic!("a permitted decision must issue a permit");
+    };
+    let method = ContentDigest::compute(b"tool-method");
+    let effect = ContentDigest::compute(b"tool-effect");
+    let runtime = permit.to_tool_execution_permit(method.clone(), effect.clone());
+    let now = chrono::Utc::now();
+    assert!(runtime.validate_binding(&method, &effect, now).is_ok());
+    assert!(runtime.validate_binding(&effect, &effect, now).is_err());
+    assert!(runtime.validate_binding(&method, &method, now).is_err());
+    assert_eq!(runtime.nonce(), permit.execution_permit_id().to_string());
+    assert!(runtime.consume().is_ok());
+    assert!(runtime.consume().is_err(), "permit must be one-shot");
+}

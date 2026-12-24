@@ -205,6 +205,8 @@ fn canonical_descriptor_from_aidens(
             canonical_stack::ToolReceiptPersistence::Ephemeral
         },
         output_size_limit_bytes: None,
+        rollback_contract: None,
+        effect_target: Default::default(),
         provider_payload: Some(serde_json::json!({
             "aidens_namespace": descriptor.namespace,
             "aidens_name": descriptor.name,

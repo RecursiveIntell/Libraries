@@ -207,6 +207,8 @@ fn render_ollama_tools(schemas: &[ToolProviderSchemaV1]) -> anyhow::Result<Vec<s
                 receipt_persistence: Default::default(),
                 output_size_limit_bytes: None,
                 provider_payload: None,
+                rollback_contract: None,
+                effect_target: Default::default(),
             };
             canonical_stack::render_ollama_tool_schema(&descriptor).map_err(|error| {
                 anyhow!("ollama provider unavailable: tool schema render failed: {error}")
