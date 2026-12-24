@@ -852,23 +852,6 @@ impl RepoSearchCoverage {
     }
 }
 
-#[cfg(test)]
-mod search_coverage_tests {
-    use super::RepoSearchCoverage;
-
-    #[test]
-    fn read_errors_are_classified_without_filesystem_privileges() {
-        let mut coverage = RepoSearchCoverage::default();
-        coverage.record_read_error(std::io::ErrorKind::PermissionDenied);
-        assert_eq!(coverage.unreadable_files, 1);
-        assert_eq!(coverage.non_utf8_files, 0);
-        assert!(!coverage.complete);
-        coverage.record_read_error(std::io::ErrorKind::InvalidData);
-        assert_eq!(coverage.non_utf8_files, 1);
-        assert_eq!(coverage.unreadable_files, 1);
-    }
-}
-
 fn collect_search_matches(
     sandbox_root: &Path,
     current: &Path,
@@ -1121,4 +1104,21 @@ pub(crate) fn command_is_allowed_check(command: &[String]) -> bool {
             .map(String::as_str)
             .eq(allowed.iter().copied())
     })
+}
+
+#[cfg(test)]
+mod search_coverage_tests {
+    use super::RepoSearchCoverage;
+
+    #[test]
+    fn read_errors_are_classified_without_filesystem_privileges() {
+        let mut coverage = RepoSearchCoverage::default();
+        coverage.record_read_error(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(coverage.unreadable_files, 1);
+        assert_eq!(coverage.non_utf8_files, 0);
+        assert!(!coverage.complete);
+        coverage.record_read_error(std::io::ErrorKind::InvalidData);
+        assert_eq!(coverage.non_utf8_files, 1);
+        assert_eq!(coverage.unreadable_files, 1);
+    }
 }
