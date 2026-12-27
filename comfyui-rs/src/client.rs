@@ -448,8 +448,15 @@ impl ComfyClient {
         prompt_id: &str,
         timeout: Duration,
     ) -> Result<GenerationOutcome> {
-        self.wait_for_completion_poll(prompt_id, Duration::from_secs(2), timeout)
-            .await
+        match tokio::time::timeout(
+            timeout,
+            self.wait_for_completion_poll(prompt_id, Duration::from_secs(2)),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => Ok(GenerationOutcome::TimedOut),
+        }
     }
 
     /// Wait for completion using ComfyUI's WebSocket for real-time step
@@ -464,20 +471,18 @@ impl ComfyClient {
     where
         F: FnMut(ProgressUpdate),
     {
-        self.wait_ws_inner(prompt_id, timeout, on_progress).await
+        match tokio::time::timeout(timeout, self.wait_ws_inner(prompt_id, on_progress)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Ok(GenerationOutcome::TimedOut),
+        }
     }
 
     async fn wait_for_completion_poll(
         &self,
         prompt_id: &str,
         poll_interval: Duration,
-        timeout: Duration,
     ) -> Result<GenerationOutcome> {
-        let start = std::time::Instant::now();
         loop {
-            if start.elapsed() > timeout {
-                return Ok(GenerationOutcome::TimedOut);
-            }
             if let Some(history) = self.history(prompt_id).await? {
                 if history.completed {
                     return Ok(GenerationOutcome::Completed {
@@ -496,7 +501,6 @@ impl ComfyClient {
     async fn wait_ws_inner<F>(
         &self,
         prompt_id: &str,
-        timeout: Duration,
         mut on_progress: F,
     ) -> Result<GenerationOutcome>
     where
@@ -515,12 +519,11 @@ impl ComfyClient {
             Err(e) => {
                 tracing::warn!(error = %e, "WebSocket failed, falling back to polling");
                 return self
-                    .wait_for_completion_poll(prompt_id, Duration::from_secs(2), timeout)
+                    .wait_for_completion_poll(prompt_id, Duration::from_secs(2))
                     .await;
             }
         };
 
-        let start = std::time::Instant::now();
         let mut our_msg_count: usize = 0;
         let mut total_msg_count: usize = 0;
         const MAX_OUR_MESSAGES: usize = 10_000;
@@ -535,10 +538,6 @@ impl ComfyClient {
                 );
                 break;
             }
-            if start.elapsed() > timeout {
-                return Ok(GenerationOutcome::TimedOut);
-            }
-
             let text = match msg {
                 Ok(m) if m.is_text() => m.into_text().unwrap_or_default(),
                 Ok(_) => continue,
@@ -607,7 +606,7 @@ impl ComfyClient {
         }
 
         // WebSocket closed unexpectedly — fall back to polling
-        self.wait_for_completion_poll(prompt_id, Duration::from_secs(2), timeout)
+        self.wait_for_completion_poll(prompt_id, Duration::from_secs(2))
             .await
     }
 
@@ -770,6 +769,50 @@ impl ComfyClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A local server may accept a connection before its HTTP response or
+    // WebSocket handshake is ready. Neither wait API should exceed its budget.
+    async fn assert_completion_deadline(websocket: bool) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let client = ComfyClient::new(format!("http://{}", listener.local_addr().unwrap()))
+            .with_http_client(Client::builder().no_proxy().build().unwrap());
+        let server = async {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let budget = Duration::from_millis(100);
+        let request = async {
+            if websocket {
+                client
+                    .wait_for_completion_ws("prompt", budget, |_| {})
+                    .await
+            } else {
+                client.wait_for_completion("prompt", budget).await
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = request => result,
+                _ = server => unreachable!("local server waits for client completion"),
+            }
+        })
+        .await
+        .expect("completion wait exceeded its deadline")
+        .unwrap();
+        assert!(matches!(outcome, GenerationOutcome::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn test_poll_completion_deadline_includes_http_wait() {
+        assert_completion_deadline(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_ws_completion_deadline_includes_handshake() {
+        assert_completion_deadline(true).await;
+    }
 
     #[test]
     fn test_normalize_endpoint() {
