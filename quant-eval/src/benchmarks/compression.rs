@@ -315,12 +315,13 @@ impl CompressionBenchmark {
             // Find the rank of the first correct result
             let exact_set: std::collections::HashSet<_> = exact_row.iter().cloned().collect();
 
-            for (rank, estimated_idx) in estimated_row.iter().enumerate() {
-                if exact_set.contains(estimated_idx) {
-                    reciprocal_ranks.push(1.0 / (rank + 1) as f32);
-                    break;
-                }
-            }
+            // A query with no relevant retrieved item contributes zero,
+            // not an omitted sample.
+            let reciprocal_rank = estimated_row
+                .iter()
+                .position(|estimated_idx| exact_set.contains(estimated_idx))
+                .map_or(0.0, |rank| 1.0 / (rank + 1) as f32);
+            reciprocal_ranks.push(reciprocal_rank);
         }
 
         if reciprocal_ranks.is_empty() {
@@ -441,6 +442,14 @@ mod tests {
 
         // First query: 3/5 hits, second query: 2/5 hits
         assert!((recall - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn mrr_includes_queries_with_no_hit() {
+        let benchmark = CompressionBenchmark::new();
+        let exact = vec![vec![0], vec![1]];
+        let estimated = vec![vec![0], vec![2]];
+        assert_eq!(benchmark.compute_mrr(&exact, &estimated).unwrap(), 0.5);
     }
 
     #[test]
