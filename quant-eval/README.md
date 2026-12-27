@@ -4,7 +4,7 @@
 
 <p align="center"><img src="docs/architecture.svg" width="100%" alt="quant-eval architecture showing benchmark inputs flowing through evaluation, fingerprinting, and receipt comparison"></p>
 
-> **No cloud dependencies.** The crate has no network client and makes no calls to OpenAI, Anthropic, Pinecone, Weaviate, Supabase, or any hosted service. Its runtime dependencies are local Rust libraries declared in `Cargo.toml`.
+> **No cloud dependencies.** The crate has no network client and makes no calls to OpenAI, Anthropic, Pinecone, Weaviate, Supabase, or any hosted service. Cargo resolves the Rust libraries declared in `Cargo.toml` at build time.
 
 ## Purpose and user value
 
@@ -20,7 +20,7 @@ The crate is a measurement and artifact layer. It does not select a codec, fetch
 
 ## Claim boundary
 
-A result should be treated as a public or engineering claim only together with the evidence that produced it. A `BenchmarkReceipt` records a UTC timestamp, caller-supplied commit hash, machine fingerprint, benchmark results, and an optional note; its short hash covers the commit, fingerprint, result names, and `ns_per_iter` values.
+A result should be treated as a public or engineering claim only together with the evidence that produced it. A `BenchmarkReceipt` records a UTC timestamp, caller-supplied commit hash, machine fingerprint, benchmark results, and an optional note. Its v2 comparison identifier includes the commit, machine fingerprint, and each result's name, iterations, elapsed time, time per iteration, throughput, and error.
 
 The current benchmark implementations are explicitly limited:
 
@@ -47,7 +47,7 @@ For a source checkout, build from the Libraries repository root:
 cargo build -p quant-eval
 ```
 
-The package declares Rust 2021 and MSRV 1.75. Runtime dependencies are `thiserror`, `serde`, `serde_json`, `chrono`, `sha2`, and `blake3`.
+The package declares Rust 2021 and MSRV 1.75. Runtime dependencies are `thiserror`, `serde`, `serde_json`, `chrono`, `sha2`, `blake3`, and `hyperquant`. The HyperQuant fixture harness uses the registry dependency pinned by the workspace lockfile.
 
 ## Quick start
 
@@ -136,7 +136,7 @@ These are the public re-exports in `src/lib.rs`:
 - `Execution`, `InvalidCorpus`, `Codec`, `ProfileNotFound`, `Git`, and `NoGitRepo` model failure categories available to integrations; the current synthetic benchmark paths mostly return successful results and do not invoke Git or external codecs.
 - A zero `top_k`, empty result set, mismatched result lengths, or no comparable items produces zero-valued metrics in the relevant calculation paths rather than a panic.
 - A fingerprint includes hostname/user values when available, OS, architecture, CPU count, and a machine ID when readable. It is an environment identifier, not a guarantee that two runs are otherwise identical.
-- Receipt hashes intentionally exclude timestamps, but include the commit hash, machine fingerprint, result names, and `ns_per_iter` values. They do not authenticate a receipt or prove that the caller supplied truthful metadata.
+- Receipt identifiers exclude timestamps and notes. Identifiers from older schemes are incompatible with v2. The identifier is unsigned and offers no authentication of caller-supplied metadata.
 - `ReceiptDiff::compare` compares only names shared by the target and baseline; it does not align or validate configurations, commits, corpus identity, or machine conditions.
 
 ## Verification
