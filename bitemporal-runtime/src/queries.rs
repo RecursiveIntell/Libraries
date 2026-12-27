@@ -105,7 +105,10 @@ pub fn temporal_snapshot<T>(
 where
     T: Clone,
 {
-    as_of_query(records, as_of_time, as_of_time)
+    // A recorded-time snapshot includes facts known at this time even if
+    // their business validity begins later. Explicit two-axis queries use
+    // as_of_query with the desired valid-time cutoff instead.
+    as_of_query(records, DateTime::<Utc>::MAX_UTC, as_of_time)
 }
 
 #[cfg(test)]
@@ -182,6 +185,38 @@ mod tests {
         let result = as_of_query(&records, t1, t2);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].value, "v3");
+    }
+
+    #[test]
+    fn recorded_snapshot_keeps_known_future_validity() {
+        let at = |seconds| Utc.timestamp_opt(seconds, 0).unwrap();
+        let records = vec![
+            BitemporalRecord {
+                id: "schedule".to_string(),
+                valid_time: at(100),
+                recorded_time: at(100),
+                value: "original",
+            },
+            BitemporalRecord {
+                id: "schedule".to_string(),
+                valid_time: at(200),
+                recorded_time: at(120),
+                value: "planned",
+            },
+            BitemporalRecord {
+                id: "schedule".to_string(),
+                valid_time: at(200),
+                recorded_time: at(180),
+                value: "later revision",
+            },
+        ];
+        let snapshot = temporal_snapshot(&records, at(150));
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].value, "planned");
+
+        let valid_now = as_of_query(&records, at(150), at(150));
+        assert_eq!(valid_now.len(), 1);
+        assert_eq!(valid_now[0].value, "original");
     }
 
     #[test]
