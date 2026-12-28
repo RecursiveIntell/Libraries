@@ -169,6 +169,19 @@ async fn projection_reopens_only_committed_scoped_receipts() {
     receipt.receipt_id = "failed-receipt".into();
     receipt.error_class = Some(llm_tool_runtime::ToolErrorClass::Execution);
     sink.persist(&receipt).await.unwrap();
+    let mut preflight = sample_receipt();
+    preflight.receipt_id = "pending-preflight".into();
+    preflight.phase = llm_tool_runtime::ToolReceiptPhase::Preflight;
+    preflight.resolution = llm_tool_runtime::ToolReceiptResolution::Pending;
+    preflight.output_digest_or_refs = serde_json::json!({"outcome": "pending"});
+    sink.persist(&preflight).await.unwrap();
+
+    let mut unresolved = sample_receipt();
+    unresolved.receipt_id = "unresolved-outcome".into();
+    unresolved.resolution = llm_tool_runtime::ToolReceiptResolution::Unresolved;
+    unresolved.error_class = Some(llm_tool_runtime::ToolErrorClass::ReceiptPersistence);
+    sink.persist(&unresolved).await.unwrap();
+
     drop(wrong_scope);
     drop(sink);
     drop(store);
@@ -176,6 +189,10 @@ async fn projection_reopens_only_committed_scoped_receipts() {
     let projector =
         ForgeToolReceiptSink::with_observation_scope(reopened.clone(), "run_verification", "pilot")
             .unwrap();
+    for id in ["pending-preflight", "unresolved-outcome"] {
+        assert!(reopened.get_tool_receipt(id).unwrap().is_some());
+        assert!(projector.project_observation(&memory, id).await.is_err());
+    }
     for id in ["receipt-1", "receipt-1", "failed-receipt"] {
         projector.project_observation(&memory, id).await.unwrap();
     }
@@ -198,4 +215,64 @@ async fn projection_reopens_only_committed_scoped_receipts() {
         .unwrap()
         .observations
         .is_empty());
+}
+
+#[tokio::test]
+async fn projection_accepts_a_scoped_receipt_from_before_lifecycle_fields() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("forge.db");
+    let store = Arc::new(ForgeStore::open(&path).unwrap());
+    let sink =
+        ForgeToolReceiptSink::with_observation_scope(store.clone(), "run_verification", "pilot")
+            .unwrap();
+    let sample = sample_receipt();
+    sink.persist(&sample).await.unwrap();
+    let mut legacy = store.get_tool_receipt(&sample.receipt_id).unwrap().unwrap();
+    legacy.receipt_id = "legacy-scoped-receipt".into();
+    let mut envelope: ForgeToolReceiptV2 = serde_json::from_str(&legacy.raw_payload_json).unwrap();
+    envelope.receipt_id.clone_from(&legacy.receipt_id);
+    let payload = envelope.raw_payload.as_object_mut().unwrap();
+    payload.insert("receipt_id".into(), serde_json::json!(&legacy.receipt_id));
+    for field in [
+        "phase",
+        "resolution",
+        "authority_lineage",
+        "preflight_receipt_id",
+    ] {
+        payload.remove(field);
+    }
+    legacy.raw_payload_json = serde_json::to_string(&envelope).unwrap();
+    assert!(store.insert_tool_receipt(&legacy).unwrap());
+    drop(sink);
+    drop(store);
+
+    let reopened = Arc::new(ForgeStore::open(&path).unwrap());
+    let projector =
+        ForgeToolReceiptSink::with_observation_scope(reopened.clone(), "run_verification", "pilot")
+            .unwrap();
+    let config = MemoryConfig {
+        base_dir: dir.path().join("mem"),
+        ..Default::default()
+    };
+    let embedder = Box::new(MockEmbedder::new(config.embedding.dimensions));
+    let memory = MemoryStore::open_with_embedder(config, embedder).unwrap();
+    projector
+        .project_observation(&memory, &legacy.receipt_id)
+        .await
+        .unwrap();
+    let results = memory
+        .find_similar_tool_observations("run_verification", "pilot", 10)
+        .await
+        .unwrap();
+    assert_eq!(results.observations.len(), 1);
+    let observation = &results.observations[0];
+    assert_eq!(
+        observation.receipt_id.as_deref(),
+        Some(legacy.receipt_id.as_str())
+    );
+    assert_eq!(observation.summary, "Tool run_verification succeeded");
+    assert_eq!(
+        reopened.get_tool_receipt(&legacy.receipt_id).unwrap(),
+        Some(legacy)
+    );
 }
