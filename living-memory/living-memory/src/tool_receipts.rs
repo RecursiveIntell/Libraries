@@ -1,6 +1,9 @@
 use async_trait::async_trait;
 use llm_tool_runtime::semantic_memory::{ToolObservationMemory, ToolObservationMemoryRecordV1};
-use llm_tool_runtime::{ToolError, ToolErrorClass, ToolReceipt, ToolReceiptSink};
+use llm_tool_runtime::{
+    ToolError, ToolErrorClass, ToolReceipt, ToolReceiptPhase, ToolReceiptResolution,
+    ToolReceiptSink,
+};
 use semantic_memory_forge::{
     ForgeToolBudgetContext, ForgeToolReceiptV2, FORGE_TOOL_RECEIPT_V2_SCHEMA,
 };
@@ -48,7 +51,7 @@ impl ForgeToolReceiptSink {
         })
     }
 
-    /// Project one previously committed receipt. A projection retry never
+    /// Project one previously committed, resolved outcome. A projection retry never
     /// executes a tool and never rewrites Forge. Legacy and out-of-scope IDs
     /// deliberately look the same as unknown IDs.
     pub async fn project_observation(
@@ -76,6 +79,25 @@ impl ForgeToolReceiptSink {
                 row.observation_scope.as_deref() == Some(namespace) && row.tool_name == *tool_name
             })
             .ok_or_else(denied)?;
+        let stored_receipt: ForgeToolReceiptV2 = serde_json::from_str(&row.raw_payload_json)
+            .map_err(|_| {
+                ToolError::new(
+                    ToolErrorClass::ReceiptPersistence,
+                    "could not decode committed Forge receipt",
+                )
+            })?;
+        let receipt: ToolReceipt =
+            serde_json::from_value(stored_receipt.raw_payload).map_err(|_| {
+                ToolError::new(
+                    ToolErrorClass::ReceiptPersistence,
+                    "could not decode committed runtime receipt",
+                )
+            })?;
+        if receipt.phase != ToolReceiptPhase::Outcome
+            || receipt.resolution != ToolReceiptResolution::Resolved
+        {
+            return Err(denied());
+        }
         let status = if row.error_class.is_some() {
             "failed"
         } else {
