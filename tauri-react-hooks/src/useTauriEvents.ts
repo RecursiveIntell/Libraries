@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { DependencyList, EventBindings } from "./types";
 
 /**
- * Subscribe to multiple Tauri events atomically with async-safe cleanup.
+ * Subscribe to multiple Tauri events and clean up partial subscriptions.
  *
  * Handlers are kept fresh via `bindingsRef` — re-subscription only occurs
  * when `deps` changes (bindings arrays are typically static).
@@ -22,29 +22,43 @@ export function useTauriEvents(
     let cancelled = false;
     const unlisteners: (() => void)[] = [];
 
-    const setup = async () => {
-      const entries = Object.entries(bindingsRef.current);
-      const promises = entries.map(([event]) =>
-        listen(event, (e) => {
-          bindingsRef.current[event]?.(e.payload);
-        }),
-      );
-
-      const unsubs = await Promise.all(promises);
-
-      if (cancelled) {
-        unsubs.forEach((u) => u());
-      } else {
-        unlisteners.push(...unsubs);
+    const release = async (unlisten: () => void) => {
+      try {
+        await unlisten();
+      } catch (error) {
+        console.error("Could not unsubscribe from Tauri events", error);
       }
     };
 
-    setup();
-
-    return () => {
+    const cleanup = () => {
       cancelled = true;
-      unlisteners.forEach((u) => u());
+      for (const unlisten of unlisteners.splice(0)) {
+        void release(unlisten);
+      }
     };
+
+    void Promise.all(
+      Object.keys(bindingsRef.current).map(async (event) => {
+        const unlisten = await listen(event, (e) => {
+          if (!cancelled) {
+            bindingsRef.current[event]?.(e.payload);
+          }
+        });
+
+        if (cancelled) {
+          await release(unlisten);
+        } else {
+          unlisteners.push(unlisten);
+        }
+      }),
+    ).catch((error) => {
+      if (!cancelled) {
+        cleanup();
+        console.error("Could not subscribe to Tauri events", error);
+      }
+    });
+
+    return cleanup;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 }
