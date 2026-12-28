@@ -11,7 +11,10 @@ const inspector = document.querySelector('#inspector');
 const search = document.querySelector('#search');
 const refresh = document.querySelector('#refresh');
 const exportButton = document.querySelector('#export');
+const observationLimit = 200;
 let observations = [];
+let refreshVersion = 0;
+let pendingLive = null;
 let activeView = 'timeline';
 let liveUnlisten;
 
@@ -98,21 +101,41 @@ function renderActive(complete = false) {
   if (activeView === 'graph') renderGraph(events);
 }
 
+function mergeObservations(liveEvents, historicalEvents) {
+  const seen = new Set();
+  const merged = [];
+  for (const event of [...liveEvents, ...historicalEvents]) {
+    if (seen.has(event.event_id)) continue;
+    seen.add(event.event_id);
+    merged.push(event);
+    if (merged.length === observationLimit) break;
+  }
+  return merged;
+}
+
 async function refreshView() {
+  const version = ++refreshVersion;
+  pendingLive = [];
   try {
-    const [healthValue, coverageValue, timelineValue] = await Promise.all([invoke('health'), invoke('coverage'), invoke('timeline', { filter: { limit: 200 } })]);
-    observations = timelineValue.events || [];
+    const [healthValue, coverageValue, timelineValue] = await Promise.all([invoke('health'), invoke('coverage'), invoke('timeline', { filter: { limit: observationLimit } })]);
+    if (version !== refreshVersion) return;
+    observations = mergeObservations(pendingLive, timelineValue.events || []);
     renderHealth(healthValue); renderCoverage(coverageValue); renderActive(timelineValue.history_complete);
   } catch (error) {
+    if (version !== refreshVersion) return;
     health.innerHTML = '<span class="badge warning">collector unavailable</span>';
     coverage.innerHTML = '<span class="badge warning">coverage unavailable</span>';
     timeline.innerHTML = `<div class="error">${escapeHtml(error)}</div>`;
+  } finally {
+    if (version === refreshVersion) pendingLive = null;
   }
 }
 
 async function attachLive() {
   liveUnlisten = await listen('observation-live', event => {
-    observations = [{ ...event.payload.observation, cursor: event.payload.cursor }, ...observations].slice(0, 200);
+    const observation = { ...event.payload.observation, cursor: event.payload.cursor };
+    observations = mergeObservations([observation], observations);
+    if (pendingLive) pendingLive = mergeObservations([observation], pendingLive);
     renderActive(false);
   });
 }
