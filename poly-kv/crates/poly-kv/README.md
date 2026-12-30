@@ -2,6 +2,10 @@
 
 Shared KV-cache pool primitives with typed shapes, per-reader access, explicit exact fallback, quality checks, and receipts.
 
+## Upgrading from 0.1.0-alpha.3
+
+This release is not API-compatible. It removes the features `fib`, `full-stack`, `gpu`, `gpu_codebook_lookup`, `parallel_pool`, `temporal-truth`, `turbo` and `typed-ids`.
+
 ## Install from crates.io
 
 This crate is published as a prerelease:

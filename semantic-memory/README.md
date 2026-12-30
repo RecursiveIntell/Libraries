@@ -12,11 +12,13 @@ Local-first hybrid retrieval for Rust, with SQLite as authoritative state and re
 
 | Contract fact | Current value |
 | --- | --- |
-| Crate version | `0.5.15` |
+| Crate version | `0.7.0` |
 | Minimum Rust version | `1.75` |
 | Default Cargo feature | `usearch-backend` |
 | Maximum schema version | `39` |
 | License | Apache-2.0 |
+
+> **Upgrading from 0.5.15:** 0.7.0 has breaking API changes, including new fields on public structs and new enum variants.
 
 ## What the crate owns
 
@@ -41,7 +43,7 @@ Local-first hybrid retrieval for Rust, with SQLite as authoritative state and re
 
 ```toml
 [dependencies]
-semantic-memory = "0.5.15"
+semantic-memory = "0.7.0"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
@@ -49,7 +51,7 @@ The default build enables `usearch-backend`. For an exact pure-Rust backend with
 
 ```toml
 [dependencies]
-semantic-memory = { version = "0.5.15", default-features = false, features = ["brute-force"] }
+semantic-memory = { version = "0.7.0", default-features = false, features = ["brute-force"] }
 ```
 
 ## Quick start

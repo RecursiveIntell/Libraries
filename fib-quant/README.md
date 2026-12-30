@@ -12,6 +12,8 @@ This crate is an alpha research implementation. It does not claim production KV-
 
 fib-quant provides CPU reference paths for spherical-block quantization, deterministic profiles, authenticated receipts, and an optional typed KV artifact contract. Size and quality outcomes depend on the tensor shape, profile, fallback policy, and metadata overhead.
 
+> **Upgrading from 0.1.0-beta.4:** this alpha is not API-compatible. It removes the `compat`, `gpu`, `gpu_codebook_lookup`, `mmap` and `parallel` features and the C kernels.
+
 ## Where It Fits
 
 fib-quant supplies an optional value codec for the experimental [PolyKV pool](../poly-kv/README.md). It can encode shared pool artifacts when that adapter and its quality budget are explicitly selected:
