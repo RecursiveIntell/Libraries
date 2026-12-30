@@ -2,6 +2,8 @@
 
 Model-aware batch processing queue with ETA estimation for Tauri applications.
 
+> **Upgrading from 0.2.0:** 0.3.0 is a new release line. Treat it as not API-compatible with 0.2.0; some public types, or types re-used from other workspace crates, may have changed.
+
 ## Example
 
 ```rust

@@ -10,7 +10,7 @@ keywords = ["tauri", "queue", "jobs", "background-processing", "async"]
 categories = ["asynchronous", "database"]
 
 [dependencies]
-job-queue = { path = "../job-queue" }
+job-queue = { version = "0.2.0", path = "../job-queue" }
 tauri = "2"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

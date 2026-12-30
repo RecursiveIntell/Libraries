@@ -1,6 +1,6 @@
 [package]
 name = "receipt-bench"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Replayable benchmark substrate for semantic search, compression, and memory operations"
 readme = "README.md"

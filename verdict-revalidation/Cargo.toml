@@ -5,10 +5,10 @@ edition = "2021"
 publish = false
 
 [dependencies]
-patch-verdict-ledger = { path = "../patch-verdict-ledger" }
-llm-patch-loop = { path = "../llm-patch-loop" }
-agent-graph = { path = "../agent-graph", features = ["checkpointing"] }
-claim-ledger = { path = "../claim-ledger" }
+patch-verdict-ledger = { version = "0.1.0", path = "../patch-verdict-ledger" }
+llm-patch-loop = { version = "0.1.0", path = "../llm-patch-loop" }
+agent-graph = { version = "0.2.0", path = "../agent-graph", features = ["checkpointing"] }
+claim-ledger = { version = "0.3.0", path = "../claim-ledger" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -63,26 +63,26 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 assurance-runtime = { version = "0.1.0", path = "../assurance-runtime" }
 attestation-exchange = { version = "0.1.0", path = "../attestation-exchange" }
-authority-delegation = { version = "0.1.0", path = "../authority-delegation" }
+authority-delegation = { version = "0.1.1", path = "../authority-delegation" }
 constraint-compiler = { version = "0.1.0", path = "../constraint-compiler" }
 contract-schema-gen = { version = "0.1.0", path = "../contract-schema-gen" }
-federated-settlement = { version = "0.1.0", path = "../federated-settlement" }
-forge-memory-bridge = { version = "0.1.0", path = "../forge-memory-bridge" }
-kernel-execution = { version = "0.1.0", path = "../kernel-execution" }
-kernel-conformance = { version = "0.1.0", path = "../kernel-conformance" }
-kernel-oracles = { version = "0.1.0", path = "../kernel-oracles" }
-knowledge-runtime = { version = "0.1.0", path = "../knowledge-runtime" }
-llm-tool-runtime = { version = "0.1.0", path = "../llm-tool-runtime" }
+federated-settlement = { version = "0.2.0", path = "../federated-settlement" }
+forge-memory-bridge = { version = "0.1.2", path = "../forge-memory-bridge" }
+kernel-execution = { version = "0.2.0", path = "../kernel-execution" }
+kernel-conformance = { version = "0.2.0", path = "../kernel-conformance" }
+kernel-oracles = { version = "0.2.0", path = "../kernel-oracles" }
+knowledge-runtime = { version = "0.2.0", path = "../knowledge-runtime" }
+llm-tool-runtime = { version = "0.1.2", path = "../llm-tool-runtime" }
 mechanism-runtime = { version = "0.1.0", path = "../mechanism-runtime" }
 recursive-kernel-core = { version = "0.1.0", path = "../recursive-kernel-core" }
 remote-oracle-admission = { version = "0.1.0", path = "../remote-oracle-admission" }
 semantic-memory = { version = "0.7.0", path = "../semantic-memory", default-features = false, features = ["brute-force"] }
-semantic-memory-forge = { version = "0.1.0", path = "../semantic-memory-forge" }
-stack-ids = { version = "0.1.0", path = "../stack-ids" }
-verification-adjudication = { version = "0.1.0", path = "../verification-adjudication" }
+semantic-memory-forge = { version = "0.1.2", path = "../semantic-memory-forge" }
+stack-ids = { version = "0.1.4", path = "../stack-ids" }
+verification-adjudication = { version = "0.1.1", path = "../verification-adjudication" }
 verification-calibration = { version = "0.1.0", path = "../verification-calibration" }
-verification-control = { version = "0.1.0", path = "../verification-control" }
-verification-policy = { version = "0.1.0", path = "../verification-policy" }
+verification-control = { version = "0.1.1", path = "../verification-control" }
+verification-policy = { version = "0.2.0", path = "../verification-policy" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

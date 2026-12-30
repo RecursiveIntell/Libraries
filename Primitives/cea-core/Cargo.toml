@@ -1,6 +1,7 @@
 [package]
 name = "cea-core"
 version = "0.1.0"
+description = "cea-core — RecursiveIntell Forge primitive"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"

@@ -4,6 +4,8 @@ Version 0.2.0 starter plan for the AiDENs `research-workbench` profile. It enabl
 
 Web results are leads, not verified citations. This crate defines a plan; it does not itself perform searches, verify sources, or write reports. Keenable is the only built-in search provider.
 
+> **Upgrading from 0.1.0:** 0.2.0 is a new release line. Treat it as not API-compatible with 0.1.0; some public types, or types re-used from other workspace crates, may have changed.
+
 ## Release notes
 
 ### 0.2.0

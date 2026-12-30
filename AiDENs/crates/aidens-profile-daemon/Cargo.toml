@@ -12,4 +12,4 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aidens-contracts = { version = "0.1.0", path = "../aidens-contracts" }
+aidens-contracts = { version = "0.2.0", path = "../aidens-contracts" }

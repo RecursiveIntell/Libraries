@@ -1,6 +1,7 @@
 [package]
 name = "aidens-testkit"
-version = "0.1.0"
+version = "0.2.0"
+description = "Independent reference interpreters for semantic conformance tests"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aidens-contracts = { path = "../aidens-contracts" }
+aidens-contracts = { version = "0.2.0", path = "../aidens-contracts" }
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true

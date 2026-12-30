@@ -1,6 +1,6 @@
 [package]
 name = "scr-runtime-compression"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.75"
 description = "Experimental dispatch and exact-fallback adapter for semantic-memory compression; no TurboQuant/FibQuant decoders are registered by default"
@@ -14,10 +14,10 @@ categories = ["compression", "encoding"]
 serde = { version = "1", features = ["derive"] }
 thiserror = "1"
 chrono = { version = "0.4", features = ["serde"] }
-quant-governor = { version = "0.1.1", path = "../quant-governor" }
+quant-governor = { version = "0.2.0", path = "../quant-governor" }
 
 # Optional codec dependencies — brought in by feature flags
-turbo-quant = { version = "0.2.0", path = "../turbo-quant", optional = true }
+turbo-quant = { version = "0.2.4", path = "../turbo-quant", optional = true }
 # Preserve the registry beta decode API. Libraries targets the distinct
 # 0.2 development line with explicit digest verification.
 fib-quant = { version = "0.1.0-beta.1", optional = true }

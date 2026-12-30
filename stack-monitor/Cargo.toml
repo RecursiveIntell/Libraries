@@ -15,13 +15,13 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-stack-ids = { version = "0.1.3", path = "../stack-ids" }
+stack-ids = { version = "0.1.4", path = "../stack-ids" }
 stack-observation = { version = "0.1.0", path = "../stack-observation" }
 llm-pipeline = { version = "0.3.0", path = "../llm-pipeline" }
 chrono = { workspace = true, features = ["serde"] }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
-llm-tool-runtime = { version = "0.1.0", path = "../llm-tool-runtime", optional = true }
+llm-tool-runtime = { version = "0.1.2", path = "../llm-tool-runtime", optional = true }
 semantic-memory = { version = "0.7.0", path = "../semantic-memory", default-features = false, features = ["brute-force"], optional = true }
 anyhow = "1"
 uuid = { workspace = true, features = ["v4"] }

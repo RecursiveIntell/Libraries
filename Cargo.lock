@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "agent-guard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "ai-batch-queue"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "authority-delegation"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -434,7 +434,7 @@ checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitemporal-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "check-runner-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "comfyui-rs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "rand 0.9.5",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "federated-settlement"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -2331,7 +2331,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forge-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "forge-memory-bridge"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "schemars 0.8.22",
@@ -2386,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "forge-pilot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assurance-runtime",
  "attestation-exchange",
@@ -3816,7 +3816,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "constitutional-memory",
@@ -3847,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-execution"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "constraint-compiler",
  "recursive-kernel-core",
@@ -3859,7 +3859,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-oracles"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "constraint-compiler",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "knowledge-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-evidence-workbench",
  "bitemporal-runtime",
@@ -5363,7 +5363,7 @@ dependencies = [
 
 [[package]]
 name = "profile-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assurance-runtime",
  "attestation-exchange",
@@ -5518,7 +5518,7 @@ dependencies = [
 
 [[package]]
 name = "quant-governor"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -5796,7 +5796,7 @@ checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "receipt-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -6364,7 +6364,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scr-runtime-compression"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "fib-quant 0.1.0-beta.4",
@@ -6466,7 +6466,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-memory-forge"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "proptest",
@@ -6949,7 +6949,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stack-ids"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "blake3",
  "chrono",
@@ -8382,7 +8382,7 @@ dependencies = [
 
 [[package]]
 name = "verification-adjudication"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -8406,7 +8406,7 @@ dependencies = [
 
 [[package]]
 name = "verification-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "llm-tool-runtime",
@@ -8419,7 +8419,7 @@ dependencies = [
 
 [[package]]
 name = "verification-policy"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "llm-tool-runtime",

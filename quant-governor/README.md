@@ -10,6 +10,8 @@ Policy-driven codec routing for governed compression.
 
 The diagram summarizes the boundary of this crate: it routes requests and represents outcomes; it does not perform the underlying encoding or decoding.
 
+> **Upgrading from 0.1.1:** 0.2.0 is a new release line. Treat it as not API-compatible with 0.1.1; some public types, or types re-used from other workspace crates, may have changed.
+
 ## What it gives you
 
 - A single public entry point, [`evaluate`], for policy-driven codec selection.

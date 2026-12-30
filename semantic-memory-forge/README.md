@@ -67,7 +67,7 @@ can validate, transform, import, and audit without inventing missing truth.
 
 ```toml
 [dependencies]
-semantic-memory-forge = "0.1.1"
+semantic-memory-forge = "0.1.2"
 ```
 
 ## Quick start

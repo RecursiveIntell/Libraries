@@ -1,6 +1,7 @@
 [package]
 name = "aidens-config"
-version = "0.1.0"
+version = "0.2.0"
+description = "Config loading, validation, redaction, and atomic apply planning"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aidens-contracts = { path = "../aidens-contracts" }
+aidens-contracts = { version = "0.2.0", path = "../aidens-contracts" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
@@ -19,4 +20,4 @@ thiserror.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-aidens-testkit = { path = "../aidens-testkit" }
+aidens-testkit = { version = "0.2.0", path = "../aidens-testkit" }

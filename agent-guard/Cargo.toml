@@ -1,6 +1,8 @@
 [package]
 name = "agent-guard"
-version = "0.1.0"
+version = "0.1.1"
+license = "Apache-2.0"
+description = "Linux control plane for AI agent security — trait surface and receipt types for BPF LSM, cgroup v2, Landlock, and seccomp sandboxing"
 repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.75"
@@ -15,7 +17,7 @@ serde_json = "1.0"
 thiserror = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 blake3 = { workspace = true }
-effect-signature = { path = "../Primitives/effect-signature" }
+effect-signature = { version = "0.1.0", path = "../Primitives/effect-signature" }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tokio = { version = "1.0", optional = true, features = ["sync"] }

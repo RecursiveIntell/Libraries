@@ -4,6 +4,8 @@ Version 0.2.0 starter plan for the AiDENs `autonomous-daemon` profile. This crat
 
 This profile is a starter-local surface, not a supervised unattended daemon implementation.
 
+> **Upgrading from 0.1.0:** 0.2.0 is a new release line. Treat it as not API-compatible with 0.1.0; some public types, or types re-used from other workspace crates, may have changed.
+
 ## Release notes
 
 ### 0.2.0

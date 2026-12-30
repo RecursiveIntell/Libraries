@@ -1,6 +1,6 @@
 [package]
 name = "kernel-execution"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75.0"
 description = "Deterministic K2 execution baseline for recursive inference graphs"
@@ -10,11 +10,11 @@ repository = "https://github.com/RecursiveIntell/Libraries"
 documentation = "https://docs.rs/kernel-execution"
 
 [dependencies]
-constraint-compiler = { path = "../constraint-compiler" }
-recursive-kernel-core = { path = "../recursive-kernel-core" }
+constraint-compiler = { version = "0.1.0", path = "../constraint-compiler" }
+recursive-kernel-core = { version = "0.1.0", path = "../recursive-kernel-core" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-stack-ids = { path = "../stack-ids" }
+stack-ids = { version = "0.1.4", path = "../stack-ids" }
 schemars = { workspace = true }
 
 # LIB-005: inherit workspace lint policy

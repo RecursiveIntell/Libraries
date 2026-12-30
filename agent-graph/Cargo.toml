@@ -32,10 +32,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 # Logging
 tracing = "0.1"
-stack-observation = { path = "../stack-observation" }
+stack-observation = { version = "0.1.0", path = "../stack-observation" }
 
 # Shared identity/trace primitives
-stack-ids = { path = "../stack-ids" }
+stack-ids = { version = "0.1.4", path = "../stack-ids" }
 
 [dev-dependencies]
 tokio-test = "0.4"

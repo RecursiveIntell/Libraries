@@ -9,7 +9,7 @@ name = "claim-ledger-mcp"
 path = "src/main.rs"
 
 [dependencies]
-claim-ledger = { path = "../claim-ledger" }
+claim-ledger = { version = "0.3.0", path = "../claim-ledger" }
 rmcp = { version = "3.9", features = ["server", "transport-io"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive"] }

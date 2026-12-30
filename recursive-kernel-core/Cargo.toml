@@ -11,7 +11,7 @@ documentation = "https://docs.rs/recursive-kernel-core"
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
-stack-ids = { path = "../stack-ids" }
+stack-ids = { version = "0.1.4", path = "../stack-ids" }
 schemars = { workspace = true }
 
 [dev-dependencies]

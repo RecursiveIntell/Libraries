@@ -10,7 +10,7 @@ license = "MIT"
 chrono = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 schemars = { workspace = true }
-stack-ids = { path = "../stack-ids" }
+stack-ids = { version = "0.1.4", path = "../stack-ids" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

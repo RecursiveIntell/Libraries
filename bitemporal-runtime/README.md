@@ -2,6 +2,8 @@
 
 Bitemporal truth primitives for append-supersede temporal data.
 
+> **Upgrading from 0.1.0:** 0.2.0 is a new release line. Treat it as not API-compatible with 0.1.0; some public types, or types re-used from other workspace crates, may have changed.
+
 ## Overview
 
 This crate provides first-class support for bitemporal data modeling:
