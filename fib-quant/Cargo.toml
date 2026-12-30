@@ -25,6 +25,9 @@ include = [
     "examples/**",
     "docs/compression/**",
     "docs/kv/**",
+    "!/docs/compression/FIBQUANT_SOURCE_BASIS.md",
+    "!/docs/kv/KV_PRODUCTION_READINESS_REPORT.md",
+    "!/docs/kv/KV_SOURCE_INVENTORY.md",
 ]
 
 [features]

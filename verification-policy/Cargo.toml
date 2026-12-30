@@ -1,6 +1,6 @@
 [package]
 name = "verification-policy"
-version = "0.1.0"
+version = "0.1.1"
 repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.75.0"
@@ -9,12 +9,12 @@ license = "MIT"
 
 [dependencies]
 chrono = { workspace = true }
-llm-tool-runtime = { path = "../llm-tool-runtime" }
+llm-tool-runtime = { version = "0.1.1", path = "../llm-tool-runtime" }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-stack-ids = { path = "../stack-ids" }
-verification-control = { path = "../verification-control" }
+stack-ids = { version = "0.1.3", path = "../stack-ids" }
+verification-control = { version = "0.1.0", path = "../verification-control" }
 
 # LIB-005: inherit workspace lint policy
 [lints]

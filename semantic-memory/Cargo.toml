@@ -7,6 +7,24 @@ description = "Local-first hybrid semantic search (SQLite + FTS5 + usearch 2.25)
 license = "Apache-2.0"
 authors = ["Josh Stevenson <j.stevenson.cs@gmail.com>"]
 readme = "README.md"
+include = [
+    "/src/**",
+    "/tests/**",
+    "/examples/**",
+    "!/examples/rebuild_hnsw.rs",
+    "/migrations/**",
+    "/c-kernels/**",
+    "/scripts/check_governance_test_gate.sh",
+    "/tools/scifact_eval/**",
+    "/docs/*.md",
+    "/docs/assets/**",
+    "/docs/evaluation/**",
+    "/build.rs",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/RELEASE_GATES.md",
+    "/LICENSE",
+]
 repository = "https://github.com/RecursiveIntell/Libraries"
 homepage = "https://github.com/RecursiveIntell/Libraries"
 documentation = "https://docs.rs/semantic-memory"
