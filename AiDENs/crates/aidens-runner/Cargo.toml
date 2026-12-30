@@ -17,7 +17,7 @@ aidens-receipts = { version = "0.2.0", path = "../aidens-receipts" }
 aidens-governance-kit = { version = "0.2.0", path = "../aidens-governance-kit" }
 aidens-provider-kit = { version = "0.2.0", path = "../aidens-provider-kit" }
 aidens-contracts = { version = "0.2.0", path = "../aidens-contracts" }
-aidens-tool-kit = { version = "0.1.0", path = "../aidens-tool-kit" }
+aidens-tool-kit = { version = "0.2.0", path = "../aidens-tool-kit" }
 aidens-permit-kit = { version = "0.2.0", path = "../aidens-permit-kit" }
 aidens-budget-kit = { version = "0.1.0", path = "../aidens-budget-kit" }
 aidens-boundary-kit = { version = "0.2.0", path = "../aidens-boundary-kit" }

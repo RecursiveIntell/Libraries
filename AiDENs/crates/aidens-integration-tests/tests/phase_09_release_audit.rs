@@ -89,39 +89,40 @@ fn assert_root_manifest_keeps_canonical_stack_dependencies(root: &Path) {
     // Derive the required semantic-memory version from the sibling crate so
     // that bumping semantic-memory does not leave this release-truth
     // assertion stale (the AiDENs workspace resolves it by path regardless).
-    let semantic_memory_manifest = fs::read_to_string(
-        root.parent()
-            .expect("libraries root")
-            .join("semantic-memory/Cargo.toml"),
-    )
-    .expect("semantic-memory manifest");
-    let semantic_memory_version = semantic_memory_manifest
-        .lines()
-        .find_map(|line| {
-            line.trim()
-                .strip_prefix("version = \"")
-                .and_then(|rest| rest.strip_suffix('"'))
-        })
-        .expect("semantic-memory version");
-
-    for dependency in [
-        r#"stack-ids = { version = "0.1.0", path = "../stack-ids" }"#.to_string(),
-        r#"semantic-memory-forge = { version = "0.1.0", path = "../semantic-memory-forge" }"#
-            .to_string(),
-        r#"forge-memory-bridge = { version = "0.1.0", path = "../forge-memory-bridge" }"#
-            .to_string(),
-        format!(
-            r#"semantic-memory = {{ version = "{semantic_memory_version}", path = "../semantic-memory""#
-        ),
-        r#"knowledge-runtime = { version = "0.1.0", path = "../knowledge-runtime" }"#.to_string(),
-        r#"llm-tool-runtime = { version = "0.1.0", path = "../llm-tool-runtime" }"#.to_string(),
-        r#"verification-control = { version = "0.1.0", path = "../verification-control" }"#
-            .to_string(),
-        r#"kernel-conformance = { version = "0.1.0", path = "../kernel-conformance" }"#.to_string(),
+    // Each requirement must name the sibling crate's current release line.
+    for name in [
+        "stack-ids",
+        "semantic-memory-forge",
+        "forge-memory-bridge",
+        "semantic-memory",
+        "knowledge-runtime",
+        "llm-tool-runtime",
+        "verification-control",
+        "kernel-conformance",
     ] {
+        let sibling = fs::read_to_string(
+            root.parent()
+                .expect("stack root")
+                .join(name)
+                .join("Cargo.toml"),
+        )
+        .expect("sibling manifest");
+        let version = sibling
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("version = \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+            })
+            .expect("sibling version");
+        let line = version.rsplit_once('.').expect("semantic version").0;
+        let prefix = format!("{name} = {{ version = \"{line}.");
+        let path = format!("path = \"../{name}\"");
         assert!(
-            manifest.contains(&dependency),
-            "workspace manifest must retain canonical dependency {dependency}"
+            manifest
+                .lines()
+                .any(|entry| entry.starts_with(&prefix) && entry.contains(&path)),
+            "workspace manifest must retain canonical dependency {name} on {line}.x"
         );
     }
 }

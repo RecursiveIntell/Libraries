@@ -47,15 +47,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
-name = "bincode"
-version = "1.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -114,12 +105,12 @@ dependencies = [
 
 [[package]]
 name = "cea-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "bincode",
  "blake3",
  "check-runner",
  "petgraph",
+ "postcard",
  "serde",
  "serde_json",
  "thiserror",
@@ -129,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "cea-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cea-core",
  "cea-store",
@@ -143,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "cea-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cea-core",
  "check-runner",
@@ -159,7 +150,7 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "check-runner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "check-runner-sys",
@@ -196,6 +187,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -224,6 +224,18 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "equivalent"
@@ -291,7 +303,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forge-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glob",
  "proptest",
@@ -548,6 +560,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
+]
+
+[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -731,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-workspace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "forge-policy",
  "proptest",
@@ -829,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "stabilizer-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
  "typed-patch",
@@ -938,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "typed-patch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "forge-policy",
  "proptest",

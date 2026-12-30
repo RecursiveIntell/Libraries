@@ -39,7 +39,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "stack-observation",
  "thiserror 2.0.20",
  "tokio",
@@ -130,7 +130,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tauri",
  "tempfile",
  "thiserror 2.0.20",
@@ -321,7 +321,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
 ]
 
@@ -779,12 +779,12 @@ dependencies = [
 
 [[package]]
 name = "cea-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "bincode 1.3.3",
  "blake3",
  "check-runner",
  "petgraph",
+ "postcard",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "cea-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cea-core",
  "cea-store",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "cea-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cea-core",
  "check-runner",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "check-runner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "check-runner-sys",
@@ -1086,7 +1086,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
  "tokio",
  "tokio-tungstenite",
@@ -1152,7 +1152,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
 ]
 
@@ -1167,7 +1167,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -1857,7 +1857,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -1997,7 +1997,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
 ]
 
@@ -2181,7 +2181,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -2360,7 +2360,7 @@ dependencies = [
  "serde_json",
  "similar",
  "stabilizer-core",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -2379,7 +2379,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
  "uuid",
 ]
@@ -2413,7 +2413,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "forge-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glob",
  "proptest",
@@ -3763,7 +3763,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -3836,7 +3836,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde_json",
  "spec-execution",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "tokio",
  "verification-adjudication",
@@ -3854,7 +3854,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -3871,7 +3871,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -3903,7 +3903,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -4115,7 +4115,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "stack-ids",
+ "stack-ids 0.1.4",
  "stack-observation",
  "tempfile",
  "thiserror 2.0.20",
@@ -4148,7 +4148,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -4258,7 +4258,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
 ]
 
@@ -5374,7 +5374,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
  "tracing",
  "verification-policy",
@@ -5814,7 +5814,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -5913,7 +5913,7 @@ dependencies = [
  "attestation-exchange",
  "schemars 0.8.22",
  "serde",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -6021,6 +6021,25 @@ dependencies = [
  "reqwest 0.13.4",
  "thiserror 2.0.20",
  "tower-service",
+]
+
+[[package]]
+name = "ri-agent-graph"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "729492177fc397e8e14f16a5b6fcca7aa88e72848221f41d081fc117373c87bb"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "stack-ids 0.1.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -6272,7 +6291,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-workspace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "forge-policy",
  "proptest",
@@ -6453,7 +6472,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokenizers",
@@ -6473,7 +6492,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
  "tracing",
  "uuid",
@@ -6906,7 +6925,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tracing",
 ]
 
@@ -6934,7 +6953,7 @@ dependencies = [
 
 [[package]]
 name = "stabilizer-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.20",
  "typed-patch",
@@ -6950,6 +6969,21 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stack-ids"
 version = "0.1.4"
+dependencies = [
+ "blake3",
+ "chrono",
+ "ryu-js",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "stack-ids"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fb7b56e63358b7042d726c120ecd53b6f187f7aab5dfcbeee47bd6f9778c570"
 dependencies = [
  "blake3",
  "chrono",
@@ -6977,7 +7011,7 @@ dependencies = [
  "semantic-memory",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "stack-observation",
  "tempfile",
  "thiserror 2.0.20",
@@ -7390,7 +7424,7 @@ dependencies = [
  "job-queue",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tauri",
  "tempfile",
  "tokio",
@@ -8129,7 +8163,7 @@ checksum = "8464ec13c3691491391d9fce00f6416c9a48e46972f72d7865688be2080192c9"
 
 [[package]]
 name = "typed-patch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "forge-policy",
  "proptest",
@@ -8368,11 +8402,11 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 name = "verdict-revalidation"
 version = "0.1.0"
 dependencies = [
- "agent-graph",
  "blake3",
  "claim-ledger",
  "llm-patch-loop",
  "patch-verdict-ledger",
+ "ri-agent-graph",
  "serde",
  "serde_json",
  "tempfile",
@@ -8387,7 +8421,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "verification-calibration",
  "verification-control",
  "verification-policy",
@@ -8400,7 +8434,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "verification-control",
 ]
 
@@ -8414,7 +8448,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -8426,7 +8460,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "verification-control",
 ]
 

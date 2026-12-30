@@ -1,11 +1,10 @@
 [package]
 name = "forge-policy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
 readme = "README.md"
-publish = false
 description = "Workspace and database safety policy primitives for forge-engine"
 
 [dependencies]

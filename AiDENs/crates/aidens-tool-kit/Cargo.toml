@@ -1,6 +1,6 @@
 [package]
 name = "aidens-tool-kit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tool registry, exposure planning, and safe sandbox-validated dispatch"
 repository.workspace = true
 edition.workspace = true
@@ -16,8 +16,8 @@ aidens-contracts = { version = "0.2.0", path = "../aidens-contracts" }
 aidens-permit-kit = { version = "0.2.0", path = "../aidens-permit-kit" }
 aidens-security-kit = { version = "0.2.0", path = "../aidens-security-kit" }
 # Owner crates for aidens:patch-verify:1 (wired, not copied).
-agent-graph = { version = "0.2.0", path = "../../../agent-graph", features = ["checkpointing"] }
-check-runner = { version = "0.1.0", path = "../../../Primitives/check-runner" }
+agent-graph = { package = "ri-agent-graph", version = "0.3.0", features = ["checkpointing"] }
+check-runner = { version = "0.2.0", path = "../../../Primitives/check-runner" }
 llm-patch-loop = { version = "0.1.0", path = "../../../llm-patch-loop" }
 patch-verdict-ledger = { version = "0.1.0", path = "../../../patch-verdict-ledger" }
 verdict-revalidation = { version = "0.1.0", path = "../../../verdict-revalidation" }

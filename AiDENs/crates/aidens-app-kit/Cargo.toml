@@ -23,7 +23,7 @@ aidens-profile-memory = { version = "0.2.0", path = "../aidens-profile-memory" }
 aidens-profile-research = { version = "0.2.0", path = "../aidens-profile-research" }
 aidens-provider-kit = { version = "0.2.0", path = "../aidens-provider-kit" }
 aidens-receipts = { version = "0.2.0", path = "../aidens-receipts" }
-aidens-tool-kit = { version = "0.1.0", path = "../aidens-tool-kit" }
+aidens-tool-kit = { version = "0.2.0", path = "../aidens-tool-kit" }
 serde.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true

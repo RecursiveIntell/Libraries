@@ -18,7 +18,7 @@ path = "src/bin/aidens.rs"
 
 [dependencies]
 aidens-app-kit = { version = "0.2.0", path = "../aidens-app-kit" }
-check-runner = { version = "0.1.0", path = "../../../Primitives/check-runner" }
+check-runner = { version = "0.2.0", path = "../../../Primitives/check-runner" }
 aidens-budget-kit = { version = "0.1.0", path = "../aidens-budget-kit" }
 aidens-boundary-kit = { version = "0.2.0", path = "../aidens-boundary-kit" }
 aidens-capability-kit = { version = "0.1.1", path = "../aidens-capability-kit" }
@@ -31,7 +31,7 @@ aidens-plan-kit = { version = "0.1.1", path = "../aidens-plan-kit" }
 aidens-provider-kit = { version = "0.2.0", path = "../aidens-provider-kit" }
 aidens-receipts = { version = "0.2.0", path = "../aidens-receipts" }
 aidens-runner = { version = "0.2.0", path = "../aidens-runner" }
-aidens-tool-kit = { version = "0.1.0", path = "../aidens-tool-kit" }
+aidens-tool-kit = { version = "0.2.0", path = "../aidens-tool-kit" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

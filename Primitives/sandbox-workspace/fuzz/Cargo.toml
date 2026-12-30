@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-sandbox-workspace = { version = "0.1.0", path = ".." }
+sandbox-workspace = { version = "0.2.0", path = ".." }
 tempfile = "3"
 
 [[bin]]
