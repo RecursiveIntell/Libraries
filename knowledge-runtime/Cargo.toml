@@ -30,7 +30,7 @@ uuid = { workspace = true, features = ["v4"] }
 schemars = { workspace = true }
 
 [dev-dependencies]
-agent-evidence-workbench = { version = "0.1.0", path = "../agent-evidence-workbench" }
+agent-evidence-workbench = { path = "../agent-evidence-workbench" }
 claim-ledger = { version = "0.3.0", path = "../claim-ledger" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile = { workspace = true }
