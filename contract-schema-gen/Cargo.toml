@@ -1,11 +1,10 @@
 [package]
 name = "contract-schema-gen"
-version = "0.1.0"
+version = "0.2.0"
 description = "Generate JSON schemas for RecursiveIntell contract and proof runtime types"
 edition = "2021"
 rust-version = "1.75.0"
 license = "MIT"
-publish = false
 
 [dependencies]
 assurance-runtime = { version = "0.1.0", path = "../assurance-runtime" }

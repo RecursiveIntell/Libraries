@@ -2,6 +2,8 @@
 
 Canonical JSON schema generator for the supported release lane.
 
+> **Upgrading from 0.1.0:** 0.2.0 is a new release line. Treat it as not API-compatible with 0.1.0; it is built against newer releases of the workspace crates.
+
 ## Usage
 
 ```rust

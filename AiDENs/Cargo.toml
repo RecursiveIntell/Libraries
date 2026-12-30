@@ -65,7 +65,7 @@ assurance-runtime = { version = "0.1.0", path = "../assurance-runtime" }
 attestation-exchange = { version = "0.1.0", path = "../attestation-exchange" }
 authority-delegation = { version = "0.1.1", path = "../authority-delegation" }
 constraint-compiler = { version = "0.1.0", path = "../constraint-compiler" }
-contract-schema-gen = { version = "0.1.0", path = "../contract-schema-gen" }
+contract-schema-gen = { version = "0.2.0", path = "../contract-schema-gen" }
 federated-settlement = { version = "0.2.0", path = "../federated-settlement" }
 forge-memory-bridge = { version = "0.1.2", path = "../forge-memory-bridge" }
 kernel-execution = { version = "0.2.0", path = "../kernel-execution" }
