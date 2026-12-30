@@ -56,7 +56,7 @@ fn make_request(message_count: usize) -> CompactRequest {
             1 => format!("Decision: store receipt {idx} with exact fallback and allocation plan."),
             2 => format!("This likely connects to speculative graph-edge material {idx}."),
             3 => {
-                format!("/home/sikmindz/project/src/file_{idx}.rs changed; cargo test should pass.")
+                format!("/home/user/project/src/file_{idx}.rs changed; cargo test should pass.")
             }
             _ => format!(
                 "verbose tool output {idx}: {}",

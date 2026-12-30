@@ -19,7 +19,7 @@ import re
 import urllib.request
 
 OLLAMA_URL = "http://127.0.0.1:11434/v1/chat/completions"
-CRATE_DIR = "/home/sikmindz/Coding/Libraries/context-governor"
+CRATE_DIR = "/home/user/Coding/Libraries/context-governor"
 RESULTS_DIR = os.path.join(CRATE_DIR, "multi_cycle_results")
 
 # ── Conversation phases (new messages added between each cycle) ──────────

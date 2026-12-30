@@ -185,11 +185,11 @@ fn make_request(message_count: usize, target_tokens: usize) -> CompactRequest {
         };
         let content = match idx {
             17 => format!(
-                "error[E{message_count}17]: CG_ERROR_{message_count}_17 failed in /home/sikmindz/project/src/cg_case_{message_count}.rs\n{}",
+                "error[E{message_count}17]: CG_ERROR_{message_count}_17 failed in /home/user/project/src/cg_case_{message_count}.rs\n{}",
                 "stack frame ".repeat(120)
             ),
             41 => format!(
-                "Source: verified receipt CG_RECEIPT_{message_count}_41 at /home/sikmindz/project/receipts/cg_{message_count}.json"
+                "Source: verified receipt CG_RECEIPT_{message_count}_41 at /home/user/project/receipts/cg_{message_count}.json"
             ),
             73 => format!(
                 "Unresolved question: should CG_QUESTION_{message_count}_73 use hard cascade for strict budget adapters?"
@@ -202,7 +202,7 @@ fn make_request(message_count: usize, target_tokens: usize) -> CompactRequest {
                 "Decision: CG_DECISION_{message_count}_{idx} keep fallback refs for omitted tool output."
             ),
             _ if idx % 11 == 0 => format!(
-                "/home/sikmindz/project/src/cg_file_{message_count}_{idx}.rs changed; cargo test should pass."
+                "/home/user/project/src/cg_file_{message_count}_{idx}.rs changed; cargo test should pass."
             ),
             _ if idx % 7 == 0 => format!(
                 "tool output {idx}: {}",
@@ -242,7 +242,7 @@ fn make_probes(message_count: usize) -> Vec<String> {
         format!("CG_GATE_{message_count}"),
         format!("CG_DECISION_{message_count}"),
         format!("CG_ERROR_{message_count}_17"),
-        format!("/home/sikmindz/project/src/cg_case_{message_count}.rs"),
+        format!("/home/user/project/src/cg_case_{message_count}.rs"),
         format!("CG_RECEIPT_{message_count}_41"),
         format!("CG_QUESTION_{message_count}_73"),
     ]
