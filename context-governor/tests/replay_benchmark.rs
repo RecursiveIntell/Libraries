@@ -158,7 +158,8 @@ fn aggressive_replay_compaction_hits_budget_without_losing_exact_recovery() {
     );
     let long_path_evidence = format!(
         "Evidence receipt: /home/user/Coding/Libraries/context-governor/docs/eval-harness.md\n{}",
-        "path-heavy evidence line /home/user/Coding/Libraries/context-governor/README.md\n".repeat(800)
+        "path-heavy evidence line /home/user/Coding/Libraries/context-governor/README.md\n"
+            .repeat(800)
     );
     let messages = vec![
         msg("system", "You are a coding agent."),
