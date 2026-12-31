@@ -8370,6 +8370,7 @@ version = "0.1.0"
 dependencies = [
  "agent-graph",
  "blake3",
+ "check-runner",
  "claim-ledger",
  "llm-patch-loop",
  "patch-verdict-ledger",
