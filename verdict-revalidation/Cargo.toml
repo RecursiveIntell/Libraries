@@ -18,6 +18,8 @@ blake3 = { workspace = true }
 thiserror = "1"
 
 [dev-dependencies]
+# Turns on the container backend for the contained example; the library default is unchanged.
+check-runner = { path = "../Primitives/check-runner", features = ["container"] }
 tempfile = "3"
 
 [lints]
