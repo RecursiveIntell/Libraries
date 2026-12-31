@@ -5,7 +5,7 @@
 use agent_graph::applicability::{ApplicabilityState, DependencyKind};
 use llm_patch_loop::LoopConfig;
 use patch_verdict_ledger::Outcome;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use verdict_revalidation::*;
 
 const GOOD: &str = r#"{"patch_id":"6f1c2a52-8a7e-4e0a-9d43-0a6c1e2f9b11","summary":"fix add","notes":[],
@@ -21,9 +21,9 @@ fn fixture_copy() -> tempfile::TempDir {
     dir
 }
 
-fn dep(path: &PathBuf) -> DeclaredDep {
+fn dep(path: &Path) -> DeclaredDep {
     DeclaredDep {
-        path: path.clone(),
+        path: path.to_path_buf(),
         kind: DependencyKind::ReadFootprint,
     }
 }
