@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agent_graph::consumer_bridge::{
-    project_execution_fact_for_application, ApplicationGrantV1, ConsumerBridgeError,
-    ConsumerRequestV1, ExecutionFactV1, InMemoryConsumerOwners,
+    acknowledge_execution_consumption, project_execution_fact_for_application, ApplicationGrantV1,
+    ConsumerAcknowledgementRequestV1, ConsumerBridgeError, ConsumerRequestV1, ExecutionFactV1,
+    InMemoryConsumerOwners,
 };
 
 #[test]
@@ -17,6 +18,7 @@ fn app_01_two_apps_share_execution_fact_without_domain_truth_or_memory_leakage()
         facts: BTreeMap::from([(fact.fact_id.clone(), fact.clone())]),
         grants: BTreeMap::new(),
         accepted_outputs: BTreeMap::new(),
+        ..InMemoryConsumerOwners::default()
     };
     owners.grants.insert(
         "app:audit".into(),
@@ -146,6 +148,7 @@ fn pr11_owner_fact_must_match_permitted_identity() {
             },
         )]),
         accepted_outputs: BTreeMap::new(),
+        ..InMemoryConsumerOwners::default()
     };
     let result = project_execution_fact_for_application(
         &ConsumerRequestV1 {
@@ -158,4 +161,124 @@ fn pr11_owner_fact_must_match_permitted_identity() {
         &owner,
     );
     assert_eq!(result, Err(ConsumerBridgeError::FactIdentityMismatch));
+}
+
+fn acknowledgement_request() -> ConsumerAcknowledgementRequestV1 {
+    ConsumerAcknowledgementRequestV1 {
+        app_id: "app:consumer".into(),
+        fact_id: "fact:run-1".into(),
+        authority_generation: 7,
+        delivered_artifact_ref: "artifact:one".into(),
+        consumer_operation_id: "operation:plan-accept".into(),
+        committed_result_ref: "result:plan-1".into(),
+        outcome: "accepted".into(),
+    }
+}
+
+fn acknowledgement_owner() -> InMemoryConsumerOwners {
+    let fact = ExecutionFactV1 {
+        fact_id: "fact:run-1".into(),
+        run_id: "run-1".into(),
+        receipt_digest: "sha256:receipt".into(),
+        artifact_refs: vec!["artifact:one".into()],
+    };
+    InMemoryConsumerOwners {
+        facts: BTreeMap::from([(fact.fact_id.clone(), fact)]),
+        grants: BTreeMap::from([(
+            "app:consumer".into(),
+            ApplicationGrantV1 {
+                app_id: "app:consumer".into(),
+                memory_namespace: "memory:consumer".into(),
+                permitted_fact_ids: BTreeSet::from(["fact:run-1".into()]),
+                output_policy_id: "policy:consumer".into(),
+                purpose: "plan-acceptance".into(),
+            },
+        )]),
+        committed_results: BTreeSet::from([("app:consumer".into(), "result:plan-1".into())]),
+        authority_generations: BTreeMap::from([("app:consumer".into(), 7)]),
+        ..InMemoryConsumerOwners::default()
+    }
+}
+
+#[test]
+fn consumer_ack_requires_owner_readback_and_exact_delivered_artifact() {
+    let mut owners = acknowledgement_owner();
+    let request = acknowledgement_request();
+
+    let acknowledged = acknowledge_execution_consumption(&request, &mut owners).unwrap();
+    assert_eq!(acknowledged.app_id, request.app_id);
+    assert_eq!(acknowledged.fact_id, request.fact_id);
+    assert_eq!(
+        acknowledged.delivered_artifact_ref,
+        request.delivered_artifact_ref
+    );
+    assert_eq!(
+        acknowledged.consumer_operation_id,
+        request.consumer_operation_id
+    );
+    assert_eq!(
+        acknowledged.committed_result_ref,
+        request.committed_result_ref
+    );
+    assert_eq!(acknowledged.outcome, "accepted");
+    assert_eq!(owners.acknowledgements.len(), 1);
+
+    let duplicate = acknowledge_execution_consumption(&request, &mut owners).unwrap();
+    assert_eq!(duplicate, acknowledged);
+    assert_eq!(owners.acknowledgements.len(), 1, "retry double-counted use");
+
+    let mut conflicting = request.clone();
+    conflicting.outcome = "rejected".into();
+    assert_eq!(
+        acknowledge_execution_consumption(&conflicting, &mut owners),
+        Err(ConsumerBridgeError::ConflictingAcknowledgement)
+    );
+    assert_eq!(owners.acknowledgements.len(), 1, "conflict overwrote use");
+
+    let mut wrong_artifact = request;
+    wrong_artifact.delivered_artifact_ref = "artifact:not-delivered".into();
+    assert_eq!(
+        acknowledge_execution_consumption(&wrong_artifact, &mut owners),
+        Err(ConsumerBridgeError::ArtifactNotDelivered)
+    );
+    assert_eq!(owners.acknowledgements.len(), 1);
+}
+
+#[test]
+fn consumer_ack_rejects_missing_result_readback_and_unpermitted_consumer() {
+    let mut owners = acknowledgement_owner();
+    owners.committed_results.clear();
+    assert_eq!(
+        acknowledge_execution_consumption(&acknowledgement_request(), &mut owners),
+        Err(ConsumerBridgeError::CommittedResultUnverified)
+    );
+    assert!(owners.acknowledgements.is_empty());
+
+    let mut request = acknowledgement_request();
+    request.app_id = "app:other".into();
+    assert_eq!(
+        acknowledge_execution_consumption(&request, &mut owners),
+        Err(ConsumerBridgeError::AcknowledgementNotPermitted)
+    );
+    assert!(owners.acknowledgements.is_empty());
+}
+
+#[test]
+fn consumer_ack_rejects_stale_generation_and_incomplete_commit() {
+    let mut owners = acknowledgement_owner();
+    let mut stale = acknowledgement_request();
+    stale.authority_generation = 8;
+    assert_eq!(
+        acknowledge_execution_consumption(&stale, &mut owners),
+        Err(ConsumerBridgeError::StaleAuthorityGeneration)
+    );
+    assert!(owners.acknowledgements.is_empty());
+
+    let mut incomplete = acknowledgement_request();
+    incomplete.consumer_operation_id.clear();
+    assert_eq!(
+        acknowledge_execution_consumption(&incomplete, &mut owners),
+        Err(ConsumerBridgeError::CommittedResultUnverified)
+    );
+    assert!(owners.acknowledgements.is_empty());
 }
