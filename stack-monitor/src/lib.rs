@@ -61,6 +61,18 @@ pub use transport::{
     ObservationEmitter, TransportStats,
 };
 
+/// Shorten `s` to at most `max` characters, ending in `mark` where it was cut.
+///
+/// This counts characters, because it runs inside the host program's logging
+/// calls: cutting at a byte in the middle of a character would panic there.
+pub(crate) fn truncate(s: &str, max: usize, mark: &str) -> String {
+    if s.chars().nth(max).is_none() {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(mark.chars().count());
+    s.chars().take(keep).chain(mark.chars()).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::sync::{Mutex, MutexGuard, OnceLock};

@@ -298,13 +298,9 @@ where
     }
 }
 
-/// Truncate a string to a max length, adding "..." if truncated.
+/// Shorten text from a tracing event, with "..." where it was cut.
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max.saturating_sub(3)])
-    }
+    crate::truncate(s, max, "...")
 }
 
 #[cfg(test)]
@@ -334,6 +330,26 @@ mod tests {
     fn test_truncate_at_boundary() {
         let s = "abcd";
         assert_eq!(truncate(s, 4), "abcd");
+    }
+
+    #[test]
+    fn test_long_text_in_any_language_is_captured() {
+        let store = ActivityStore::open(":memory:").unwrap();
+        let layer = TracingActivityLayer::new(&store);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // Wherever the cut falls in the multi-byte text.
+        for lead in 180..205 {
+            let text = format!("{}日本語 and more text after it", "é".repeat(lead));
+            tracing::info!(target: "llm-pipeline", prompt = %text, "{text}");
+        }
+
+        let events = store.get_recent(100).unwrap();
+        assert_eq!(events.len(), 25);
+        for event in events {
+            assert_eq!(event.summary.chars().count(), 200);
+            assert!(event.summary.ends_with("..."));
+        }
     }
 
     #[test]
