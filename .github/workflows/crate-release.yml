@@ -125,8 +125,11 @@ jobs:
             exit 1
           fi
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # The verify job has built this package from this commit, without the token. Building it
+          # again here would run the build scripts of every dependency with the token in reach.
           if [[ -n "${MANIFEST:-}" ]]; then
-            cargo publish --locked --manifest-path "$MANIFEST" -p "$PACKAGE"
+            cargo publish --locked --no-verify --manifest-path "$MANIFEST" -p "$PACKAGE"
           else
-            cargo publish --locked -p "$PACKAGE"
+            cargo publish --locked --no-verify -p "$PACKAGE"
           fi
