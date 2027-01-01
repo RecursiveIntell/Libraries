@@ -54,7 +54,7 @@ impl ApprovalPolicy for StaticApprovalPolicy {
         }
 
         if let Some(grant) = ctx.approval_grant.as_ref() {
-            if approval_grant_authorizes(grant, descriptor, ctx, call, &Utc::now().to_rfc3339()) {
+            if approval_grant_authorizes(grant, descriptor, ctx, call, Utc::now()) {
                 return Ok(ToolApprovalState::Approved);
             }
             return Err(ToolError::new(
@@ -104,16 +104,16 @@ fn approval_grant_authorizes(
     descriptor: &ToolDescriptor,
     ctx: &crate::ToolCtx,
     call: &ToolCall,
-    evaluated_at: &str,
+    evaluated_at: DateTime<Utc>,
 ) -> bool {
     if grant.approver_lineage.is_empty() {
         return false;
     }
-    if grant
-        .expires_at
-        .as_ref()
-        .is_some_and(|expires_at| expires_at.as_str() <= evaluated_at)
-    {
+    // Compared as times, because the same moment has many spellings. An end that can't be read
+    // counts as passed.
+    if grant.expires_at.as_ref().is_some_and(|expires_at| {
+        DateTime::parse_from_rfc3339(expires_at).map_or(true, |end| end <= evaluated_at)
+    }) {
         return false;
     }
     if grant.scope.tool_name != descriptor.name {
@@ -1611,6 +1611,71 @@ mod tests {
         let error = execution.result.unwrap_err();
 
         assert_eq!(error.class, ToolErrorClass::Denied);
+    }
+
+    #[tokio::test]
+    async fn runtime_compares_grant_expiry_as_a_time() {
+        let hours_from_now = |hours: i64, offset_hours: i32| {
+            let offset = chrono::FixedOffset::east_opt(offset_hours * 3600).unwrap();
+            (Utc::now() + chrono::Duration::hours(hours))
+                .with_timezone(&offset)
+                .to_rfc3339()
+        };
+        for (expires_at, accepted) in [
+            (hours_from_now(-1, 9), false),
+            (hours_from_now(-1, -9), false),
+            (hours_from_now(1, 9), true),
+            (hours_from_now(1, -9), true),
+            ("never".to_string(), false),
+            ("2999-12-31".to_string(), false),
+            (String::new(), false),
+        ] {
+            let mut registry = ToolRegistry::new();
+            let mut descriptor = echo_descriptor();
+            descriptor.name = "submit_patch".into();
+            descriptor.read_only = false;
+            descriptor.side_effect_class = crate::ToolSideEffectClass::Write;
+            descriptor.approval_kind = ToolApprovalKind::UserRequired;
+            descriptor.receipt_persistence = ToolReceiptPersistence::Ephemeral;
+            descriptor.input_schema = json!({
+                "type": "object",
+                "required": ["target", "message"],
+                "properties": {
+                    "target": {"type": "string"},
+                    "message": {"type": "string"}
+                },
+                "additionalProperties": false
+            });
+            registry.register(EchoTool { descriptor });
+            let runtime = ToolRuntime::new(registry);
+            let call = ToolCall::new(
+                "submit_patch",
+                "1.0.0",
+                json!({"target": "src/lib.rs", "message": "hello"}),
+                ToolOriginKind::Test,
+            );
+            let mut ctx = tool_ctx();
+            ctx.scope = Some(stack_ids::ScopeKey::namespace_only("runtime-tests"));
+            let mut grant = approval_grant_for(
+                "submit_patch",
+                crate::ApprovalGrantEffectClass::Write,
+                "runtime-tests",
+                Some("src/lib.rs"),
+            );
+            grant.expires_at = Some(expires_at.clone());
+            ctx.approval_grant = Some(grant);
+            let permit = execution_permit_for("src/lib.rs");
+
+            let execution = runtime
+                .execute(&ctx, &call, Some(Arc::new(permit)), None)
+                .await;
+
+            let denied = matches!(
+                &execution.result,
+                Err(error) if error.class == ToolErrorClass::Denied
+            );
+            assert_eq!(!denied, accepted, "{expires_at:?}: {:?}", execution.result);
+        }
     }
 
     #[tokio::test]
