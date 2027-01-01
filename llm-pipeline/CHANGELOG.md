@@ -14,7 +14,14 @@
 - Streamed text keeps characters that are split between two network chunks. They turned into `�`.
 - `Pipeline::execute_streaming` delivers the tokens that arrive together with the end of an answer.
 - Streamed OpenAI and Anthropic answers report their token usage, so the token budget is charged for them. The OpenAI backend asks for it with `stream_options`, and repeats the request without if the server refuses that field.
+- `ToolLoopChoice::Required` requires the tool until it has run once, and then lets the model answer. The tool was forced in every round, so it ran `max_round_trips` times and the loop then failed.
+- A tool loop answers a call to an unknown tool, unreadable arguments and a second call in one round (when parallel calls are off) with an error that the model can react to. They ended the loop.
+- Tool loops retry a request whose connection failed, within `BackoffConfig`.
 - `PayloadOutput::parse_as` returns its error instead of panicking when the quoted value is cut inside a non-ASCII character.
+
+### Added
+
+- `ToolLoopRunner::run_openai_responses_recording` and `run_ollama_recording` add each tool call to a list of the caller's as soon as it has run, so that the caller still knows what took effect when the loop fails.
 
 ## 0.3.0
 

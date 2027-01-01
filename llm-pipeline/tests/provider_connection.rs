@@ -38,6 +38,11 @@ impl Answer {
         }
     }
 
+    /// Closes the connection without an answer.
+    fn hang_up() -> Self {
+        Self::stream::<String>([]).with_status(0)
+    }
+
     fn with_status(mut self, status: u16) -> Self {
         self.status = status;
         self
@@ -51,6 +56,9 @@ impl Answer {
     /// Sends each chunk in a packet of its own, with the headers in the first
     /// and the end of the response in the last.
     fn send(&self, mut client: &TcpStream) -> std::io::Result<()> {
+        if self.status == 0 {
+            return Ok(());
+        }
         client.set_nodelay(true)?;
         std::thread::sleep(self.delay);
         let mut packet = format!(
@@ -326,6 +334,26 @@ async fn a_provider_that_is_restarting_is_tried_again() {
         assert!(matches!(answer, Err(PipelineError::Request(_))));
         assert_eq!(retries.load(Ordering::SeqCst), 2);
     }
+}
+
+#[tokio::test]
+async fn a_tool_loop_survives_a_lost_connection() {
+    let provider = Provider::start([
+        Answer::hang_up(),
+        Answer::json(json!({"message": {"content": "ok"}})),
+    ]);
+    let ctx = ExecCtx::builder(&provider.url)
+        .backoff(BackoffConfig {
+            max_retries: 1,
+            initial_delay: Duration::from_millis(1),
+            ..BackoffConfig::standard()
+        })
+        .build();
+    let answer = ToolLoopRunner::from_registry(llm_tool_runtime::ToolRegistry::new())
+        .run_ollama(&ctx, ToolLoopRequest::new("m", "hi"))
+        .await;
+    assert_eq!(answer.unwrap().final_text, "ok");
+    assert_eq!(provider.requests().len(), 2);
 }
 
 // -- Answers that fail on the way --
