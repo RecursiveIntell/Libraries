@@ -9,8 +9,11 @@
 //! The following six predicates are checked by `observe_governance()`:
 //!
 //! 1. **Effect preflight status** — reads the latest effect-runtime preflight disposition.
+//!    Only `commit_eligible` lets the loop act. `advisory_only` lets it observe, and any other
+//!    value blocks it.
 //! 2. **Assurance readiness** — checks whether an assurance-runtime case is release-ready.
 //! 3. **Authority delegation validity** — verifies the authority-delegation chain is intact.
+//!    A claim that says it is not blocks the loop, whatever the other claims say.
 //! 4. **Continuity incident state** — detects active continuity-runtime incidents.
 //! 5. **Constitutional amendment state** — detects pending constitutional-memory amendments.
 //! 6. **Mechanism fit disposition** — reads the latest mechanism-runtime fit evaluation.
@@ -41,6 +44,7 @@
 //!   bounded compatibility-mode call site.
 //! - **No external dependencies.** Reads only from semantic-memory's SQLite store.
 
+use effect_runtime::EffectPreflightDispositionV1;
 use schemars::JsonSchema;
 use semantic_memory::{MemoryStore, ProjectionClaimVersion, ProjectionQuery};
 use serde::{Deserialize, Serialize};
@@ -86,6 +90,9 @@ pub struct GovernanceObservation {
     #[serde(default)]
     pub assurance_ready: bool,
     /// Whether authority delegation chain is valid.
+    ///
+    /// This is also `false` when no claim about the chain was found. A claim that says the chain is
+    /// invalid adds an entry to `governance_degradations` too, so the gate can tell them apart.
     #[serde(default)]
     pub authority_delegation_valid: bool,
     /// Whether a continuity incident is currently active.
@@ -162,6 +169,9 @@ pub struct GovernanceObservationSummary {
     pub mechanism_fit_present: bool,
     pub degradation_count: usize,
 }
+
+/// The reason recorded when a claim says that the delegation chain is invalid.
+const DELEGATION_DENIED: &str = "authority delegation chain is reported invalid";
 
 pub const GOVERNANCE_RECEIPT_V1_SCHEMA: &str = "governance_receipt_v1";
 
@@ -310,9 +320,14 @@ async fn observe_governance_inner(
     };
     let mut degradations = Vec::new();
     let mut malformed_count = 0u32;
+    let mut read_predicates = std::collections::BTreeSet::new();
 
     for claim in &gov_claims {
+        // The store returns the preferred and newest claim first. That one is the current word on
+        // its predicate, so an older claim must not replace it.
+        let is_current = read_predicates.insert(claim.predicate.as_str());
         match claim.predicate.as_str() {
+            _ if !is_current => {}
             predicates::EFFECT_PREFLIGHT => {
                 observation.effect_preflight_status = Some(claim.content.clone());
             }
@@ -328,7 +343,16 @@ async fn observe_governance_inner(
                 }
             },
             predicates::AUTHORITY_DELEGATION_VALID => match parse_bool_claim(&claim.content) {
-                Some(v) => observation.authority_delegation_valid = v,
+                Some(v) => {
+                    observation.authority_delegation_valid = v;
+                    if !v {
+                        degradations.push(GovernanceDegradation {
+                            surface: claim.predicate.clone(),
+                            reason: DELEGATION_DENIED.into(),
+                            blocks_promotion: true,
+                        });
+                    }
+                }
                 None => {
                     malformed_count += 1;
                     degradations.push(GovernanceDegradation {
@@ -424,6 +448,11 @@ fn parse_bool_claim(content: &str) -> Option<bool> {
     }
 }
 
+/// Parse a claim content string as a preflight disposition, or `None` for any other text.
+fn parse_preflight_status(content: &str) -> Option<EffectPreflightDispositionV1> {
+    serde_json::from_value(content.trim().to_lowercase().into()).ok()
+}
+
 /// GOV-001: Evaluates whether governance state permits execution to proceed.
 ///
 /// Missing, malformed, or unavailable governance observations block execution
@@ -460,11 +489,39 @@ pub fn gate_execution(observation: &GovernanceObservation) -> GovernanceGateResu
             reason: "continuity incident is active".into(),
         };
     }
-    // Invalid authority delegation blocks execution.
-    if observation.effect_preflight_status.is_some() && !observation.authority_delegation_valid {
+    // Invalid authority delegation blocks execution. So does a missing one, once a preflight says
+    // that an effect is waiting for it.
+    let delegation_denied = observation.governance_degradations.iter().any(|d| {
+        d.surface == predicates::AUTHORITY_DELEGATION_VALID && d.reason == DELEGATION_DENIED
+    });
+    if delegation_denied
+        || (observation.effect_preflight_status.is_some()
+            && !observation.authority_delegation_valid)
+    {
         return GovernanceGateResult::Blocked {
             reason: "authority delegation chain is not valid".into(),
         };
+    }
+    // Only a preflight that found the effect eligible lets the loop act on it.
+    if let Some(status) = &observation.effect_preflight_status {
+        match parse_preflight_status(status) {
+            Some(EffectPreflightDispositionV1::CommitEligible) => {}
+            Some(EffectPreflightDispositionV1::AdvisoryOnly) => {
+                return GovernanceGateResult::AdvisoryOnly {
+                    reason: "effect preflight is advisory-only".into(),
+                };
+            }
+            Some(EffectPreflightDispositionV1::Blocked) => {
+                return GovernanceGateResult::Blocked {
+                    reason: "effect preflight is blocked".into(),
+                };
+            }
+            None => {
+                return GovernanceGateResult::Blocked {
+                    reason: format!("effect preflight status '{status}' is not recognized"),
+                };
+            }
+        }
     }
     // Pending constitutional amendment downgrades to advisory-only.
     if observation.constitutional_amendment_pending {
@@ -631,8 +688,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_authority_without_preflight_allows() {
-        // authority_delegation_valid is false but no effect_preflight_status is present,
+    fn unobserved_authority_without_preflight_allows() {
+        // No claim about the delegation chain was found and no effect is waiting for it,
         // so execution is not blocked
         let obs = GovernanceObservation {
             authority_delegation_valid: false,
@@ -653,6 +710,84 @@ mod tests {
         };
         let result = gate_execution(&obs);
         assert!(matches!(result, GovernanceGateResult::Blocked { .. }));
+    }
+
+    async fn open_test_store() -> (tempfile::TempDir, MemoryStore) {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let config = semantic_memory::MemoryConfig {
+            base_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let store = MemoryStore::open_with_embedder(
+            config,
+            Box::new(semantic_memory::MockEmbedder::new(768)),
+        )
+        .expect("open store");
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn a_reported_invalid_delegation_blocks_without_a_preflight() {
+        let (_dir, store) = open_test_store().await;
+        insert_governance_claim(&store, predicates::ASSURANCE_READY, "true").await;
+        insert_governance_claim(&store, predicates::AUTHORITY_DELEGATION_VALID, "false").await;
+
+        let gate = gate_execution(&observe_governance(&store).await.unwrap());
+
+        assert!(
+            matches!(gate, GovernanceGateResult::Blocked { .. }),
+            "{gate:?}"
+        );
+    }
+
+    #[test]
+    fn only_an_eligible_preflight_allows_execution() {
+        let gate = |status: &str| {
+            gate_execution(&GovernanceObservation {
+                effect_preflight_status: Some(status.into()),
+                authority_delegation_valid: true,
+                quality: ObservationQuality::Observed,
+                ..Default::default()
+            })
+        };
+        assert_eq!(gate("commit_eligible"), GovernanceGateResult::Allow);
+        assert_eq!(gate(" Commit_Eligible "), GovernanceGateResult::Allow);
+        assert!(matches!(
+            gate("advisory_only"),
+            GovernanceGateResult::AdvisoryOnly { .. }
+        ));
+        for status in ["blocked", "", "ok", "not commit_eligible"] {
+            assert!(
+                matches!(gate(status), GovernanceGateResult::Blocked { .. }),
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_newest_claim_decides() {
+        let (_dir, store) = open_test_store().await;
+        for (predicate, old, new) in [
+            (predicates::EFFECT_PREFLIGHT, "commit_eligible", "blocked"),
+            (predicates::AUTHORITY_DELEGATION_VALID, "false", "true"),
+        ] {
+            insert_governance_claim_at(&store, predicate, old, "datetime('now', '-1 day')").await;
+            insert_governance_claim_at(&store, predicate, new, "datetime('now')").await;
+        }
+
+        let observation = observe_governance(&store).await.unwrap();
+
+        assert_eq!(
+            observation.effect_preflight_status.as_deref(),
+            Some("blocked")
+        );
+        assert!(observation.authority_delegation_valid);
+        assert_eq!(
+            gate_execution(&observation),
+            GovernanceGateResult::Blocked {
+                reason: "effect preflight is blocked".into()
+            }
+        );
     }
 
     /// Verifies that observe_governance returns error when the store has no
@@ -911,6 +1046,15 @@ mod tests {
 
     /// Helper: insert a governance claim into the store using raw SQL.
     async fn insert_governance_claim(store: &MemoryStore, predicate: &str, content: &str) {
+        insert_governance_claim_at(store, predicate, content, "datetime('now')").await;
+    }
+
+    async fn insert_governance_claim_at(
+        store: &MemoryStore,
+        predicate: &str,
+        content: &str,
+        recorded_at: &str,
+    ) {
         let id = uuid::Uuid::new_v4().to_string();
         let claim_id = format!("gov-claim-{}", predicate);
         let sql = format!(
@@ -925,7 +1069,7 @@ mod tests {
                 '{}', '{}', 'active', '{}',
                 'governance-entity', '{}', '\"{}\"',
                 '{}', NULL, NULL, NULL,
-                datetime('now'), 0,
+                {recorded_at}, 0,
                 'gov-envelope-{}', 'governance',
                 'current', 'none', '{}', 1.0
             )",

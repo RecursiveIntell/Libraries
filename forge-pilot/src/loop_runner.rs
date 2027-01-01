@@ -307,6 +307,10 @@ impl LoopRunner {
             }
 
             // --- Governance gate evaluation ---
+            #[cfg(not(feature = "governance"))]
+            let governance_advisory = false;
+            #[cfg(feature = "governance")]
+            let mut governance_advisory = false;
             #[cfg(feature = "governance")]
             let governance_gate_result = observation.governance.as_ref().map(|gov_obs| {
                 // The loop is an effectful execution boundary. It must use the
@@ -373,6 +377,7 @@ impl LoopRunner {
                     crate::governance_gate::GovernanceGateResult::AdvisoryOnly { reason } => {
                         tracing::info!(reason = %reason, "governance gate advisory-only mode");
                         totals.advisory_only_steps = true;
+                        governance_advisory = true;
                     }
                     crate::governance_gate::GovernanceGateResult::Allow => {}
                 }
@@ -546,6 +551,11 @@ impl LoopRunner {
                 // the attempt is recorded as Blocked and `execute_plan` is
                 // never reached.
                 Err(verification_policy::PermitIssuanceError::ApprovalRequired)
+            } else if governance_advisory {
+                // The governance gate allows observation but no promotion. Without a permit
+                // nothing is executed, exported or imported, and the attempt is recorded as
+                // advisory-only.
+                Err(verification_policy::PermitIssuanceError::PromotionBlocked)
             } else {
                 policy_decision.issue_execution_permit(
                     &verification_case,
