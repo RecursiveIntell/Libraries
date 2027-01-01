@@ -272,7 +272,7 @@ Machine-readable report with probe text is local only:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--db", default="/home/sikmindz/.hermes/state.db")
+    parser.add_argument("--db", default="/home/user/.hermes/state.db")
     parser.add_argument("--crate-dir", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--limit", type=int, default=8)
     parser.add_argument("--min-messages", type=int, default=20)

@@ -24,7 +24,7 @@ fs2 = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-stack-monitor = { path = "../stack-monitor", features = ["agent-graph-bridge"], optional = true }
+stack-monitor = { version = "0.1.0", path = "../stack-monitor", features = ["agent-graph-bridge"], optional = true }
 
 [features]
 default = []

@@ -15,15 +15,15 @@ name = "aidens-desktop"
 path = "src/main.rs"
 
 [dependencies]
-aidens-app-kit = { path = "../aidens-app-kit" }
-aidens-cli = { path = "../aidens-cli" }
-aidens-contracts = { path = "../aidens-contracts" }
-aidens-daemon-kit = { path = "../aidens-daemon-kit" }
-aidens-permit-kit = { path = "../aidens-permit-kit" }
-aidens-profile-desktop = { path = "../aidens-profile-desktop" }
-aidens-queue-kit = { path = "../aidens-queue-kit" }
-aidens-receipts = { path = "../aidens-receipts" }
-aidens-schedule-kit = { path = "../aidens-schedule-kit" }
+aidens-app-kit = { version = "0.2.0", path = "../aidens-app-kit" }
+aidens-cli = { version = "0.2.0", path = "../aidens-cli" }
+aidens-contracts = { version = "0.2.0", path = "../aidens-contracts" }
+aidens-daemon-kit = { version = "0.2.0", path = "../aidens-daemon-kit" }
+aidens-permit-kit = { version = "0.2.0", path = "../aidens-permit-kit" }
+aidens-profile-desktop = { version = "0.2.0", path = "../aidens-profile-desktop" }
+aidens-queue-kit = { version = "0.2.0", path = "../aidens-queue-kit" }
+aidens-receipts = { version = "0.2.0", path = "../aidens-receipts" }
+aidens-schedule-kit = { version = "0.2.0", path = "../aidens-schedule-kit" }
 anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "query", "tokio"] }
 chrono.workspace = true

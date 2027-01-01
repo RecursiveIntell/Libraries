@@ -1,6 +1,7 @@
 [package]
 name = "aidens-tool-kit"
-version = "0.1.0"
+version = "0.2.0"
+description = "Tool registry, exposure planning, and safe sandbox-validated dispatch"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,16 +11,16 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aidens-boundary-kit = { path = "../aidens-boundary-kit" }
-aidens-contracts = { path = "../aidens-contracts" }
-aidens-permit-kit = { path = "../aidens-permit-kit" }
-aidens-security-kit = { path = "../aidens-security-kit" }
+aidens-boundary-kit = { version = "0.2.0", path = "../aidens-boundary-kit" }
+aidens-contracts = { version = "0.2.0", path = "../aidens-contracts" }
+aidens-permit-kit = { version = "0.2.0", path = "../aidens-permit-kit" }
+aidens-security-kit = { version = "0.2.0", path = "../aidens-security-kit" }
 # Owner crates for aidens:patch-verify:1 (wired, not copied).
-agent-graph = { path = "../../../agent-graph", features = ["checkpointing"] }
-check-runner = { path = "../../../Primitives/check-runner" }
-llm-patch-loop = { path = "../../../llm-patch-loop" }
-patch-verdict-ledger = { path = "../../../patch-verdict-ledger" }
-verdict-revalidation = { path = "../../../verdict-revalidation" }
+agent-graph = { package = "ri-agent-graph", version = "0.3.0", features = ["checkpointing"] }
+check-runner = { version = "0.2.0", path = "../../../Primitives/check-runner" }
+llm-patch-loop = { version = "0.1.0", path = "../../../llm-patch-loop" }
+patch-verdict-ledger = { version = "0.1.0", path = "../../../patch-verdict-ledger" }
+verdict-revalidation = { version = "0.1.0", path = "../../../verdict-revalidation" }
 anyhow.workspace = true
 async-trait.workspace = true
 llm-tool-runtime.workspace = true
@@ -30,5 +31,5 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-aidens-testkit = { path = "../aidens-testkit" }
+aidens-testkit = { version = "0.2.0", path = "../aidens-testkit" }
 tempfile = "3"

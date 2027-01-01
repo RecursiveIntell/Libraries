@@ -16,8 +16,8 @@ import re
 from pathlib import Path
 
 OLLAMA_URL = "http://127.0.0.1:11434/v1/chat/completions"
-CRATE_DIR = "/home/sikmindz/Coding/Libraries/context-governor"
-RESULTS_DIR = "/home/sikmindz/Coding/Libraries/context-governor/prompt_ablation_results"
+CRATE_DIR = "/home/user/Coding/Libraries/context-governor"
+RESULTS_DIR = "/home/user/Coding/Libraries/context-governor/prompt_ablation_results"
 
 # ── Realistic conversation scenario ──────────────────────────────────────
 

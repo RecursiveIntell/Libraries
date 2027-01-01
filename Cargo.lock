@@ -39,7 +39,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "stack-observation",
  "thiserror 2.0.20",
  "tokio",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "agent-guard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -124,13 +124,13 @@ dependencies = [
 
 [[package]]
 name = "ai-batch-queue"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tauri",
  "tempfile",
  "thiserror 2.0.20",
@@ -321,13 +321,13 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "authority-delegation"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -434,7 +434,7 @@ checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitemporal-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -779,12 +779,12 @@ dependencies = [
 
 [[package]]
 name = "cea-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "bincode 1.3.3",
  "blake3",
  "check-runner",
  "petgraph",
+ "postcard",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "cea-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cea-core",
  "cea-store",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "cea-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cea-core",
  "check-runner",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "check-runner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "check-runner-sys",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "check-runner-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
@@ -1079,14 +1079,14 @@ dependencies = [
 
 [[package]]
 name = "comfyui-rs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "rand 0.9.5",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
  "tokio",
  "tokio-tungstenite",
@@ -1152,7 +1152,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
 ]
 
@@ -1167,7 +1167,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -1182,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "contract-schema-gen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assurance-runtime",
  "attestation-exchange",
@@ -1857,7 +1857,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -1997,7 +1997,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
 ]
 
@@ -2176,12 +2176,12 @@ dependencies = [
 
 [[package]]
 name = "federated-settlement"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -2330,7 +2330,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forge-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2359,7 +2359,7 @@ dependencies = [
  "serde_json",
  "similar",
  "stabilizer-core",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -2371,21 +2371,21 @@ dependencies = [
 
 [[package]]
 name = "forge-memory-bridge"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "schemars 0.8.22",
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
  "uuid",
 ]
 
 [[package]]
 name = "forge-pilot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assurance-runtime",
  "attestation-exchange",
@@ -2412,7 +2412,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "forge-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glob",
  "proptest",
@@ -3762,7 +3762,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -3815,7 +3815,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "constitutional-memory",
@@ -3835,7 +3835,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde_json",
  "spec-execution",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "tokio",
  "verification-adjudication",
@@ -3846,19 +3846,19 @@ dependencies = [
 
 [[package]]
 name = "kernel-execution"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "constraint-compiler",
  "recursive-kernel-core",
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
 name = "kernel-oracles"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "constraint-compiler",
@@ -3870,7 +3870,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "knowledge-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-evidence-workbench",
  "bitemporal-runtime",
@@ -3902,7 +3902,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -4114,7 +4114,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "stack-ids",
+ "stack-ids 0.1.4",
  "stack-observation",
  "tempfile",
  "thiserror 2.0.20",
@@ -4147,7 +4147,7 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -4257,7 +4257,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
 ]
 
@@ -5362,7 +5362,7 @@ dependencies = [
 
 [[package]]
 name = "profile-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assurance-runtime",
  "attestation-exchange",
@@ -5373,7 +5373,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
  "tracing",
  "verification-policy",
@@ -5517,7 +5517,7 @@ dependencies = [
 
 [[package]]
 name = "quant-governor"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -5795,7 +5795,7 @@ checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "receipt-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -5813,7 +5813,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -5912,7 +5912,7 @@ dependencies = [
  "attestation-exchange",
  "schemars 0.8.22",
  "serde",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
@@ -6020,6 +6020,25 @@ dependencies = [
  "reqwest 0.13.4",
  "thiserror 2.0.20",
  "tower-service",
+]
+
+[[package]]
+name = "ri-agent-graph"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "729492177fc397e8e14f16a5b6fcca7aa88e72848221f41d081fc117373c87bb"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "stack-ids 0.1.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -6271,7 +6290,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-workspace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "forge-policy",
  "proptest",
@@ -6363,7 +6382,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scr-runtime-compression"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "fib-quant 0.1.0-beta.4",
@@ -6452,7 +6471,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tempfile",
  "thiserror 2.0.20",
  "tokenizers",
@@ -6465,14 +6484,14 @@ dependencies = [
 
 [[package]]
 name = "semantic-memory-forge"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "proptest",
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "thiserror 2.0.20",
  "tracing",
  "uuid",
@@ -6905,7 +6924,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tracing",
 ]
 
@@ -6933,7 +6952,7 @@ dependencies = [
 
 [[package]]
 name = "stabilizer-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.20",
  "typed-patch",
@@ -6948,7 +6967,22 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stack-ids"
-version = "0.1.3"
+version = "0.1.4"
+dependencies = [
+ "blake3",
+ "chrono",
+ "ryu-js",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "stack-ids"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fb7b56e63358b7042d726c120ecd53b6f187f7aab5dfcbeee47bd6f9778c570"
 dependencies = [
  "blake3",
  "chrono",
@@ -6976,7 +7010,7 @@ dependencies = [
  "semantic-memory",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "stack-observation",
  "tempfile",
  "thiserror 2.0.20",
@@ -7389,7 +7423,7 @@ dependencies = [
  "job-queue",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "tauri",
  "tempfile",
  "tokio",
@@ -8128,7 +8162,7 @@ checksum = "8464ec13c3691491391d9fce00f6416c9a48e46972f72d7865688be2080192c9"
 
 [[package]]
 name = "typed-patch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "forge-policy",
  "proptest",
@@ -8367,12 +8401,12 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 name = "verdict-revalidation"
 version = "0.1.0"
 dependencies = [
- "agent-graph",
  "blake3",
  "check-runner",
  "claim-ledger",
  "llm-patch-loop",
  "patch-verdict-ledger",
+ "ri-agent-graph",
  "serde",
  "serde_json",
  "tempfile",
@@ -8382,12 +8416,12 @@ dependencies = [
 
 [[package]]
 name = "verification-adjudication"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "verification-calibration",
  "verification-control",
  "verification-policy",
@@ -8400,13 +8434,13 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "verification-control",
 ]
 
 [[package]]
 name = "verification-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "llm-tool-runtime",
@@ -8414,19 +8448,19 @@ dependencies = [
  "semantic-memory-forge",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
 ]
 
 [[package]]
 name = "verification-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "llm-tool-runtime",
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "stack-ids",
+ "stack-ids 0.1.4",
  "verification-control",
 ]
 

@@ -2,13 +2,15 @@
 name = "patch-verdict-ledger"
 version = "0.1.0"
 edition = "2021"
-publish = false
+description = "Content-addressed cache of model patch verdicts, recorded in a claim-ledger hash chain."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/RecursiveIntell/Libraries"
 
 [dependencies]
-llm-patch-loop = { path = "../llm-patch-loop" }
-typed-patch = { path = "../Primitives/typed-patch" }
-boundary-compiler = { path = "../boundary-compiler" }
-claim-ledger = { path = "../claim-ledger" }
+llm-patch-loop = { version = "0.1.0", path = "../llm-patch-loop" }
+typed-patch = { version = "0.2.0", path = "../Primitives/typed-patch" }
+boundary-compiler = { version = "0.2.0", path = "../boundary-compiler" }
+claim-ledger = { version = "0.3.0", path = "../claim-ledger" }
 serde_json = "1"
 blake3 = { workspace = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }

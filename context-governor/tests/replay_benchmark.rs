@@ -153,12 +153,13 @@ fn latest_user_duplicate_still_preserves_active_task_verbatim() {
 #[test]
 fn aggressive_replay_compaction_hits_budget_without_losing_exact_recovery() {
     let long_path_tool = format!(
-        "running cargo test in /home/sikmindz/Coding/Libraries/context-governor\n{}\nerror[E0425]: cannot find value `parser` in /home/sikmindz/Coding/Libraries/context-governor/src/lib.rs\n",
-        "bulk log line with /home/sikmindz/Coding/Libraries/context-governor/src/lib.rs\n".repeat(1200)
+        "running cargo test in /home/user/Coding/Libraries/context-governor\n{}\nerror[E0425]: cannot find value `parser` in /home/user/Coding/Libraries/context-governor/src/lib.rs\n",
+        "bulk log line with /home/user/Coding/Libraries/context-governor/src/lib.rs\n".repeat(1200)
     );
     let long_path_evidence = format!(
-        "Evidence receipt: /home/sikmindz/Coding/Libraries/context-governor/docs/eval-harness.md\n{}",
-        "path-heavy evidence line /home/sikmindz/Coding/Libraries/context-governor/README.md\n".repeat(800)
+        "Evidence receipt: /home/user/Coding/Libraries/context-governor/docs/eval-harness.md\n{}",
+        "path-heavy evidence line /home/user/Coding/Libraries/context-governor/README.md\n"
+            .repeat(800)
     );
     let messages = vec![
         msg("system", "You are a coding agent."),

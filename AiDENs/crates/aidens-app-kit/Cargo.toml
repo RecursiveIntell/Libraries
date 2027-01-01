@@ -1,6 +1,7 @@
 [package]
 name = "aidens-app-kit"
-version = "0.1.0"
+version = "0.2.0"
+description = "Safe app builder and profile expansion with 5 built-in profiles"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,19 +11,19 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aidens-runner = { path = "../aidens-runner" }
-aidens-contracts = { path = "../aidens-contracts" }
-aidens-config = { path = "../aidens-config" }
-aidens-permit-kit = { path = "../aidens-permit-kit" }
-aidens-plan-kit = { path = "../aidens-plan-kit" }
-aidens-profile-coding = { path = "../aidens-profile-coding" }
-aidens-profile-daemon = { path = "../aidens-profile-daemon" }
-aidens-profile-desktop = { path = "../aidens-profile-desktop" }
-aidens-profile-memory = { path = "../aidens-profile-memory" }
-aidens-profile-research = { path = "../aidens-profile-research" }
-aidens-provider-kit = { path = "../aidens-provider-kit" }
-aidens-receipts = { path = "../aidens-receipts" }
-aidens-tool-kit = { path = "../aidens-tool-kit" }
+aidens-runner = { version = "0.2.0", path = "../aidens-runner" }
+aidens-contracts = { version = "0.2.0", path = "../aidens-contracts" }
+aidens-config = { version = "0.2.0", path = "../aidens-config" }
+aidens-permit-kit = { version = "0.2.0", path = "../aidens-permit-kit" }
+aidens-plan-kit = { version = "0.1.1", path = "../aidens-plan-kit" }
+aidens-profile-coding = { version = "0.1.1", path = "../aidens-profile-coding" }
+aidens-profile-daemon = { version = "0.2.0", path = "../aidens-profile-daemon" }
+aidens-profile-desktop = { version = "0.2.0", path = "../aidens-profile-desktop" }
+aidens-profile-memory = { version = "0.2.0", path = "../aidens-profile-memory" }
+aidens-profile-research = { version = "0.2.0", path = "../aidens-profile-research" }
+aidens-provider-kit = { version = "0.2.0", path = "../aidens-provider-kit" }
+aidens-receipts = { version = "0.2.0", path = "../aidens-receipts" }
+aidens-tool-kit = { version = "0.2.0", path = "../aidens-tool-kit" }
 serde.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true

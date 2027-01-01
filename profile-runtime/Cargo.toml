@@ -1,6 +1,6 @@
 [package]
 name = "profile-runtime"
-version = "0.1.0"
+version = "0.2.0"
 repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.75.0"
@@ -10,17 +10,17 @@ readme = "README.md"
 
 [dependencies]
 chrono = { workspace = true }
-assurance-runtime = { path = "../assurance-runtime" }
-attestation-exchange = { path = "../attestation-exchange" }
-authority-delegation = { path = "../authority-delegation" }
-continuity-runtime = { path = "../continuity-runtime" }
+assurance-runtime = { version = "0.1.0", path = "../assurance-runtime" }
+attestation-exchange = { version = "0.1.1", path = "../attestation-exchange" }
+authority-delegation = { version = "0.1.1", path = "../authority-delegation" }
+continuity-runtime = { version = "0.1.0", path = "../continuity-runtime" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 schemars = { workspace = true }
-stack-ids = { path = "../stack-ids" }
+stack-ids = { version = "0.1.4", path = "../stack-ids" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-verification-policy = { path = "../verification-policy" }
+verification-policy = { version = "0.2.0", path = "../verification-policy" }
 
 [dev-dependencies]
 proptest = { workspace = true }

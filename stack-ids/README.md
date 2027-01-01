@@ -61,7 +61,7 @@ point to.
 
 ```toml
 [dependencies]
-stack-ids = "0.1.3"
+stack-ids = "0.1.4"
 ```
 
 ## Quick start

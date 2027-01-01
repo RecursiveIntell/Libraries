@@ -1,6 +1,6 @@
 [package]
 name = "context-governor"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.75"
 license = "Apache-2.0"
@@ -23,6 +23,11 @@ include = [
     "examples/**",
     "scripts/*.py",
     "docs/**",
+    "!docs/plans/**",
+    "!docs/context-governor-benchmark-implementation-report-2026-06-27.md",
+    "!docs/hermes-replay-eval-2026-06-27.md",
+    "!scripts/multi_cycle_test.py",
+    "!scripts/prompt_ablation.py",
 ]
 
 [workspace]

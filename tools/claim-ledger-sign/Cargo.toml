@@ -16,7 +16,7 @@ default = []
 testing = []
 
 [dependencies]
-claim-ledger = { path = "../../claim-ledger" }
+claim-ledger = { version = "0.3.0", path = "../../claim-ledger" }
 ring = { version = "0.17", default-features = false }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

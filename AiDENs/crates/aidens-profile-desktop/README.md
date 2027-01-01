@@ -4,6 +4,8 @@ Version 0.2.0 starter plan for the AiDENs `desktop-assistant` profile. The profi
 
 This crate defines a plan, not an executable runner profile. The `aidens-desktop` app supports inspecting runs and deciding approvals, but the agent runner does not yet accept this profile.
 
+> **Upgrading from 0.1.0:** 0.2.0 is a new release line. Treat it as not API-compatible with 0.1.0; some public types, or types re-used from other workspace crates, may have changed.
+
 ## Release notes
 
 ### 0.2.0

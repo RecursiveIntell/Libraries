@@ -1,11 +1,10 @@
 [package]
 name = "check-runner"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
 readme = "README.md"
-publish = false
 description = "Execution backend and check normalization primitives for forge-engine"
 
 [features]
@@ -14,10 +13,10 @@ container = []
 
 [dependencies]
 async-trait = "0.1"
-check-runner-sys = { version = "0.1.0", path = "../check-runner-sys" }
+check-runner-sys = { version = "0.2.0", path = "../check-runner-sys" }
 effect-signature = { version = "0.1.0", path = "../effect-signature" }
-forge-policy = { version = "0.1.0", path = "../forge-policy" }
-sandbox-workspace = { version = "0.1.0", path = "../sandbox-workspace" }
+forge-policy = { version = "0.2.0", path = "../forge-policy" }
+sandbox-workspace = { version = "0.2.0", path = "../sandbox-workspace" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["process", "rt", "time"] }

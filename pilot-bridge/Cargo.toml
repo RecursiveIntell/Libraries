@@ -7,10 +7,10 @@ license = "MIT"
 description = "JSON stdin/stdout bridge for forge-pilot closed-loop evaluation"
 
 [dependencies]
-forge-pilot = { path = "../forge-pilot" }
-forge-engine = { path = "../living-memory/living-memory" }
-knowledge-runtime = { path = "../knowledge-runtime" }
-semantic-memory = { path = "../semantic-memory" }
+forge-pilot = { version = "0.2.0", path = "../forge-pilot" }
+forge-engine = { version = "0.3.0", path = "../living-memory/living-memory" }
+knowledge-runtime = { version = "0.2.0", path = "../knowledge-runtime" }
+semantic-memory = { version = "0.7.0", path = "../semantic-memory" }
 blake3 = "1"
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }

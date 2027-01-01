@@ -9,7 +9,7 @@ readme = "README.md"
 
 [dependencies]
 assurance-runtime = { path = "../assurance-runtime" }
-attestation-exchange = { path = "../attestation-exchange" }
+attestation-exchange = { version = "0.1.0", path = "../attestation-exchange" }
 authority-delegation = { path = "../authority-delegation" }
 continuity-runtime = { path = "../continuity-runtime" }
 serde = { workspace = true, features = ["derive"] }

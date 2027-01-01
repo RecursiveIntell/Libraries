@@ -20,7 +20,7 @@ semantic-memory = { path = "../../semantic-memory", default-features = false, fe
 semantic-memory-forge = { path = "../../semantic-memory-forge" }
 forge-memory-bridge = { path = "../../forge-memory-bridge" }
 knowledge-runtime = { path = "../../knowledge-runtime" }
-tauri-queue = { path = "../../Tauri-Queue" }
+tauri-queue = { version = "0.3.0", path = "../../Tauri-Queue" }
 stack-ids = { path = "../../stack-ids" }
 
 [workspace]

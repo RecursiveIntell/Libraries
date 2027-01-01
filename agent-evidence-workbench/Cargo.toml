@@ -15,8 +15,8 @@ shlex = "2.0.1"
 clap = { version = "4", features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "process", "macros"] }
 thiserror = { workspace = true }
-claim-ledger = { path = "../claim-ledger" }
-semantic-memory = { path = "../semantic-memory", optional = true }
+claim-ledger = { version = "0.3.0", path = "../claim-ledger" }
+semantic-memory = { version = "0.7.0", path = "../semantic-memory", optional = true }
 
 [features]
 default = []

@@ -4,6 +4,8 @@ Version 0.2.0 starter plan for the AiDENs `memory-agent` profile. It requests re
 
 This crate describes a profile plan only. The generic app runner does not inject persistent memory; canonical memory remains owned by `semantic-memory`. This profile is not itself a memory store or memory integration.
 
+> **Upgrading from 0.1.0:** 0.2.0 is a new release line. Treat it as not API-compatible with 0.1.0; some public types, or types re-used from other workspace crates, may have changed.
+
 ## Release notes
 
 ### 0.2.0

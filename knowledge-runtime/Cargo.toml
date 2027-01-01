@@ -1,6 +1,6 @@
 [package]
 name = "knowledge-runtime"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Bounded orchestration scaffold for semantic-memory: classification, routing, scoped entity resolution, provenance-preserving merge, and projection status tracking"
@@ -13,14 +13,14 @@ documentation = "https://docs.rs/knowledge-runtime"
 doctest = false
 
 [dependencies]
-bitemporal-runtime = { path = "../bitemporal-runtime" }
-constraint-compiler = { path = "../constraint-compiler" }
-forge-memory-bridge = { path = "../forge-memory-bridge" }
-kernel-execution = { path = "../kernel-execution" }
-kernel-oracles = { path = "../kernel-oracles" }
-recursive-kernel-core = { path = "../recursive-kernel-core" }
-semantic-memory = { path = "../semantic-memory" }
-stack-ids = { path = "../stack-ids" }
+bitemporal-runtime = { version = "0.2.0", path = "../bitemporal-runtime" }
+constraint-compiler = { version = "0.1.0", path = "../constraint-compiler" }
+forge-memory-bridge = { version = "0.1.2", path = "../forge-memory-bridge" }
+kernel-execution = { version = "0.2.0", path = "../kernel-execution" }
+kernel-oracles = { version = "0.2.0", path = "../kernel-oracles" }
+recursive-kernel-core = { version = "0.1.0", path = "../recursive-kernel-core" }
+semantic-memory = { version = "0.7.0", path = "../semantic-memory" }
+stack-ids = { version = "0.1.4", path = "../stack-ids" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -31,10 +31,10 @@ schemars = { workspace = true }
 
 [dev-dependencies]
 agent-evidence-workbench = { path = "../agent-evidence-workbench" }
-claim-ledger = { path = "../claim-ledger" }
+claim-ledger = { version = "0.3.0", path = "../claim-ledger" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile = { workspace = true }
-semantic-memory-forge = { path = "../semantic-memory-forge" }
+semantic-memory-forge = { version = "0.1.2", path = "../semantic-memory-forge" }
 
 # LIB-005: inherit workspace lint policy
 [lints]

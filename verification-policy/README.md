@@ -2,6 +2,8 @@
 
 Canonical verification policy, approval, and execution-permit artifacts.
 
+> **Upgrading from 0.1.0:** 0.2.0 is a new release line. Treat it as not API-compatible with 0.1.0; some public types, or types re-used from other workspace crates, may have changed.
+
 ## Usage
 
 ```sh

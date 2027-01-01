@@ -16,6 +16,8 @@ Crate-agnostic governed context compaction for AI agents.
 
 It is not an LLM summarizer and does not claim to extend a hosted model's hard context window. It improves effective context by reducing prompt damage and making loss visible.
 
+> **Upgrading from 0.2.0:** 0.3.0 is a new release line. Treat it as not API-compatible with 0.2.0; some public types, or types re-used from other workspace crates, may have changed.
+
 ## Architecture
 
 ```text

@@ -1,6 +1,7 @@
 [package]
 name = "aidens-plan-kit"
-version = "0.1.0"
+version = "0.1.1"
+description = "Execution-plan assembly helpers for AiDENs product surfaces"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,5 +11,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aidens-contracts = { path = "../aidens-contracts" }
+aidens-contracts = { version = "0.2.0", path = "../aidens-contracts" }
 thiserror.workspace = true

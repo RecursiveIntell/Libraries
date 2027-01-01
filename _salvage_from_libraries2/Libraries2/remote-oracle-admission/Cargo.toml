@@ -10,4 +10,4 @@ license = "MIT"
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 stack-ids = { path = "../stack-ids" }
-attestation-exchange = { path = "../attestation-exchange" }
+attestation-exchange = { version = "0.1.0", path = "../attestation-exchange" }

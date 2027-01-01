@@ -9,13 +9,13 @@ name = "kernel_pipeline"
 path = "examples/kernel_pipeline.rs"
 
 [dependencies]
-constraint-compiler = { path = "../constraint-compiler" }
-kernel-execution = { path = "../kernel-execution" }
-kernel-oracles = { path = "../kernel-oracles" }
-forge-memory-bridge = { path = "../forge-memory-bridge" }
-semantic-memory-forge = { path = "../semantic-memory-forge" }
-recursive-kernel-core = { path = "../recursive-kernel-core" }
-stack-ids = { path = "../stack-ids" }
+constraint-compiler = { version = "0.1.0", path = "../constraint-compiler" }
+kernel-execution = { version = "0.2.0", path = "../kernel-execution" }
+kernel-oracles = { version = "0.2.0", path = "../kernel-oracles" }
+forge-memory-bridge = { version = "0.1.2", path = "../forge-memory-bridge" }
+semantic-memory-forge = { version = "0.1.2", path = "../semantic-memory-forge" }
+recursive-kernel-core = { version = "0.1.0", path = "../recursive-kernel-core" }
+stack-ids = { version = "0.1.4", path = "../stack-ids" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 

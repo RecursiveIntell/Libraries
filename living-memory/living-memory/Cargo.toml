@@ -3,7 +3,8 @@
 # This is a historical artifact. The path cannot be renamed without breaking all consumers.
 # All workspace references use: forge-engine = { path = "../Libraries/living-memory/living-memory" }
 name = "forge-engine"
-version = "0.2.0"
+version = "0.3.0"
+exclude = ["PRIMITIVES_SPLIT.md"]
 repository = "https://github.com/RecursiveIntell/Libraries"
 edition = "2021"
 rust-version = "1.75"
@@ -16,22 +17,22 @@ default = []
 danger-sm-write = []
 
 [dependencies]
-claim-ledger = { path = "../../claim-ledger" }
-llm-tool-runtime = { path = "../../llm-tool-runtime" }
-semantic-memory = { path = "../../semantic-memory" }
-semantic-memory-forge = { path = "../../semantic-memory-forge" }
-forge-memory-bridge = { path = "../../forge-memory-bridge" }
-stack-ids = { path = "../../stack-ids" }
-forge-policy = { version = "0.1.0", path = "../../Primitives/forge-policy" }
-sandbox-workspace = { version = "0.1.0", path = "../../Primitives/sandbox-workspace" }
-typed-patch = { version = "0.1.0", path = "../../Primitives/typed-patch" }
+claim-ledger = { version = "0.3.0", path = "../../claim-ledger" }
+llm-tool-runtime = { version = "0.1.2", path = "../../llm-tool-runtime" }
+semantic-memory = { version = "0.7.0", path = "../../semantic-memory" }
+semantic-memory-forge = { version = "0.1.2", path = "../../semantic-memory-forge" }
+forge-memory-bridge = { version = "0.1.2", path = "../../forge-memory-bridge" }
+stack-ids = { version = "0.1.4", path = "../../stack-ids" }
+forge-policy = { version = "0.2.0", path = "../../Primitives/forge-policy" }
+sandbox-workspace = { version = "0.2.0", path = "../../Primitives/sandbox-workspace" }
+typed-patch = { version = "0.2.0", path = "../../Primitives/typed-patch" }
 effect-signature = { version = "0.1.0", path = "../../Primitives/effect-signature" }
-check-runner = { version = "0.1.0", path = "../../Primitives/check-runner", features = ["container"] }
+check-runner = { version = "0.2.0", path = "../../Primitives/check-runner", features = ["container"] }
 mindstate-core = { version = "0.1.0", path = "../../Primitives/mindstate-core" }
-stabilizer-core = { version = "0.1.0", path = "../../Primitives/stabilizer-core" }
-cea-core = { version = "0.1.0", path = "../../Primitives/cea-core" }
-cea-store = { version = "0.1.0", path = "../../Primitives/cea-store" }
-cea-sqlite = { version = "0.1.0", path = "../../Primitives/cea-sqlite" }
+stabilizer-core = { version = "0.2.0", path = "../../Primitives/stabilizer-core" }
+cea-core = { version = "0.2.0", path = "../../Primitives/cea-core" }
+cea-store = { version = "0.2.0", path = "../../Primitives/cea-store" }
+cea-sqlite = { version = "0.2.0", path = "../../Primitives/cea-sqlite" }
 tokio = { workspace = true, features = ["rt", "macros", "time", "process", "fs"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

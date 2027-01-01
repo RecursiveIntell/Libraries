@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-typed-patch = { path = ".." }
+typed-patch = { version = "0.2.0", path = ".." }
 uuid = { version = "1", features = ["v4"] }
 
 [[bin]]

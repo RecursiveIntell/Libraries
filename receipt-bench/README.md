@@ -4,6 +4,8 @@ Replayable benchmark substrate for Rust projects. Captures structured receipts
 timestamped and keyed to commit hash + machine fingerprint, enabling diffs
 between runs.
 
+> **Upgrading from 0.1.0:** 0.2.0 is a new release line. Treat it as not API-compatible with 0.1.0; some public types, or types re-used from other workspace crates, may have changed.
+
 ## Public types
 
 - `BenchmarkSuite` — semantic search, compression round-trip, memory lookups

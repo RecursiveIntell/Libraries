@@ -33,7 +33,10 @@ fn source_paths_verified() {
     let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("AiDENs Cargo.toml");
 
     assert!(
-        manifest.contains(r#"stack-ids = { version = "0.1.0", path = "../stack-ids" }"#),
+        manifest.lines().any(|entry| {
+            entry.starts_with("stack-ids = { version = \"0.1.")
+                && entry.contains("path = \"../stack-ids\"")
+        }),
         "AiDENs must depend on the canonical sibling stack-ids crate"
     );
     assert!(

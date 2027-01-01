@@ -62,7 +62,7 @@ invent missing lineage. It owns transformation only.
 
 ```toml
 [dependencies]
-forge-memory-bridge = "0.1.1"
+forge-memory-bridge = "0.1.2"
 ```
 
 ## Quick start

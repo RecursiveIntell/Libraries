@@ -1,21 +1,20 @@
 [package]
 name = "cea-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
 readme = "README.md"
-publish = false
 description = "SQLite implementation of the cea-store contract"
 
 [dependencies]
-cea-core = { version = "0.1.0", path = "../cea-core" }
-cea-store = { version = "0.1.0", path = "../cea-store" }
+cea-core = { version = "0.2.0", path = "../cea-core" }
+cea-store = { version = "0.2.0", path = "../cea-store" }
 chrono = "0.4"
-forge-policy = { version = "0.1.0", path = "../forge-policy" }
+forge-policy = { version = "0.2.0", path = "../forge-policy" }
 rusqlite = { version = "0.41", features = ["bundled"] }
 
 [dev-dependencies]
-check-runner = { version = "0.1.0", path = "../check-runner" }
+check-runner = { version = "0.2.0", path = "../check-runner" }
 serde_json = "1"
 tempfile = "3"
