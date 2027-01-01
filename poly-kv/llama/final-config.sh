@@ -2,6 +2,12 @@
 # MSI GTX 1070 final config — run after reboot
 set -euo pipefail
 
+# Address that Ollama listens on. Ollama has no login, so anyone who can reach this address can
+# run, replace and delete models. To serve other machines, set OLLAMA_LISTEN to the address of one
+# network interface and let a firewall decide who may connect.
+LISTEN="${OLLAMA_LISTEN:-127.0.0.1:11434}"
+export OLLAMA_HOST="$LISTEN" # for the ollama commands below
+
 echo "=== MSI proveKV stack final config ==="
 
 # 1. Fix GPU if needed
@@ -15,7 +21,7 @@ nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader
 echo "GPU: OK"
 
 # 2. Configure Ollama Vulkan + 20K context
-sudo tee /etc/systemd/system/ollama.service.d/vulkan.conf <<'UNIT'
+sudo tee /etc/systemd/system/ollama.service.d/vulkan.conf <<UNIT
 [Service]
 Environment=OLLAMA_LLM_LIBRARY=vulkan
 Environment=OLLAMA_VULKAN=1
@@ -25,7 +31,7 @@ Environment=OLLAMA_KV_CACHE_TYPE=q8_0
 Environment=OLLAMA_KEEP_ALIVE=-1
 Environment=OLLAMA_NUM_PARALLEL=4
 Environment=OLLAMA_MAX_LOADED_MODELS=3
-Environment=OLLAMA_HOST=0.0.0.0:11434
+Environment=OLLAMA_HOST=$LISTEN
 Environment=OLLAMA_CONTEXT_LENGTH=20480
 UNIT
 
