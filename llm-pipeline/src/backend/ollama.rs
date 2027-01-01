@@ -92,7 +92,7 @@ impl OllamaBackend {
             "model": request.model,
             "prompt": request.prompt,
             "stream": stream,
-            "options": Self::build_options(request, None),
+            "options": Self::build_options(request, request.max_tokens_limit),
         });
         if request.config.json_mode {
             body["format"] = json!("json");
@@ -132,7 +132,7 @@ impl OllamaBackend {
             "model": request.model,
             "messages": messages,
             "stream": stream,
-            "options": Self::build_options(request, None),
+            "options": Self::build_options(request, request.max_tokens_limit),
         });
         if request.config.json_mode {
             body["format"] = json!("json");
@@ -165,9 +165,7 @@ impl OllamaBackend {
         if let Some(timeout) = request_timeout {
             req = req.timeout(timeout);
         }
-        let resp = req.send().await.map_err(|e| {
-            PipelineError::Other(format!("Failed to connect to LLM at {}: {}", url, e))
-        })?;
+        let resp = req.send().await.map_err(PipelineError::Request)?;
 
         let status = resp.status().as_u16();
 
@@ -331,9 +329,7 @@ impl Backend for OllamaBackend {
         if let Some(timeout) = request.request_timeout {
             req = req.timeout(timeout);
         }
-        let resp = req.send().await.map_err(|e| {
-            PipelineError::Other(format!("Failed to connect to LLM at {}: {}", url, e))
-        })?;
+        let resp = req.send().await.map_err(PipelineError::Request)?;
 
         let status = resp.status().as_u16();
 

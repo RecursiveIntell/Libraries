@@ -143,7 +143,7 @@ impl AnthropicBackend {
         self.validate_request(request)?;
         Self::validate_temperature(&request.config)?;
         let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-        let body = Self::build_body(request, stream, None);
+        let body = Self::build_body(request, stream, request.max_tokens_limit);
         let timeout = request
             .request_timeout
             .unwrap_or_else(|| std::time::Duration::from_secs(300));
@@ -259,7 +259,7 @@ impl Backend for AnthropicBackend {
         self.validate_request(request)?;
         Self::validate_temperature(&request.config)?;
         let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-        let body = Self::build_body(request, true, None);
+        let body = Self::build_body(request, true, request.max_tokens_limit);
         let timeout = request
             .request_timeout
             .unwrap_or_else(|| std::time::Duration::from_secs(300));

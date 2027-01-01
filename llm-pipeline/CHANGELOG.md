@@ -5,6 +5,10 @@
 ### Fixed
 
 - `extract_thinking` no longer panics when a `</think>` comes before the first `<think>`. Such a response is taken to start inside a thinking block, because chat templates often supply the opening tag themselves. Every closed thinking block is removed now, not only the first.
+- Parallel calls that share one `ExecCtx` with a token budget no longer hang. Once the budget is used up, further calls and retries fail with `BudgetExceeded` without being sent.
+- `PipelineLimits::max_tokens_per_call` reaches the provider. It was dropped by every backend.
+- `LlmCall::with_timeout` with more time than `PipelineLimits::request_timeout` gives the call that time.
+- The Ollama and OpenAI backends report a connection failure as `PipelineError::Request`, so that transport retries cover it.
 - `PayloadOutput::parse_as` returns its error instead of panicking when the quoted value is cut inside a non-ASCII character.
 
 ## 0.3.0

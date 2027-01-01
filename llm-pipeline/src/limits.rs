@@ -43,7 +43,9 @@ pub struct PipelineLimits {
     /// limit produce [`PipelineError::ResponseTooLarge`](crate::PipelineError::ResponseTooLarge).
     pub max_response_bytes: usize,
 
-    /// Total wall-clock timeout for a single LLM request (including retries).
+    /// Total wall-clock timeout for a single LLM request (including retries),
+    /// unless the call has a longer one of its own
+    /// ([`LlmCall::with_timeout`](crate::LlmCall::with_timeout)).
     /// Exceeding this produces [`PipelineError::Timeout`](crate::PipelineError::Timeout).
     pub request_timeout: Duration,
 

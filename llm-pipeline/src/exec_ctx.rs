@@ -303,6 +303,7 @@ impl ExecCtxBuilder {
     ///
     /// Each successful backend call adds its reported token usage to the budget.
     /// Exceeding the budget raises [`PipelineError::BudgetExceeded`](crate::PipelineError::BudgetExceeded).
+    /// Once it is used up, further calls fail with that error without being sent.
     pub fn with_token_budget(mut self, limit: u32) -> Self {
         self.token_budget = Some(Arc::new(AtomicU32::new(limit)));
         self

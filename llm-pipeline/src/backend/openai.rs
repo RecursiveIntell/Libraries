@@ -271,15 +271,13 @@ impl Backend for OpenAiBackend {
         self.validate_request(request)?;
         let base = base_url.trim_end_matches('/');
         let url = format!("{}/v1/chat/completions", base);
-        let body = Self::build_body(request, false, None);
+        let body = Self::build_body(request, false, request.max_tokens_limit);
 
         let resp = self
             .build_http_request(client, &url, &body, request.request_timeout)
             .send()
             .await
-            .map_err(|e| {
-                PipelineError::Other(format!("Failed to connect to LLM at {}: {}", url, e))
-            })?;
+            .map_err(PipelineError::Request)?;
 
         let status = resp.status().as_u16();
 
@@ -351,15 +349,13 @@ impl Backend for OpenAiBackend {
         self.validate_request(request)?;
         let base = base_url.trim_end_matches('/');
         let url = format!("{}/v1/chat/completions", base);
-        let body = Self::build_body(request, true, None);
+        let body = Self::build_body(request, true, request.max_tokens_limit);
 
         let resp = self
             .build_http_request(client, &url, &body, request.request_timeout)
             .send()
             .await
-            .map_err(|e| {
-                PipelineError::Other(format!("Failed to connect to LLM at {}: {}", url, e))
-            })?;
+            .map_err(PipelineError::Request)?;
 
         let status = resp.status().as_u16();
 
