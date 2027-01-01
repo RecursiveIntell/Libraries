@@ -24,6 +24,8 @@ pub mod db;
 pub mod error;
 pub mod events;
 pub mod executor;
+mod open_lock;
+mod panics;
 pub mod queue;
 pub mod types;
 

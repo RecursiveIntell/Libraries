@@ -324,20 +324,88 @@ pub fn heartbeat(conn: &Connection, job_id: &str, worker_id: &str) -> Result<boo
 /// Reclaim jobs that have been processing but have not sent a heartbeat
 /// within `stale_secs` seconds. Resets them to `pending` with `worker_id`
 /// cleared. Returns the number of jobs reclaimed.
+///
+/// This never gives a job up. The executor does, once a job that keeps being
+/// interrupted has used up its attempts.
 pub fn reclaim_stale(conn: &Connection, stale_secs: u64) -> Result<u32> {
+    Ok(take_back_stale(conn, stale_secs, u32::MAX)?.requeued)
+}
+
+/// What became of jobs that were taken back from workers that stopped.
+#[derive(Debug, Default)]
+pub(crate) struct TakenBack {
+    /// Jobs that are `pending` again.
+    pub(crate) requeued: u32,
+    /// IDs of jobs that had no attempts left and are now `failed`.
+    pub(crate) given_up: Vec<String>,
+}
+
+/// Take back every job whose worker has been silent for `stale_secs` seconds.
+pub(crate) fn take_back_stale(
+    conn: &Connection,
+    stale_secs: u64,
+    max_retries: u32,
+) -> Result<TakenBack> {
     let cutoff = chrono::Utc::now() - chrono::Duration::seconds(stale_secs as i64);
-    let cutoff_str = cutoff.to_rfc3339();
-    let count = conn
+    take_back(conn, Some(&cutoff.to_rfc3339()), max_retries)
+}
+
+/// Take back every job that is marked `processing`. Only right when no worker
+/// can still be running one.
+pub(crate) fn take_back_all(conn: &Connection, max_retries: u32) -> Result<TakenBack> {
+    take_back(conn, None, max_retries)
+}
+
+/// Requeue interrupted jobs, or fail those that have used up their attempts.
+///
+/// A job that takes the whole program down never reports a failure, so the
+/// attempts it has started are all there is to stop it from doing so on every
+/// launch. Closing the program in the middle of a job looks the same from
+/// here, so a job always gets a second attempt, also with fewer retries
+/// configured.
+fn take_back(conn: &Connection, silent_since: Option<&str>, max_retries: u32) -> Result<TakenBack> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let max_attempts = max_retries.max(2);
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to begin take-back transaction")?;
+
+    let given_up = {
+        let mut stmt = tx
+            .prepare(
+                "UPDATE queue_jobs
+                 SET status = 'failed', completed_at = ?1, failure_class = 'permanent',
+                     error_message = 'Interrupted on attempt ' || attempt_count ||
+                         ', the last one: the program stopped while this job was running'
+                 WHERE status = 'processing'
+                   AND (?2 IS NULL OR heartbeat_at < ?2)
+                   AND attempt_count >= ?3
+                 RETURNING id",
+            )
+            .context("Failed to prepare giving up interrupted jobs")?;
+        let ids = stmt
+            .query_map(params![now, silent_since, max_attempts], |row| row.get(0))
+            .context("Failed to give up interrupted jobs")?;
+        ids.collect::<rusqlite::Result<Vec<String>>>()
+            .context("Failed to read given-up jobs")?
+    };
+
+    let requeued = tx
         .execute(
             "UPDATE queue_jobs
              SET status = 'pending', worker_id = NULL, heartbeat_at = NULL
              WHERE status = 'processing'
-               AND heartbeat_at IS NOT NULL
-               AND heartbeat_at < ?1",
-            params![cutoff_str],
+               AND (?1 IS NULL OR heartbeat_at < ?1)",
+            params![silent_since],
         )
-        .context("Failed to reclaim stale jobs")?;
-    Ok(count as u32)
+        .context("Failed to requeue interrupted jobs")?;
+
+    tx.commit()
+        .context("Failed to commit take-back transaction")?;
+    Ok(TakenBack {
+        requeued: requeued as u32,
+        given_up,
+    })
 }
 
 /// Mark a failed job for retry with backoff. Sets `next_run_at` based on
@@ -557,14 +625,14 @@ pub fn cancel_job(conn: &Connection, job_id: &str) -> Result<String> {
 
 /// Re-queue any jobs that were mid-processing when the app crashed.
 /// Returns the number of jobs requeued.
+///
+/// This takes every `processing` job, also one that a live worker in another
+/// process is running, and never gives a job up. [`QueueManager::new`] checks
+/// for both.
+///
+/// [`QueueManager::new`]: crate::QueueManager::new
 pub fn requeue_interrupted(conn: &Connection) -> Result<u32> {
-    let count = conn
-        .execute(
-            "UPDATE queue_jobs SET status = 'pending' WHERE status = 'processing'",
-            [],
-        )
-        .context("Failed to requeue interrupted jobs")?;
-    Ok(count as u32)
+    Ok(take_back_all(conn, u32::MAX)?.requeued)
 }
 
 /// Update the priority of a job.

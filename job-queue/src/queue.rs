@@ -3,10 +3,12 @@ use crate::{
     db,
     error::QueueError,
     executor::{ProcessedJob, QueueExecutor},
+    open_lock::OpenLock,
     types::{QueueJob, QueueJobDetails, QueuePriority, QueueStats},
     JobHandler, QueueEventEmitter,
 };
 use rusqlite::Connection;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// High-level queue manager providing the public API.
@@ -37,24 +39,74 @@ impl QueueManager {
     /// Create a new queue manager with the given configuration.
     ///
     /// Opens (or creates) the SQLite database and requeues any jobs that
-    /// were interrupted by a previous crash.
+    /// were interrupted by a previous crash. A job that was interrupted on its
+    /// last attempt (see [`QueueConfig::max_retries`]) is marked failed
+    /// instead, so that one that crashes the program can't do so on every
+    /// launch.
+    ///
+    /// If the queue is already open elsewhere, in this process or another one,
+    /// jobs that are running there are left alone.
     pub fn new(config: QueueConfig) -> Result<Self, QueueError> {
         let conn = db::open_database(config.db_path.as_deref())?;
-
-        // Requeue interrupted jobs from a previous crash
-        let requeued = db::requeue_interrupted(&conn)?;
-        if requeued > 0 {
-            tracing::info!(count = requeued, "Requeued interrupted jobs");
-        }
+        let open_lock = Self::recover_interrupted(&conn, &config)?;
 
         let db = Arc::new(Mutex::new(conn));
-        let executor = Arc::new(QueueExecutor::new(config.clone(), Arc::clone(&db)));
+        let executor =
+            Arc::new(QueueExecutor::new(config.clone(), Arc::clone(&db)).with_open_lock(open_lock));
 
         Ok(Self {
             db,
             executor,
             config,
         })
+    }
+
+    /// Take back jobs whose worker is gone. Returns the lock that shows other
+    /// openers that this queue is in use.
+    fn recover_interrupted(
+        conn: &Connection,
+        config: &QueueConfig,
+    ) -> Result<Option<OpenLock>, QueueError> {
+        // SQLite's own name for the file, so that every path to one database
+        // leads to one lock. An in-memory database has none, and no other user.
+        let db_file = conn.path().filter(|path| !path.is_empty());
+        let (mut open_lock, alone) = match db_file.map(|path| OpenLock::open(Path::new(path))) {
+            None => (None, true),
+            Some(Ok(lock)) => {
+                let alone = lock.is_alone();
+                (Some(lock), alone)
+            }
+            Some(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    "Can't tell whether the queue is open elsewhere; \
+                     interrupted jobs restart only after their lease runs out"
+                );
+                (None, false)
+            }
+        };
+
+        let stale_after_secs = config.stale_after.as_secs();
+        let taken_back = if alone {
+            db::take_back_all(conn, config.max_retries)?
+        } else if stale_after_secs > 0 {
+            db::take_back_stale(conn, stale_after_secs, config.max_retries)?
+        } else {
+            db::TakenBack::default()
+        };
+        if let Some(lock) = open_lock.as_mut() {
+            if let Err(error) = lock.share() {
+                tracing::warn!(%error, "Can't show other programs that the queue is in use");
+            }
+        }
+
+        if taken_back.requeued > 0 {
+            tracing::info!(count = taken_back.requeued, "Requeued interrupted jobs");
+        }
+        for job_id in &taken_back.given_up {
+            tracing::error!(job_id = %job_id, "Job was interrupted on its last attempt, giving up");
+        }
+        Ok(open_lock)
     }
 
     /// Add a job to the queue. Returns the job ID.

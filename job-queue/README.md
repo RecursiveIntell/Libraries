@@ -30,6 +30,8 @@ fn main() -> Result<(), QueueError> {
 
 This example persists a queued job. Start `manager.spawn::<ExampleJob>(emitter)` inside a Tokio runtime to process jobs. `QueueConfig::default()` uses an in-memory database; configure `db_path` for restart persistence.
 
+Several processes can share one database. Each open queue holds a lock on a small file beside it, `jobs.db-open` here, which you can leave alone. When nobody else has the queue open, `QueueManager::new` requeues every interrupted job at once; otherwise only jobs whose worker has been silent for `stale_after`. An interrupted run counts as an attempt: once a job has used up `max_retries` (but never before its second attempt) it is marked failed instead. A handler that panics fails its job and the queue goes on.
+
 ## Ecosystem
 
 - **stack-ids**: Provides `TraceCtx`, `AttemptId`, `TrialId` for trace correlation and retry lineage
