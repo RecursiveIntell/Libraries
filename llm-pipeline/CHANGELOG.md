@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `extract_thinking` no longer panics when a `</think>` comes before the first `<think>`. Such a response is taken to start inside a thinking block, because chat templates often supply the opening tag themselves. Every closed thinking block is removed now, not only the first.
+- `PayloadOutput::parse_as` returns its error instead of panicking when the quoted value is cut inside a non-ASCII character.
+
 ## 0.3.0
 
 ### Breaking
