@@ -6,7 +6,7 @@
 //! allowlisting, and database identity validation. It is intentionally policy
 //! infrastructure rather than an execution or storage layer.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
@@ -198,6 +198,43 @@ pub fn ensure_relative_path(path: &Path) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// The one plain spelling of a workspace-relative path: its names joined by `/`.
+///
+/// The filesystem ignores `.` parts and doubled or trailing slashes, so several spellings reach
+/// the same file. Code that judges a path by its text must compare this spelling. Absolute paths,
+/// `..`, paths without a name and names that are not UTF-8 are errors.
+pub fn plain_relative_path(path: &Path) -> Result<String, PolicyError> {
+    ensure_relative_path(path)?;
+    let text = path.to_str().ok_or_else(|| {
+        PolicyError::InvalidPath(format!("path '{}' is not valid UTF-8", path.display()))
+    })?;
+    let plain = lexical_form(text);
+    if plain.is_empty() {
+        return Err(PolicyError::InvalidPath(format!(
+            "path '{text}' does not name a file"
+        )));
+    }
+    Ok(plain)
+}
+
+/// Resolve `.`, `..` and extra slashes in the text alone, without looking at the disk.
+fn lexical_form(path: &str) -> String {
+    let mut names: Vec<String> = Vec::new();
+    let mut prefix = String::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                names.pop();
+            }
+            Component::Normal(name) => names.push(name.to_string_lossy().into_owned()),
+            Component::RootDir => prefix.push('/'),
+            Component::Prefix(drive) => prefix.push_str(&drive.as_os_str().to_string_lossy()),
+        }
+    }
+    prefix + &names.join("/")
+}
+
 pub fn reject_symlinks(root: &Path, relative_path: &Path) -> Result<(), PolicyError> {
     ensure_relative_path(relative_path)?;
     let mut current = root.to_path_buf();
@@ -278,6 +315,10 @@ pub fn resolve_workspace_path(root: &Path, relative_path: &Path) -> Result<PathB
     Ok(current)
 }
 
+/// Report every path that a forbidden pattern covers.
+///
+/// Paths are compared in their plain spelling and without regard to upper or lower case, because
+/// on macOS and Windows `Cargo.toml` and `cargo.TOML` are the same file.
 pub fn validate_forbidden_paths(
     paths: &[String],
     forbidden_patterns: &[String],
@@ -387,7 +428,20 @@ pub fn is_env_allowed(key: &str) -> bool {
         .any(|prefix| key.starts_with(prefix))
 }
 
+/// Whether a deny pattern covers `path` as written, in its plain spelling, or in another case.
 fn glob_matches(pattern: &str, path: &str) -> bool {
+    let plain = lexical_form(path);
+    pattern_matches(pattern, path)
+        || pattern_matches(pattern, &plain)
+        || pattern_matches(&fold_case(pattern), &fold_case(&plain))
+}
+
+/// Upper then lower case, so letters that only meet in upper case (such as the long s) fold too.
+fn fold_case(text: &str) -> String {
+    text.to_uppercase().to_lowercase()
+}
+
+fn pattern_matches(pattern: &str, path: &str) -> bool {
     match glob::Pattern::new(pattern) {
         Ok(glob) => glob.matches(path),
         Err(error) => {
@@ -448,6 +502,60 @@ mod tests {
         let error =
             resolve_workspace_path(root.path(), Path::new("dir/link/outside.txt")).unwrap_err();
         assert!(matches!(error, PolicyError::InvalidPath(_)));
+    }
+
+    fn is_forbidden(path: &str, patterns: &[&str], allow_tests: bool) -> bool {
+        let patterns: Vec<String> = patterns.iter().map(ToString::to_string).collect();
+        !validate_forbidden_paths(&[path.to_string()], &patterns, allow_tests).is_empty()
+    }
+
+    #[test]
+    fn forbidden_patterns_cover_every_spelling_of_the_same_file() {
+        for path in [
+            "check.sh",
+            "./check.sh",
+            "././check.sh",
+            ".//check.sh",
+            "src/../check.sh",
+            "Check.SH",
+            "check.\u{17f}h",
+        ] {
+            assert!(is_forbidden(path, &["check.sh"], true), "{path}");
+        }
+        for path in [
+            "./.git/config",
+            ".git//config",
+            ".GIT/config",
+            "./tests/gate.rs",
+            "tests//gate.rs",
+            "./Cargo.lock",
+            "cargo.LOCK",
+            "./requirements-dev.txt",
+        ] {
+            assert!(is_forbidden(path, &[], false), "{path}");
+        }
+    }
+
+    #[test]
+    fn forbidden_patterns_leave_other_files_alone() {
+        for path in ["src/check.sh", "src/lib.rs", "docs/Cargo.lock.md"] {
+            assert!(!is_forbidden(path, &["check.sh"], false), "{path}");
+        }
+        assert!(!is_forbidden(
+            "./src/lib.rs",
+            &["README.md", ".github/**"],
+            true
+        ));
+    }
+
+    #[test]
+    fn plain_relative_path_gives_one_spelling_or_an_error() {
+        for path in ["src/a.rs", "./src/a.rs", "src/./a.rs", "src//a.rs"] {
+            assert_eq!(plain_relative_path(Path::new(path)).unwrap(), "src/a.rs");
+        }
+        for path in ["", ".", "./", "/etc/hosts", "../a.rs", "src/../a.rs"] {
+            assert!(plain_relative_path(Path::new(path)).is_err(), "{path}");
+        }
     }
 
     #[test]

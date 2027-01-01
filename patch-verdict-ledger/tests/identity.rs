@@ -350,6 +350,44 @@ async fn legacy_unscoped_pass_is_history_not_a_cache_hit() {
     assert_eq!(rebuilt.lookup(&legacy), Some(&Outcome::Passed));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_judged_by_the_earlier_path_rules_is_judged_again() {
+    let project = fixture();
+    let policy = default_policy();
+    let host = LoopConfig::unsandboxed_host_dev();
+    let raw = PATCH.replace("\"lib.sh\"", "\"./lib.sh\"");
+    let v1 = boundary_compiler::VersionedDigestV2::compute(&serde_json::json!({
+        "schema": "patch-verdict-evaluation/v1",
+        "project_digest": project_digest(&project).unwrap(),
+        "policy": {
+            "forbidden_paths": policy.forbidden_paths,
+            "allow_test_modifications": policy.allow_test_modifications,
+            "max_files_changed": policy.max_files_changed,
+            "max_total_lines_changed": policy.max_total_lines_changed,
+            "max_lines_changed_per_file": policy.max_lines_changed_per_file,
+        },
+        "execution": host.evaluation_basis(),
+    }))
+    .unwrap();
+    let v1 = serde_json::to_value(&v1).unwrap()["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut ledger = VerdictLedger::default();
+    ledger
+        .record(
+            VerdictKey::new(v1, patch_digest(&raw).unwrap()).unwrap(),
+            Outcome::Passed,
+        )
+        .unwrap();
+
+    let verdict = ledger.evaluate(&project, &raw, &policy, &host).await;
+    let verdict = verdict.unwrap();
+
+    assert!(!verdict.from_cache);
+    assert!(matches!(verdict.outcome, Outcome::Rejected(_)));
+}
+
 #[test]
 fn requested_backend_settings_are_part_of_evaluation_identity() {
     let project = fixture();
