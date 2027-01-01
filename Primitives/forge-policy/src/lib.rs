@@ -50,30 +50,110 @@ pub struct DbIdentitySpec<'a> {
     pub expected_schema_hash: &'a str,
 }
 
-const ALLOWED_ENV_PREFIXES: &[&str] = &[
+/// Variables a check needs, by exact name.
+const ALLOWED_ENV_NAMES: &[&str] = &[
     "PATH",
+    "PATHEXT",
     "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "USER",
+    "USERNAME",
+    "USERPROFILE",
     "LOGNAME",
     "LANG",
-    "LC_",
     "LANGUAGE",
     "TERM",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
     "COLORTERM",
     "SHELL",
-    "CARGO",
-    "RUSTUP",
-    "RUST",
-    "XDG_",
     "TMPDIR",
     "TMP",
     "TEMP",
+    "TEMPDIR",
+    "CARGO",
+    "CARGO_CACHE_RUSTC_INFO",
+    "CARGO_ENCODED_RUSTDOCFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_HOME",
+    "CARGO_HTTP_CAINFO",
+    "CARGO_HTTP_CHECK_REVOKE",
+    "CARGO_HTTP_MULTIPLEXING",
+    "CARGO_HTTP_TIMEOUT",
+    "CARGO_INCREMENTAL",
+    "CARGO_LOG",
+    "CARGO_REGISTRY_DEFAULT",
+    "RUSTC",
+    "RUSTC_BOOTSTRAP",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC_WRAPPER",
+    "RUSTDOC",
+    "RUSTDOCFLAGS",
+    "RUSTFLAGS",
+    "RUSTFMT",
     "CC",
+    "CC_ENABLE_DEBUG_OUTPUT",
+    "CC_SHELL_ESCAPED_FLAGS",
     "CXX",
-    "LD_",
+    "CXXFLAGS",
+    "CXXSTDLIB",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "LD_RUN_PATH",
     "PKG_CONFIG",
-    "SCCACHE",
-    "CCACHE",
+    "SCCACHE_CACHE_SIZE",
+    "SCCACHE_CONF",
+    "SCCACHE_DIR",
+    "SCCACHE_ERROR_LOG",
+    "SCCACHE_IDLE_TIMEOUT",
+    "SCCACHE_LOG",
+    "SCCACHE_NO_DAEMON",
+    "SCCACHE_SERVER_PORT",
+    "SCCACHE_SERVER_UDS",
+    "CCACHE_BASEDIR",
+    "CCACHE_COMPRESS",
+    "CCACHE_CONFIGPATH",
+    "CCACHE_CPP2",
+    "CCACHE_DIR",
+    "CCACHE_DISABLE",
+    "CCACHE_MAXSIZE",
+    "CCACHE_NOHASHDIR",
+    "CCACHE_SLOPPINESS",
+    "CCACHE_TEMPDIR",
+];
+
+/// Families of names in which every member is a build, locale or directory setting.
+const ALLOWED_ENV_PREFIXES: &[&str] = &[
+    "LC_",
+    "XDG_",
+    "RUST_",
+    "RUSTUP_",
+    "CARGO_BUILD_",
+    "CARGO_NET_",
+    "CARGO_PROFILE_",
+    "CARGO_RESOLVER_",
+    "CARGO_TARGET_",
+    "CARGO_TERM_",
+    "CARGO_UNSTABLE_",
+    "PKG_CONFIG_",
+];
+
+/// Compiler settings for one target, such as `CC_x86_64-unknown-linux-gnu`.
+const ALLOWED_ENV_TARGET_PREFIXES: &[&str] = &["CC_", "CXX_", "CXXFLAGS_"];
+
+/// Words that mark a name as holding a credential, whatever else allows it.
+const SECRET_ENV_WORDS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "KEY",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "CREDENTIAL",
+    "AUTH",
 ];
 
 pub fn verify_sqlite_db_identity(
@@ -422,10 +502,39 @@ pub fn validate_patch_caps(
     violations
 }
 
+/// Whether a check may inherit the environment variable `key`.
+///
+/// A check runs project code, so a variable that can carry a credential stays out. Names match
+/// exactly, apart from families that hold only settings. A caller that needs another variable
+/// passes it to the command itself.
 pub fn is_env_allowed(key: &str) -> bool {
-    ALLOWED_ENV_PREFIXES
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
+    let upper = key.to_ascii_uppercase();
+    if SECRET_ENV_WORDS.iter().any(|word| upper.contains(word)) {
+        return false;
+    }
+    ALLOWED_ENV_NAMES.contains(&key)
+        || ALLOWED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        || ALLOWED_ENV_TARGET_PREFIXES
+            .iter()
+            .filter_map(|prefix| key.strip_prefix(prefix))
+            .any(is_target_triple)
+        || is_registry_location(key)
+}
+
+/// Target names are lower case, unlike the names people give their own variables.
+fn is_target_triple(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_lowercase())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_.".contains(c))
+}
+
+/// `CARGO_REGISTRIES_<NAME>_INDEX` and `_PROTOCOL` say where a registry is, not how to sign in.
+fn is_registry_location(key: &str) -> bool {
+    key.strip_prefix("CARGO_REGISTRIES_")
+        .is_some_and(|rest| rest.ends_with("_INDEX") || rest.ends_with("_PROTOCOL"))
 }
 
 /// Whether a deny pattern covers `path` as written, in its plain spelling, or in another case.
@@ -559,10 +668,58 @@ mod tests {
     }
 
     #[test]
-    fn env_allowlist_matches_expected_prefixes() {
-        assert!(is_env_allowed("CARGO_HOME"));
-        assert!(is_env_allowed("PATH"));
-        assert!(!is_env_allowed("AWS_SECRET_ACCESS_KEY"));
+    fn env_allowlist_passes_what_a_build_needs() {
+        for key in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "CARGO_INCREMENTAL",
+            "CARGO_TARGET_DIR",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "CARGO_BUILD_JOBS",
+            "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_NET_OFFLINE",
+            "CARGO_REGISTRIES_INTERNAL_INDEX",
+            "RUSTFLAGS",
+            "RUSTC_WRAPPER",
+            "RUST_LOG",
+            "RUSTUP_TOOLCHAIN",
+            "CC",
+            "CC_x86_64-unknown-linux-gnu",
+            "CXX_aarch64_linux_android",
+            "PKG_CONFIG_PATH",
+            "LD_LIBRARY_PATH",
+            "LC_ALL",
+            "XDG_CACHE_HOME",
+            "SCCACHE_DIR",
+            "CCACHE_DIR",
+        ] {
+            assert!(is_env_allowed(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn env_allowlist_keeps_credentials_out() {
+        for key in [
+            "AWS_SECRET_ACCESS_KEY",
+            "CARGO_REGISTRY_TOKEN",
+            "CARGO_REGISTRIES_INTERNAL_TOKEN",
+            "CARGO_REGISTRIES_INTERNAL_SECRET_KEY",
+            "CARGO_HTTP_PROXY",
+            "HOMEBREW_GITHUB_API_TOKEN",
+            "USER_PASSWORD",
+            "TERMINAL_LOGIN",
+            "CC_REPORTER_ID",
+            "CCACHE_REMOTE_STORAGE",
+            "SCCACHE_REDIS",
+            "SCCACHE_AZURE_CONNECTION_STRING",
+            "LD_SDK_KEY",
+            "RUST_API_TOKEN",
+            "XDG_passwd",
+            "PATHS_FROM_ELSEWHERE",
+        ] {
+            assert!(!is_env_allowed(key), "{key}");
+        }
     }
 
     proptest! {

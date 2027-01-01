@@ -208,7 +208,8 @@ fn socket_free_zero_timeout_uses_configured_timeout() {
 }
 
 /// Child environment is cleared and re-copied from the allow-list: a secret
-/// in the parent environment must not reach the child. Run in a re-executed
+/// in the parent environment must not reach the child, also when its name starts
+/// like an allowed one. Run in a re-executed
 /// copy of this binary so the parent environment is controlled.
 #[test]
 fn socket_free_clears_disallowed_environment_variables() {
@@ -224,6 +225,7 @@ fn socket_free_clears_disallowed_environment_variables() {
             ])
             .env(CHILD, "1")
             .env(SECRET, "forbidden")
+            .env("CARGO_REGISTRY_TOKEN", "forbidden")
             .env("CARGO_HOME", "/allowed/by/policy")
             .output()
             .unwrap();
@@ -243,7 +245,7 @@ fn socket_free_clears_disallowed_environment_variables() {
             "sh",
             &[
                 "-c",
-                "printf '%s|%s|%s|%s' \"${AWS_SECRET_ACCESS_KEY:-missing}\" \"${CARGO_HOME:-none}\" \"$CARGO_TERM_COLOR\" \"$RUST_BACKTRACE\"",
+                "printf '%s|%s|%s|%s' \"${AWS_SECRET_ACCESS_KEY:-missing}${CARGO_REGISTRY_TOKEN:-}\" \"${CARGO_HOME:-none}\" \"$CARGO_TERM_COLOR\" \"$RUST_BACKTRACE\"",
             ],
             &[],
             5,
