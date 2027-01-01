@@ -951,12 +951,23 @@ impl FileContextStore {
                     || source.origin_item_id.as_deref() == Some(source_or_item_id)
             })
             .collect::<Vec<_>>();
-        if matches.len() > 1 {
+        // The same recent message is stored again at every compaction that
+        // still covers it. Copies with the same bytes are one answer.
+        if matches
+            .iter()
+            .any(|source| source.content_sha256 != matches[0].content_sha256)
+        {
             return Err(ContextGovernorError::AmbiguousLineageTarget(
                 source_or_item_id.to_string(),
             ));
         }
-        if let Some(source) = matches.first() {
+        if let Some(source) = matches.iter().max_by_key(|source| {
+            (
+                source.origin_lineage_epoch,
+                source.origin_generation,
+                source.origin_message_index,
+            )
+        }) {
             let origin = chain
                 .iter()
                 .find(|response| response.receipt_id() == source.origin_receipt_id)
@@ -996,12 +1007,15 @@ impl FileContextStore {
                     if source_ref(item) != **source {
                         return Err(lineage_error(receipt_id, "source reference hash mismatch"));
                     }
-                    expand_content(
-                        source_or_item_id,
-                        &item.message.content,
-                        &item.content_blake3,
-                        max_chars,
-                    )
+                    // The stored hash covers the message's text. What it did
+                    // through tools is covered by the message hash that
+                    // `source_ref` has just compared.
+                    let text = recoverable_text(&item.message);
+                    let hash = match &text {
+                        Cow::Borrowed(_) => item.content_blake3.clone(),
+                        Cow::Owned(text) => hash_text(text),
+                    };
+                    expand_content(source_or_item_id, &text, &hash, max_chars)
                 }
             };
         }
@@ -1018,15 +1032,19 @@ impl FileContextStore {
                     .then_some(projection)
             })
             .collect::<Vec<_>>();
-        if exact_matches.len() > 1 {
-            return Err(ContextGovernorError::AmbiguousLineageTarget(
-                source_or_item_id.to_string(),
-            ));
-        }
-        let projection = exact_matches
+        // Newest first. An older copy must be the same text, or the id names
+        // two different things and neither is a safe answer.
+        let item = exact_matches
             .first()
-            .ok_or_else(|| ContextGovernorError::ReceiptNotFound(source_or_item_id.to_string()))?;
-        let item = verified_exact_fallback_item(projection, source_or_item_id)?;
+            .ok_or_else(|| ContextGovernorError::ReceiptNotFound(source_or_item_id.to_string()))
+            .and_then(|projection| verified_exact_fallback_item(projection, source_or_item_id))?;
+        for older in &exact_matches[1..] {
+            if verified_exact_fallback_item(older, source_or_item_id)?.content != item.content {
+                return Err(ContextGovernorError::AmbiguousLineageTarget(
+                    source_or_item_id.to_string(),
+                ));
+            }
+        }
         expand_content(
             source_or_item_id,
             &item.content,

@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -787,6 +788,7 @@ pub fn compact_context_with_memory_sink(
         );
     }
 
+    keep_tool_pairs_together(&request.messages, &mut plan, &compaction_policy);
     let (exact_store, exact_store_checks) = build_exact_store(&request.messages, &plan);
     plan.hot_path_operation_counts.disposition_membership_checks = exact_store_checks;
     let receipt_id = format!("ctxr_{}", Uuid::new_v4().simple());
@@ -1742,6 +1744,177 @@ Use context_expand(receipt_id=..., item_id=...) to recover omitted text."
         .saturating_add(12)
 }
 
+/// The tool calls an assistant message makes, in the host's wire format.
+fn tool_calls(message: &Message) -> &[Value] {
+    message
+        .metadata
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn is_tool_result(message: &Message) -> bool {
+    matches!(message.role.as_str(), "tool" | "function")
+}
+
+/// Whether a message is one side of a tool call. Such a message is never a
+/// duplicate: its text is often empty, and what it did is in its metadata.
+pub(crate) fn is_tool_step(message: &Message) -> bool {
+    is_tool_result(message)
+        || !tool_calls(message).is_empty()
+        || message.metadata.contains_key("tool_call_id")
+}
+
+fn tool_call_name_and_arguments(call: &Value) -> (&str, Cow<'_, str>) {
+    let function = call.get("function").unwrap_or(call);
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let arguments = match function.get("arguments").or_else(|| function.get("input")) {
+        Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
+        Some(value) => Cow::Owned(value.to_string()),
+        None => Cow::Borrowed(""),
+    };
+    (name, arguments)
+}
+
+/// Everything a dropped message said and did, as the text that is stored,
+/// searched and handed back. Without tool calls this is the message's content,
+/// byte for byte.
+pub(crate) fn recoverable_text(message: &Message) -> Cow<'_, str> {
+    let calls = tool_calls(message);
+    if calls.is_empty() {
+        return Cow::Borrowed(&message.content);
+    }
+    let mut text = message.content.clone();
+    for call in calls {
+        let (name, arguments) = tool_call_name_and_arguments(call);
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("[tool call] {name} {arguments}"));
+    }
+    Cow::Owned(text)
+}
+
+/// One short line per tool call for the summary: the tool, and the file,
+/// command or query it was given.
+fn tool_call_preview(message: &Message, max_chars: usize) -> String {
+    const TELLING_ARGUMENTS: [&str; 8] = [
+        "path",
+        "file_path",
+        "filename",
+        "command",
+        "cmd",
+        "query",
+        "pattern",
+        "url",
+    ];
+    let mut parts = Vec::new();
+    if !message.content.trim().is_empty() {
+        parts.push(compact_preview(&message.content, max_chars / 2));
+    }
+    for call in tool_calls(message) {
+        let (name, arguments) = tool_call_name_and_arguments(call);
+        let parsed = serde_json::from_str::<Value>(&arguments).ok();
+        let told = TELLING_ARGUMENTS
+            .iter()
+            .find_map(|key| parsed.as_ref()?.get(key)?.as_str())
+            .unwrap_or(&arguments);
+        parts.push(format!("[tool call] {name} {}", compact_preview(told, 120)));
+    }
+    compact_preview(&parts.join(" "), max_chars)
+}
+
+/// Index of the assistant message whose call the tool result at `index` answers.
+///
+/// Results follow their call directly, so the search ends at the first message
+/// that is not a result.
+fn call_answered_by(messages: &[Message], index: usize) -> Option<usize> {
+    if !is_tool_result(messages.get(index)?) {
+        return None;
+    }
+    let call = messages[..index]
+        .iter()
+        .rposition(|message| !is_tool_result(message))?;
+    (!tool_calls(&messages[call]).is_empty()).then_some(call)
+}
+
+/// Keep each tool call together with its results.
+///
+/// Hosts delete a result whose call is gone and fill in for a result that is
+/// missing, because providers refuse either half alone. A lone result used to
+/// be planned as kept, so it vanished without being listed anywhere. Now:
+///
+/// - the call answered by the first protected recent message is kept as well;
+/// - an old call that says nothing itself is summarized unless all its results
+///   are kept;
+/// - an old result is summarized unless its call is kept.
+///
+/// What is summarized is listed in the summary and stored with its exact text.
+fn keep_tool_pairs_together(
+    messages: &[Message],
+    plan: &mut ContextAllocationPlanV1,
+    policy: &CompactionPolicy,
+) {
+    let tail_start = messages.len().saturating_sub(policy.protect_last_n);
+    let tail_call = call_answered_by(messages, tail_start);
+    let item_ids = plan
+        .items
+        .iter()
+        .map(|item| (item.start_index, item.item_id.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let kept_ids = plan.kept_item_ids.iter().collect::<BTreeSet<_>>();
+    let mut kept = item_ids
+        .iter()
+        .filter(|(_, id)| kept_ids.contains(id))
+        .map(|(index, _)| *index)
+        .collect::<BTreeSet<_>>();
+
+    let mut demoted = BTreeSet::new();
+    for (index, message) in messages.iter().enumerate().take(tail_start) {
+        if tool_calls(message).is_empty() || Some(index) == tail_call {
+            continue;
+        }
+        let results = (index + 1..messages.len())
+            .take_while(|result| is_tool_result(&messages[*result]))
+            .collect::<Vec<_>>();
+        if index >= policy.protect_first_n
+            && message.content.trim().is_empty()
+            && !results.iter().all(|result| kept.contains(result))
+            && kept.remove(&index)
+        {
+            demoted.insert(index);
+        }
+        if !kept.contains(&index) {
+            demoted.extend(results.into_iter().filter(|result| kept.remove(result)));
+        }
+    }
+    if let Some(call) = tail_call {
+        // The call moves behind the summary with the recent messages, away
+        // from any of its results that stay in front of it.
+        demoted.extend((call + 1..tail_start).filter(|result| kept.remove(result)));
+        demoted.remove(&call);
+        kept.insert(call);
+    }
+
+    let id_at = |index: &usize| item_ids.get(index).cloned();
+    let demoted = demoted.iter().filter_map(id_at).collect::<BTreeSet<_>>();
+    let tail_call = tail_call.as_ref().and_then(id_at);
+    plan.kept_item_ids
+        .retain(|id| !demoted.contains(id) && Some(id) != tail_call.as_ref());
+    plan.summarized_item_ids
+        .retain(|id| !demoted.contains(id) && Some(id) != tail_call.as_ref());
+    if let Some(call) = tail_call {
+        plan.omitted_item_ids.retain(|id| *id != call);
+        plan.archived_item_ids.retain(|id| *id != call);
+        plan.kept_item_ids.push(call);
+    }
+    plan.summarized_item_ids.extend(demoted);
+}
+
 fn lexical_terms(text: &str) -> BTreeSet<String> {
     text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
         .filter(|term| term.chars().count() >= 2)
@@ -1837,7 +2010,7 @@ fn build_exact_store(
             messages.get(item.start_index).map(|m| ExactStoredItemV1 {
                 item_id: item.item_id.clone(),
                 source_indices: vec![item.start_index],
-                content: m.content.clone(),
+                content: recoverable_text(m).into_owned(),
                 content_blake3: item.content_blake3.clone(),
             })
         })
@@ -2123,7 +2296,11 @@ fn build_summary(
             || matches!(item.preservation_policy, PreservationPolicy::ReceiptOnly)
         {
             if let Some(msg) = messages.get(item.start_index) {
-                let preview = content_aware_preview(&item.content_kind, &msg.content, 220);
+                let preview = if tool_calls(msg).is_empty() {
+                    content_aware_preview(&item.content_kind, &msg.content, 220)
+                } else {
+                    tool_call_preview(msg, 220)
+                };
                 lines.push(format!(
                     "- {} {:?}/{:?}/{:?}: {}",
                     item.item_id,
@@ -2157,6 +2334,17 @@ fn build_summary(
     (summary, checks)
 }
 
+/// Every field of a message, for telling a repeated message from a similar one.
+fn message_identity(message: &Message) -> (&str, &str, Option<&str>, Option<&str>, Option<String>) {
+    (
+        &message.role,
+        &message.content,
+        message.id.as_deref(),
+        message.name.as_deref(),
+        (!message.metadata.is_empty()).then(|| format!("{:?}", message.metadata)),
+    )
+}
+
 fn assemble_compacted_messages(
     messages: &[Message],
     plan: &ContextAllocationPlanV1,
@@ -2165,6 +2353,8 @@ fn assemble_compacted_messages(
 ) -> (Vec<Message>, usize, usize) {
     let mut out = Vec::new();
     let dispositions = PlanDispositionIndex::new(plan);
+    // Only messages that are the same in every field repeat one another. A
+    // tool step never does, whatever it has in common with another.
     let mut emitted = BTreeSet::new();
     let mut checks = 0usize;
     let aggressive = is_aggressive_allocator(policy);
@@ -2177,9 +2367,10 @@ fn assemble_compacted_messages(
 
     let tail_start = messages.len().saturating_sub(policy.protect_last_n);
     let latest_user_idx = messages.iter().rposition(|message| message.role == "user");
+    let tail_call = call_answered_by(messages, tail_start);
 
     for (idx, msg) in messages.iter().enumerate() {
-        if Some(idx) == latest_user_idx {
+        if Some(idx) == latest_user_idx || Some(idx) == tail_call {
             continue;
         }
         if idx >= tail_start {
@@ -2188,7 +2379,7 @@ fn assemble_compacted_messages(
         if idx < policy.protect_first_n {
             let Some(item) = item_by_index.get(&idx) else {
                 out.push(msg.clone());
-                emitted.insert((msg.role.clone(), msg.content.clone()));
+                emitted.insert(message_identity(msg));
                 continue;
             };
             let keep_head = matches!(item.item_type, ItemType::LatestUserMessage)
@@ -2200,11 +2391,12 @@ fn assemble_compacted_messages(
                 ) && (!aggressive || item.approx_tokens <= head_limit));
             if keep_head {
                 out.push(msg.clone());
-                emitted.insert((msg.role.clone(), msg.content.clone()));
+                emitted.insert(message_identity(msg));
             }
         } else if let Some(item) = item_by_index.get(&idx) {
             checks += 1;
-            if dispositions.is_kept(item) && emitted.insert((msg.role.clone(), msg.content.clone()))
+            if dispositions.is_kept(item)
+                && (is_tool_step(msg) || emitted.insert(message_identity(msg)))
             {
                 out.push(msg.clone());
             }
@@ -2218,24 +2410,20 @@ fn assemble_compacted_messages(
         name: Some("context_governor".to_string()),
         metadata: BTreeMap::from([("compressed_summary".to_string(), Value::Bool(true))]),
     };
-    emitted.insert((summary_msg.role.clone(), summary_msg.content.clone()));
     let generated_summary_index = out.len();
     out.push(summary_msg);
 
-    for (offset, msg) in messages[tail_start..].iter().enumerate() {
-        let idx = tail_start + offset;
+    // Always include tail messages within protect_last_n, regardless of
+    // kept_set and of what they have in common with earlier ones. The built-in
+    // compressor always includes the last N messages; excluding them causes
+    // data loss of recent context the model needs. When the tail starts with a
+    // tool result, the call it answers comes along.
+    for idx in tail_call.into_iter().chain(tail_start..messages.len()) {
         if Some(idx) == latest_user_idx {
             continue;
         }
-        let _ = item_by_index.get(&idx); // item exists but we always keep tail
-                                         // Always include tail messages within protect_last_n, regardless of
-                                         // kept_set. The built-in compressor always includes the last N messages;
-                                         // excluding them because the allocator summarized them causes data loss
-                                         // of recent context the model needs.
         checks += 1;
-        if emitted.insert((msg.role.clone(), msg.content.clone())) {
-            out.push(msg.clone());
-        }
+        out.push(messages[idx].clone());
     }
     // The latest user message is an identity-bearing active instruction, not a
     // role/content equivalence class. Emit it exactly once and last.

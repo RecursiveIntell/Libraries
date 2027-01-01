@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     compact_preview, contains_any, contains_path_signal, count_tokens_text, detect_content_kind,
-    hash_text, is_aggressive_allocator, CompactionPolicy, Message,
+    hash_text, is_aggressive_allocator, is_tool_step, recoverable_text, CompactionPolicy, Message,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -586,8 +586,12 @@ pub(crate) fn classify_messages(
         .iter()
         .enumerate()
         .map(|(idx, msg)| {
-            let h = hash_text(&msg.content);
-            let duplicate = !seen_hashes.insert(h.clone());
+            let h = hash_text(&recoverable_text(msg));
+            // A repeated step is not a repeated statement: two tool calls with
+            // the same words did two things. Recent messages are never thinned.
+            let duplicate = !seen_hashes.insert(h.clone())
+                && !is_tool_step(msg)
+                && idx < messages.len().saturating_sub(policy.protect_last_n);
             classify_message(session_id, idx, latest_user, msg, h, duplicate, policy)
         })
         .collect()
@@ -604,7 +608,9 @@ fn classify_message(
 ) -> ContextItemV1 {
     let content_l = msg.content.to_lowercase();
     let aggressive = is_aggressive_allocator(policy);
-    let counted_tokens = count_tokens_text(&msg.content, policy);
+    // Keeping a message keeps its tool-call arguments too, so they count
+    // towards what it costs to keep.
+    let counted_tokens = count_tokens_text(&recoverable_text(msg), policy);
     let msg_chars = msg.content.chars().count();
     let long_message = msg_chars > 600;
     let mut item_type = ItemType::LowRiskNarrative;

@@ -54,6 +54,20 @@
 - Receipt-only omitted items can still contribute content-kind-aware previews to the recovery summary while exact fallback remains authoritative.
 - Hard budget behavior can now refuse rather than silently overflowing.
 
+### Fixed
+
+- Messages inside `protect_last_n` are never dropped as duplicates. Two
+  assistant turns that only call tools have the same empty text, so all but the
+  first used to disappear from the recent messages.
+- A tool call is never a duplicate of another, whatever text they share.
+- Tool calls and their results are kept or summarized together. A result whose
+  call was dropped used to be planned as kept, so the loss was not listed.
+- Dropped tool calls appear in the summary as the tool and its path, command or
+  query, and their arguments are covered by `context_search` and
+  `context_expand`. Arguments also count towards the cost of keeping a call.
+- An item id that several compactions stored with the same text opens the newest
+  copy instead of failing as ambiguous.
+
 ### Claim boundary
 
 - No KV-cache compression claim.

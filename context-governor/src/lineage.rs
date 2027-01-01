@@ -7,7 +7,7 @@
 
 use crate::{
     compact_context, context_expand, finalize_compacted_response, hash_text, hash_text_sha256,
-    receipt_index, verified_exact_fallback_item, verify_exact_fallback_integrity,
+    receipt_index, recoverable_text, verified_exact_fallback_item, verify_exact_fallback_integrity,
     verify_response_integrity, CheckpointStrategy, CompactRequest, CompactResponse,
     ContextAllocationPlanV1, ContextCompactionReceiptV1, ContextExpandResult, ContextGovernorError,
     ContextStepV1, ExactRecoveryStateV1, ExactStoredItemV1, FileContextStore,
@@ -16,6 +16,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;

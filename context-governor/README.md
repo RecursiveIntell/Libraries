@@ -10,6 +10,7 @@ Crate-agnostic governed context compaction for AI agents.
 - a `ContextAllocationPlanV1`
 - a structured loss/anchor report
 - exact fallback records recoverable by item id
+- tool calls kept with their results, and recoverable with their arguments (`metadata.tool_calls`, `metadata.tool_call_id`)
 - searchable file-backed receipt storage
 - recall-quality filters for speculative memory and artifact-pack noise
 - CLI commands usable from any host agent
