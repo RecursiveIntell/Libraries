@@ -301,20 +301,31 @@ impl FileContextStore {
         Ok(())
     }
 
-    pub(crate) fn indexed_lineage_rows(
+    /// The catalog rows of one chat.
+    ///
+    /// A receipt is published before its catalog row, so a look in between
+    /// finds the two apart although nothing is wrong: another chat is being
+    /// shortened at the same moment. Only what is still apart once no one is
+    /// publishing calls for a rebuild. `publishing` says that the caller holds
+    /// the store's publication lock already.
+    fn indexed_lineage_rows(
         &self,
         session_id: &str,
         operation: &str,
+        publishing: bool,
     ) -> Result<Vec<receipt_index::IndexedLineageRow>, ContextGovernorError> {
         let ring = self.require_v2_authority(operation)?;
-        let fingerprints = receipt_index::scan_fingerprints(&self.root)?;
-        receipt_index::lineage_rows_for_session(&self.root, &fingerprints, session_id, ring)
-            .map_err(|error| match error {
-                ContextGovernorError::LineageIndexRebuildRequired { reason } => {
-                    ContextGovernorError::LineageIndexRebuildRequired { reason }
-                }
-                other => other,
-            })
+        let look_up = || {
+            let fingerprints = receipt_index::scan_fingerprints(&self.root)?;
+            receipt_index::lineage_rows_for_session(&self.root, &fingerprints, session_id, ring)
+        };
+        match look_up() {
+            Err(ContextGovernorError::LineageIndexRebuildRequired { .. }) if !publishing => {
+                let _publication_lock = self.lock_store()?;
+                look_up()
+            }
+            result => result,
+        }
     }
 
     /// Resolve the single unsuperseded V2 tip using the authenticated metadata
@@ -323,7 +334,18 @@ impl FileContextStore {
         &self,
         session_id: &str,
     ) -> Result<Option<String>, ContextGovernorError> {
-        let rows = self.indexed_lineage_rows(session_id, "lineage tip resolution")?;
+        Ok(self
+            .verified_tip(session_id)?
+            .map(|tip| tip.receipt_id().to_string()))
+    }
+
+    /// The id of the chat's tip according to the authenticated catalog alone.
+    fn catalog_tip(
+        &self,
+        session_id: &str,
+        publishing: bool,
+    ) -> Result<Option<String>, ContextGovernorError> {
+        let rows = self.indexed_lineage_rows(session_id, "lineage tip resolution", publishing)?;
         let session_rows = rows
             .into_iter()
             .filter(|row| row.receipt_schema == V2_SCHEMA)
@@ -340,12 +362,7 @@ impl FileContextStore {
         tips.sort();
         match tips.as_slice() {
             [] => Ok(None),
-            [tip] => {
-                // The catalog selects a candidate; the direct authoritative
-                // traversal remains the final recursive-integrity check.
-                self.collect_lineage(tip, true)?;
-                Ok(Some(tip.clone()))
-            }
+            [tip] => Ok(Some(tip.clone())),
             _ => Err(ContextGovernorError::AmbiguousLineageTip {
                 session_id: session_id.to_string(),
                 receipt_ids: tips,
@@ -353,11 +370,27 @@ impl FileContextStore {
         }
     }
 
+    /// The chat's tip, with its whole chain verified.
+    ///
+    /// The catalog selects a candidate; the direct authoritative traversal
+    /// remains the final recursive-integrity check. It reads every receipt of
+    /// the chat, so callers use the receipt returned here instead of loading
+    /// it again.
+    fn verified_tip(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<VersionedCompactResponse>, ContextGovernorError> {
+        let Some(tip) = self.catalog_tip(session_id, false)? else {
+            return Ok(None);
+        };
+        Ok(self.collect_lineage(&tip, true)?.into_iter().next())
+    }
+
     pub fn lineage_tip_projection(
         &self,
         session_id: &str,
     ) -> Result<LineageTipProjectionV1, ContextGovernorError> {
-        let Some(receipt_id) = self.resolve_lineage_tip(session_id)? else {
+        let Some(VersionedCompactResponse::V2(response)) = self.verified_tip(session_id)? else {
             return Ok(LineageTipProjectionV1 {
                 schema: "LineageTipProjectionV1".to_string(),
                 session_id: session_id.to_string(),
@@ -368,7 +401,6 @@ impl FileContextStore {
                 verified: true,
             });
         };
-        let response = self.load_v2(&receipt_id)?;
         Ok(LineageTipProjectionV1 {
             schema: "LineageTipProjectionV1".to_string(),
             session_id: response.receipt.session_id.clone(),
@@ -412,16 +444,9 @@ impl FileContextStore {
                 reason: "governed key descriptors are required".to_string(),
             }
         })?;
-        let parent_id = match explicit_parent_receipt_id {
-            Some(receipt_id) => Some(receipt_id.to_string()),
-            None => self.resolve_lineage_tip(&request.session_id)?,
-        };
-        let parent = match parent_id {
-            Some(receipt_id) => {
-                let response = self.load_versioned(&receipt_id)?;
-                Some(response)
-            }
-            None => None,
+        let parent = match explicit_parent_receipt_id {
+            Some(receipt_id) => Some(self.load_versioned(receipt_id)?),
+            None => self.verified_tip(&request.session_id)?,
         };
         compact_context_v2_with_parent(request, parent.as_ref(), Some(governed_authority), false)
     }
@@ -441,13 +466,9 @@ impl FileContextStore {
                 reason: "governed key descriptors are required".to_string(),
             }
         })?;
-        let parent_id = match explicit_parent_receipt_id {
-            Some(receipt_id) => Some(receipt_id.to_string()),
-            None => self.resolve_lineage_tip(&request.session_id)?,
-        };
-        let parent = match parent_id {
-            Some(receipt_id) => Some(self.load_versioned(&receipt_id)?),
-            None => None,
+        let parent = match explicit_parent_receipt_id {
+            Some(receipt_id) => Some(self.load_versioned(receipt_id)?),
+            None => self.verified_tip(&request.session_id)?,
         };
         compact_context_v2_with_parent(request, parent.as_ref(), Some(governed_authority), true)
     }
@@ -513,10 +534,11 @@ impl FileContextStore {
         &self,
         response: &CompactResponseV2,
     ) -> Result<(), ContextGovernorError> {
-        let active_tip = self.resolve_lineage_tip(&response.receipt.session_id)?;
+        let active_tip = self.verified_tip(&response.receipt.session_id)?;
+        let tip_id = active_tip.as_ref().map(|tip| tip.receipt_id().to_string());
         match &response.receipt.parent_receipt {
             None => {
-                if let Some(tip) = active_tip {
+                if let Some(tip) = tip_id {
                     return Err(lineage_error(
                         &response.receipt.receipt_id,
                         format!("cannot append a second root while tip {tip} exists"),
@@ -524,25 +546,28 @@ impl FileContextStore {
                 }
             }
             Some(parent_ref) => {
-                let parent = self
-                    .load_versioned(&parent_ref.receipt_id)
-                    .map_err(|error| {
-                        if matches!(error, ContextGovernorError::ReceiptNotFound(_)) {
-                            ContextGovernorError::LineageMissingAncestor {
-                                receipt_id: response.receipt.receipt_id.clone(),
-                                ancestor_id: parent_ref.receipt_id.clone(),
+                let parent = match active_tip {
+                    Some(tip) if tip.receipt_id() == parent_ref.receipt_id => tip,
+                    _ => self
+                        .load_versioned(&parent_ref.receipt_id)
+                        .map_err(|error| {
+                            if matches!(error, ContextGovernorError::ReceiptNotFound(_)) {
+                                ContextGovernorError::LineageMissingAncestor {
+                                    receipt_id: response.receipt.receipt_id.clone(),
+                                    ancestor_id: parent_ref.receipt_id.clone(),
+                                }
+                            } else {
+                                error
                             }
-                        } else {
-                            error
-                        }
-                    })?;
+                        })?,
+                };
                 if parent_reference(&parent)? != *parent_ref {
                     return Err(lineage_error(
                         &response.receipt.receipt_id,
                         "parent changed after child construction",
                     ));
                 }
-                if let Some(tip) = active_tip {
+                if let Some(tip) = tip_id {
                     if tip != parent_ref.receipt_id {
                         return Err(lineage_error(
                             &response.receipt.receipt_id,
@@ -574,11 +599,14 @@ impl FileContextStore {
         Ok(connection)
     }
 
+    /// The same check for the moment of publication, while the whole store
+    /// waits. The chain has just been verified under this chat's own lock, so
+    /// the catalog alone says whether another receipt took the place.
     fn validate_v2_append_position_fast(
         &self,
         response: &CompactResponseV2,
     ) -> Result<(), ContextGovernorError> {
-        let active_tip = self.resolve_lineage_tip(&response.receipt.session_id)?;
+        let active_tip = self.catalog_tip(&response.receipt.session_id, true)?;
         match &response.receipt.parent_receipt {
             None => {
                 if let Some(tip) = active_tip {
@@ -667,7 +695,11 @@ impl FileContextStore {
         // Ensure the existing receipt/search/lineage projection is healthy.
         // The index rebuild is the explicit degraded recovery path; ordinary
         // indexed lookups do not parse unrelated payloads after this boundary.
-        self.indexed_lineage_rows(&persisted.receipt.session_id, "V2 receipt preparation")?;
+        self.indexed_lineage_rows(
+            &persisted.receipt.session_id,
+            "V2 receipt preparation",
+            false,
+        )?;
         let path = self.path_for_receipt(&response.receipt.receipt_id)?;
         let pending_path = self.pending_path_for_receipt(&response.receipt.receipt_id)?;
         if path.exists() || pending_path.exists() {

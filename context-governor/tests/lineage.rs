@@ -1339,6 +1339,8 @@ fn checkpoint_candidate_survives_min_net_gate_for_host_llm() {
     let mut request = next_request(&root, 2);
     request.policy.checkpoint.strategy = CheckpointStrategy::IneffectiveOnly;
     request.policy.min_net_savings_tokens = Some(128);
+    // The request itself is over the target, so there is nothing to let go.
+    request.messages.last_mut().unwrap().content = "exact requirement ".repeat(60);
 
     let candidate = store.compact_next_v2(request, None).unwrap();
 
@@ -1542,7 +1544,11 @@ fn unrelated_lineages_activate_concurrently() {
         .map(|handle| handle.join().unwrap())
         .collect::<Vec<_>>();
 
-    assert!(outcomes.iter().all(Result::is_ok));
+    let failures = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().err())
+        .collect::<Vec<_>>();
+    assert!(failures.is_empty(), "{failures:?}");
     for session in sessions {
         assert!(store.resolve_lineage_tip(&session).unwrap().is_some());
     }

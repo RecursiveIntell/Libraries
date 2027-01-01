@@ -39,6 +39,24 @@
 
 ### Changed
 
+- Recent messages win over old ones. What is left of the budget goes to the
+  newest messages instead of the oldest, and `protect_last_n` is the most that
+  stays: the protected messages take at most half of the target, except for the
+  newest step, which the agent hasn't read yet.
+- V2 receipts are always planned to fit their target, in every budget mode,
+  because they can't be finalized over it. When a chat is over its target, kept
+  messages are let go, oldest first, and listed in the summary. The protected
+  beginning and the user's own rules go last.
+- There is only ever one summary. A new one takes over what the earlier ones
+  listed, instead of keeping each of them word for word.
+- Messages stay in the order of the chat. The latest request used to be moved
+  behind the work already done for it, which reads like a new request. Steps
+  that were summarized for the current request have a list of their own.
+- A kept tool step is always whole: its call and all of its results.
+- Item lines in the summary name who the text comes from, in place of the
+  internal item type and policy.
+- `compact-v2`, `prepare-v2` and `activate-v2` read each receipt of the chat
+  once instead of two or three times.
 - A summary that is over its character or token limit now drops its oldest
   summarized items and says how many, instead of cutting the text at the end,
   which removed the most recent ones.
@@ -56,6 +74,16 @@
 
 ### Fixed
 
+- A chat can always be shortened again. Messages that name files, errors or
+  rules were kept for ever, and so was every earlier summary, until they alone
+  were over the target and each further pass was refused.
+- The arguments of tool calls count towards every budget.
+- Decisions, acceptance gates and open questions in the summary never come from
+  tool output, and those of the assistant say so.
+- One line that reads like an instruction no longer empties the whole summary.
+  Only that line is withheld, and the receipt's warnings say how many were.
+- Shortening two chats at the same moment no longer fails with
+  `lineage_index_rebuild_required` for one of them.
 - Messages inside `protect_last_n` are never dropped as duplicates. Two
   assistant turns that only call tools have the same empty text, so all but the
   first used to disappear from the recent messages.

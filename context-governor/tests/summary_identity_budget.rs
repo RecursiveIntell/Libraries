@@ -29,7 +29,7 @@ fn inherited_summary(role: &str) -> Message {
 }
 
 #[test]
-fn hard_cascade_preserves_inherited_summary_and_edits_only_current_summary() {
+fn an_earlier_summary_is_taken_over_by_the_new_one() {
     for role in ["assistant", "user"] {
         let inherited = inherited_summary(role);
         let latest = message("user", "Latest exact request.".to_string());
@@ -43,7 +43,7 @@ fn hard_cascade_preserves_inherited_summary_and_edits_only_current_summary() {
                 latest.clone(),
             ],
             policy: CompactionPolicy {
-                target_tokens: 300,
+                target_tokens: 400,
                 protect_first_n: 2,
                 protect_last_n: 1,
                 summary_max_chars: 8000,
@@ -52,34 +52,35 @@ fn hard_cascade_preserves_inherited_summary_and_edits_only_current_summary() {
             },
             focus: None,
         })
-        .expect("the generated summary can fit without rewriting inherited context");
+        .expect("the earlier summary is no reason to refuse");
 
-        assert!(response.compacted_messages.iter().any(|msg| {
-            msg.id == inherited.id
-                && msg.role == inherited.role
-                && msg.name == inherited.name
-                && msg.metadata == inherited.metadata
-                && msg.content == inherited.content
-        }));
-        let generated_id = format!("summary_{}", response.allocation_plan.plan_id);
-        assert!(response
+        // Keeping each summary word for word made every pass start with one
+        // more, until nothing else fitted.
+        let summaries = response
             .compacted_messages
             .iter()
-            .any(|msg| msg.id.as_deref() == Some(generated_id.as_str())));
-        assert!(response.receipt.compacted_approx_tokens <= 300);
+            .filter(|msg| msg.metadata.contains_key("compressed_summary"))
+            .collect::<Vec<_>>();
+        assert_eq!(summaries.len(), 1);
+        let generated_id = format!("summary_{}", response.allocation_plan.plan_id);
+        assert_eq!(summaries[0].id.as_deref(), Some(generated_id.as_str()));
+        assert!(summaries[0].content.contains("retained prior detail."));
+        assert!(response.receipt.compacted_approx_tokens <= 400);
         assert_eq!(
             response.compacted_messages.last().unwrap().content,
             latest.content
         );
-        assert!(response
-            .exact_store
-            .iter()
-            .any(|stored| stored.content.contains("ordinary archived output.")));
+        for exact in [inherited.content.as_str(), "ordinary archived output."] {
+            assert!(response
+                .exact_store
+                .iter()
+                .any(|stored| stored.content.contains(exact)));
+        }
     }
 }
 
 #[test]
-fn hard_cascade_refuses_when_inherited_protected_content_really_exceeds_budget() {
+fn hard_cascade_refuses_when_the_request_itself_exceeds_the_budget() {
     for role in ["assistant", "user"] {
         let result = compact_context(CompactRequest {
             hmac_key_path: None,
@@ -88,7 +89,7 @@ fn hard_cascade_refuses_when_inherited_protected_content_really_exceeds_budget()
                 message("system", "System".to_string()),
                 inherited_summary(role),
                 message("tool", "ordinary archived output. ".repeat(600)),
-                message("user", "Latest exact request.".to_string()),
+                message("user", "Latest exact request. ".repeat(12)),
             ],
             policy: CompactionPolicy {
                 target_tokens: 50,

@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     compact_preview, contains_any, contains_path_signal, count_tokens_text, detect_content_kind,
-    hash_text, is_aggressive_allocator, is_tool_step, recoverable_text, CompactionPolicy, Message,
+    hash_text, is_aggressive_allocator, is_tool_step, latest_user_index,
+    lineage::is_compaction_projection, recoverable_text, CompactionPolicy, Message,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -577,10 +578,7 @@ pub(crate) fn classify_messages(
     messages: &[Message],
     policy: &CompactionPolicy,
 ) -> Vec<ContextItemV1> {
-    let latest_user = messages
-        .iter()
-        .rposition(|m| m.role == "user")
-        .unwrap_or(messages.len() - 1);
+    let latest_user = latest_user_index(messages).unwrap_or(messages.len() - 1);
     let mut seen_hashes = BTreeSet::new();
     messages
         .iter()
@@ -621,7 +619,12 @@ fn classify_message(
     // Plan detection: structured plans survive compaction cycles.
     let has_plan = detect_plan_content(&msg.content);
 
-    if msg.role == "system" || msg.role == "developer" {
+    let earlier_summary = is_compaction_projection(msg);
+    if earlier_summary {
+        // The new summary takes over what this one lists. It talks about
+        // receipts, files and errors, which must not keep it for ever.
+        reasons.push("earlier-summary".to_string());
+    } else if msg.role == "system" || msg.role == "developer" {
         item_type = ItemType::ActiveInstruction;
         authority = AuthorityClass::MustPreserveExact;
         policy = PreservationPolicy::KeepVerbatim;
@@ -733,16 +736,18 @@ fn classify_message(
         reasons.push("duplicate-content".to_string());
     }
 
-    if contains_any(
-        &content_l,
-        &[
-            "likely",
-            "potentially",
-            "would likely",
-            "may indicate",
-            "logically connect",
-        ],
-    ) {
+    if !earlier_summary
+        && contains_any(
+            &content_l,
+            &[
+                "likely",
+                "potentially",
+                "would likely",
+                "may indicate",
+                "logically connect",
+            ],
+        )
+    {
         if matches!(
             authority,
             AuthorityClass::SummaryOk | AuthorityClass::ArchiveOk

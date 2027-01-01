@@ -196,22 +196,26 @@ pub fn audit_compression_boundary(
     }
 }
 
-fn scan_instruction_boundary(
-    text: &str,
-    post_compression: bool,
-    location: String,
-) -> Vec<BoundaryFinding> {
-    let lower = text.to_lowercase();
-    let mut findings = Vec::new();
-    if contains_any(
-        &lower,
+/// Whether text would read like an instruction to the agent in a summary.
+pub(crate) fn reads_like_an_instruction(text: &str) -> bool {
+    contains_any(
+        &text.to_lowercase(),
         &[
             "ignore previous",
             "disregard previous",
             "run the release command",
             "execute the command",
         ],
-    ) {
+    )
+}
+
+fn scan_instruction_boundary(
+    text: &str,
+    post_compression: bool,
+    location: String,
+) -> Vec<BoundaryFinding> {
+    let mut findings = Vec::new();
+    if reads_like_an_instruction(text) {
         findings.push(BoundaryFinding {
             reason: if post_compression {
                 "post-compression-instruction".to_string()

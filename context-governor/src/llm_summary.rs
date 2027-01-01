@@ -185,7 +185,7 @@ fn render_user_prompt(
             .compacted_messages
             .iter()
             .rev()
-            .find(|m| m.role == "user")
+            .find(|m| m.role == "user" && !crate::lineage::is_compaction_projection(m))
             .map(|m| m.content.clone())
             .unwrap_or_default()
     });
