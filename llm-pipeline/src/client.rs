@@ -1,6 +1,10 @@
 use crate::{
-    constraints::GenerationConstraint, error::Result, parsing, streaming::StreamingDecoder,
-    types::StageOutput, PipelineError,
+    constraints::GenerationConstraint,
+    error::Result,
+    parsing,
+    streaming::{is_ollama_end, StreamWatch, StreamingDecoder},
+    types::StageOutput,
+    PipelineError,
 };
 use futures::StreamExt;
 use reqwest::Client;
@@ -296,24 +300,29 @@ where
     let mut stream = resp.bytes_stream();
     let mut decoder = StreamingDecoder::new();
     let mut accumulated = String::new();
+    let mut watch = StreamWatch::default();
+
+    let mut take_line = |json_val: Value| -> Result<()> {
+        watch.frame(&json_val, is_ollama_end(&json_val))?;
+        if let Some(response) = json_val.get("response").and_then(|v| v.as_str()) {
+            accumulated.push_str(response);
+            on_chunk(response);
+        }
+        Ok(())
+    };
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(PipelineError::Request)?;
         for json_val in decoder.decode(&chunk) {
-            if let Some(response) = json_val.get("response").and_then(|v| v.as_str()) {
-                accumulated.push_str(response);
-                on_chunk(response);
-            }
+            take_line(json_val)?;
         }
     }
 
     // Flush remaining buffer
     if let Some(json_val) = decoder.flush() {
-        if let Some(response) = json_val.get("response").and_then(|v| v.as_str()) {
-            accumulated.push_str(response);
-            on_chunk(response);
-        }
+        take_line(json_val)?;
     }
+    watch.finish()?;
 
     let (thinking, cleaned) = parsing::extract_thinking(&accumulated);
     let output: T = parsing::parse_as(&cleaned)?;

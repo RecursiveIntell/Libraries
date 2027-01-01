@@ -4,7 +4,8 @@ use llm_pipeline::{
     backend::{BackoffConfig, MockBackend},
     events::{Event, FnEventHandler},
     payload::Payload,
-    ExecCtx, LlmCall, PipelineError, PipelineLimits, RetryConfig,
+    ExecCtx, LlmCall, LlmConfig, Pipeline, PipelineError, PipelineInput, PipelineLimits,
+    RetryConfig, Stage, ToolLoopRequest, ToolLoopRunner,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -37,27 +38,38 @@ impl Answer {
         }
     }
 
+    fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
     fn after(mut self, delay: Duration) -> Self {
         self.delay = delay;
         self
     }
 
+    /// Sends each chunk in a packet of its own, with the headers in the first
+    /// and the end of the response in the last.
     fn send(&self, mut client: &TcpStream) -> std::io::Result<()> {
         client.set_nodelay(true)?;
         std::thread::sleep(self.delay);
-        write!(
-            client,
+        let mut packet = format!(
             "HTTP/1.1 {} X\r\nretry-after: 7\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
             self.status
-        )?;
-        for chunk in &self.chunks {
-            write!(client, "{:x}\r\n", chunk.len())?;
-            client.write_all(chunk)?;
-            client.write_all(b"\r\n")?;
-            client.flush()?;
-            std::thread::sleep(Duration::from_millis(20));
+        )
+        .into_bytes();
+        let chunks: Vec<_> = self.chunks.iter().filter(|c| !c.is_empty()).collect();
+        for (number, chunk) in chunks.iter().enumerate() {
+            if number > 0 {
+                client.write_all(&std::mem::take(&mut packet))?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            write!(packet, "{:x}\r\n", chunk.len())?;
+            packet.extend_from_slice(chunk);
+            packet.extend_from_slice(b"\r\n");
         }
-        client.write_all(b"0\r\n\r\n")
+        packet.extend_from_slice(b"0\r\n\r\n");
+        client.write_all(&packet)
     }
 }
 
@@ -116,6 +128,18 @@ fn read_body(client: &TcpStream) -> Value {
 /// A complete Ollama answer that cost `tokens` tokens.
 fn ollama(text: &str, tokens: u32) -> Answer {
     Answer::json(json!({"response": text, "done": true, "eval_count": tokens}))
+}
+
+/// JSON lines as Ollama streams them.
+fn lines(frames: &[Value]) -> String {
+    frames.iter().map(|frame| format!("{frame}\n")).collect()
+}
+
+/// JSON frames as OpenAI and Anthropic stream them.
+#[cfg(any(feature = "openai", feature = "anthropic"))]
+fn events(frames: &[Value]) -> String {
+    let event = |frame| format!("data: {frame}\n\n");
+    frames.iter().map(event).collect()
 }
 
 fn call() -> LlmCall {
@@ -302,4 +326,239 @@ async fn a_provider_that_is_restarting_is_tried_again() {
         assert!(matches!(answer, Err(PipelineError::Request(_))));
         assert_eq!(retries.load(Ordering::SeqCst), 2);
     }
+}
+
+// -- Answers that fail on the way --
+
+#[cfg(feature = "anthropic")]
+#[tokio::test]
+async fn an_anthropic_error_status_is_an_error() {
+    let busy =
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
+    for streaming in [false, true] {
+        let provider = Provider::start([
+            Answer::json(busy.clone()).with_status(429),
+            Answer::json(busy.clone()).with_status(529),
+        ]);
+        let builder = || ExecCtx::builder(&provider.url).anthropic_with_key("test-key");
+        let call = call().with_streaming(streaming);
+        match call.invoke(&builder().build(), json!("hi")).await {
+            Err(PipelineError::HttpError {
+                status: 429,
+                body,
+                retry_after,
+            }) => {
+                assert!(body.contains("Overloaded"));
+                assert_eq!(retry_after, Some(Duration::from_secs(7)));
+            }
+            other => panic!("not a rate limit: {other:?}"),
+        }
+
+        let backoff = BackoffConfig {
+            max_retries: 2,
+            initial_delay: Duration::from_millis(1),
+            respect_retry_after: false,
+            ..BackoffConfig::standard()
+        };
+        let ctx = builder().backoff(backoff).build();
+        assert!(call.invoke(&ctx, json!("hi")).await.is_err());
+        assert_eq!(provider.requests().len(), 1 + 3, "529 is worth a retry");
+    }
+}
+
+/// Streams `start`, then an error frame or nothing, and expects an error.
+async fn a_broken_stream_is_an_error(
+    start: String,
+    error: String,
+    build: impl Fn(&str) -> ExecCtx,
+    call: LlmCall,
+) {
+    for (rest, expected) in [
+        (error, "out of memory"),
+        (String::new(), "ended before the answer was complete"),
+    ] {
+        let provider = Provider::start([Answer::stream([start.clone(), rest])]);
+        let answer = call
+            .clone()
+            .with_streaming(true)
+            .invoke(&build(&provider.url), json!("hi"))
+            .await;
+        let error = answer.map(|answer| answer.raw_response).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_broken_ollama_stream_is_an_error() {
+    let build = |url: &str| ExecCtx::builder(url).build();
+    let error = lines(&[json!({"error": "out of memory"})]);
+    let generate = lines(&[json!({"response": "The ans", "done": false})]);
+    a_broken_stream_is_an_error(generate.clone(), error.clone(), build, call()).await;
+    let chat = lines(&[json!({"message": {"content": "The ans"}, "done": false})]);
+    let chat_call = call().with_system("Be brief.");
+    a_broken_stream_is_an_error(chat.clone(), error.clone(), build, chat_call).await;
+
+    for rest in [error, String::new()] {
+        let provider = Provider::start([Answer::stream([chat.clone(), rest.clone()])]);
+        let mut request = ToolLoopRequest::new("m", "hi");
+        request.stream = true;
+        let answer = ToolLoopRunner::from_registry(llm_tool_runtime::ToolRegistry::new())
+            .run_ollama(&build(&provider.url), request)
+            .await;
+        assert!(answer.is_err(), "{:?}", answer.map(|a| a.final_text));
+
+        let provider = Provider::start([Answer::stream([generate.clone(), rest])]);
+        #[allow(deprecated)]
+        let answer = llm_pipeline::client::call_llm_streaming::<Value, _>(
+            &reqwest::Client::new(),
+            &provider.url,
+            "m",
+            "hi",
+            &LlmConfig::default(),
+            |_| {},
+        )
+        .await;
+        assert!(answer.is_err(), "{:?}", answer.map(|a| a.raw_response));
+    }
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn a_broken_openai_stream_is_an_error() {
+    let build = |url: &str| ExecCtx::builder(url).openai().build();
+    // Some servers send `"error": null` with every frame.
+    let start = events(&[
+        json!({"choices": [{"delta": {"content": "The ans"}, "finish_reason": null}], "error": null}),
+    ]);
+    let error = events(&[json!({"error": {"message": "out of memory", "code": 500}})]);
+    a_broken_stream_is_an_error(start, error, build, call()).await;
+}
+
+#[cfg(feature = "anthropic")]
+#[tokio::test]
+async fn a_broken_anthropic_stream_is_an_error() {
+    let build = |url: &str| ExecCtx::builder(url).anthropic_with_key("k").build();
+    let start = events(&[
+        json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "The ans"}}),
+    ]);
+    let error = events(&[
+        json!({"type": "error", "error": {"type": "api_error", "message": "out of memory"}}),
+    ]);
+    a_broken_stream_is_an_error(start, error, build, call()).await;
+}
+
+// -- Streamed answers arrive whole --
+
+/// Cuts the stream in the middle of its first non-ASCII character.
+fn split_in_a_character(stream: String) -> Answer {
+    let bytes = stream.into_bytes();
+    let cut = bytes.iter().position(|byte| !byte.is_ascii()).unwrap() + 1;
+    Answer::stream([bytes[..cut].to_vec(), bytes[cut..].to_vec()])
+}
+
+#[tokio::test]
+async fn a_character_split_between_two_chunks_survives() {
+    let provider = Provider::start([split_in_a_character(lines(&[
+        json!({"response": "El niño", "done": false}),
+        json!({"response": "", "done": true}),
+    ]))]);
+    let ctx = ExecCtx::builder(&provider.url).build();
+    let call = call().with_streaming(true);
+    let answer = call.invoke(&ctx, json!("hi")).await.unwrap();
+    assert_eq!(answer.raw_response, "El niño");
+
+    #[cfg(feature = "openai")]
+    {
+        let provider = Provider::start([split_in_a_character(events(&[
+            json!({"choices": [{"delta": {"content": "日本語"}, "finish_reason": "stop"}]}),
+        ]))]);
+        let ctx = ExecCtx::builder(&provider.url).openai().build();
+        let answer = call.invoke(&ctx, json!("hi")).await.unwrap();
+        assert_eq!(answer.raw_response, "日本語");
+    }
+}
+
+#[tokio::test]
+async fn a_streaming_pipeline_delivers_every_token() {
+    let words: Vec<String> = (0..20).map(|n| format!("w{n} ")).collect();
+    let mut frames: Vec<Value> = words
+        .iter()
+        .map(|word| json!({"response": word, "done": false}))
+        .collect();
+    frames.push(json!({"response": "", "done": true}));
+    // The whole answer in one piece, the end included.
+    let provider = Provider::start([Answer::stream([lines(&frames)])]);
+
+    let pipeline = Pipeline::<Value>::builder()
+        .add_stage(Stage::new("stage", "{input}"))
+        .build()
+        .unwrap();
+    for _ in 0..10 {
+        let mut tokens = String::new();
+        let client = reqwest::Client::new();
+        let result = pipeline
+            .execute_streaming(
+                &client,
+                &provider.url,
+                PipelineInput::new("hi"),
+                |_| {},
+                |_, token| tokens.push_str(token),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tokens, words.concat());
+        assert_eq!(result.stage_results[0].raw_response, tokens);
+    }
+}
+
+// -- Streamed answers are charged too --
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn a_streamed_openai_answer_is_charged_to_the_budget() {
+    let answer = Answer::stream([
+        events(&[
+            json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "usage": null}),
+            json!({"choices": [], "usage": {"prompt_tokens": 8, "completion_tokens": 2}}),
+        ]),
+        "data: [DONE]\n\n".to_string(),
+    ]);
+    let strict = Answer::json(json!({"detail": "extra field not permitted: stream_options"}));
+    for answers in [vec![answer.clone()], vec![strict.with_status(422), answer]] {
+        let requests = answers.len();
+        let provider = Provider::start(answers);
+        let ctx = ExecCtx::builder(&provider.url)
+            .openai()
+            .with_token_budget(100)
+            .build();
+        let call = call().with_streaming(true);
+        let output = call.invoke(&ctx, json!("hi")).await.unwrap();
+        assert_eq!(output.raw_response, "ok");
+        assert_eq!(ctx.token_budget.unwrap().load(Ordering::SeqCst), 90);
+
+        let seen = provider.requests();
+        assert_eq!(seen.len(), requests);
+        assert_eq!(seen[0]["stream_options"]["include_usage"], true);
+        if requests == 2 {
+            assert!(seen[1].get("stream_options").is_none());
+        }
+    }
+}
+
+#[cfg(feature = "anthropic")]
+#[tokio::test]
+async fn a_streamed_anthropic_answer_is_charged_to_the_budget() {
+    let provider = Provider::start([Answer::stream([events(&[
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 8, "output_tokens": 1}}}),
+        json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ok"}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+        json!({"type": "message_stop"}),
+    ])])]);
+    let ctx = ExecCtx::builder(&provider.url)
+        .anthropic_with_key("k")
+        .with_token_budget(100)
+        .build();
+    let call = call().with_streaming(true);
+    call.invoke(&ctx, json!("hi")).await.unwrap();
+    assert_eq!(ctx.token_budget.unwrap().load(Ordering::SeqCst), 90);
 }

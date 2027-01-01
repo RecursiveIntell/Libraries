@@ -44,7 +44,8 @@ pub struct BackoffConfig {
     /// Jitter strategy. Default: Full.
     pub jitter: JitterStrategy,
 
-    /// HTTP status codes that trigger retry. Default: `[429, 500, 502, 503, 504]`.
+    /// HTTP status codes that trigger retry. Default: `[429, 500, 502, 503, 504, 529]`
+    /// (529 is Anthropic's "overloaded").
     pub retryable_statuses: Vec<u16>,
 
     /// Whether to respect `Retry-After` headers from the provider.
@@ -97,7 +98,7 @@ impl BackoffConfig {
             multiplier: 2.0,
             max_delay: Duration::from_secs(60),
             jitter: JitterStrategy::Full,
-            retryable_statuses: vec![429, 500, 502, 503, 504],
+            retryable_statuses: vec![429, 500, 502, 503, 504, 529],
             respect_retry_after: true,
         }
     }
@@ -111,7 +112,7 @@ impl BackoffConfig {
             multiplier: 2.0,
             max_delay: Duration::from_secs(120),
             jitter: JitterStrategy::Full,
-            retryable_statuses: vec![429, 500, 502, 503, 504],
+            retryable_statuses: vec![429, 500, 502, 503, 504, 529],
             respect_retry_after: true,
         }
     }
@@ -125,7 +126,7 @@ impl BackoffConfig {
             multiplier: 1.5,
             max_delay: Duration::from_secs(10),
             jitter: JitterStrategy::Full,
-            retryable_statuses: vec![429, 500, 502, 503, 504],
+            retryable_statuses: vec![429, 500, 502, 503, 504, 529],
             respect_retry_after: true,
         }
     }

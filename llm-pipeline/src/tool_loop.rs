@@ -1,5 +1,8 @@
 use crate::{
-    client::LlmConfig, exec_ctx::ExecCtx, streaming::StreamingDecoder, PipelineError, Result,
+    client::LlmConfig,
+    exec_ctx::ExecCtx,
+    streaming::{is_ollama_end, StreamWatch, StreamingDecoder},
+    PipelineError, Result,
 };
 use futures::StreamExt;
 use llm_tool_runtime::{
@@ -764,6 +767,7 @@ where
     let mut content = String::new();
     let mut thinking = String::new();
     let mut tool_calls = Vec::new();
+    let mut watch = StreamWatch::default();
 
     loop {
         ctx.check_cancelled()?;
@@ -772,13 +776,16 @@ where
         };
         let chunk = chunk?;
         for value in decoder.decode(&chunk) {
+            watch.frame(&value, is_ollama_end(&value))?;
             accumulate_ollama_stream_message(&value, &mut content, &mut thinking, &mut tool_calls);
         }
     }
     ctx.check_cancelled()?;
     if let Some(value) = decoder.flush() {
+        watch.frame(&value, is_ollama_end(&value))?;
         accumulate_ollama_stream_message(&value, &mut content, &mut thinking, &mut tool_calls);
     }
+    watch.finish()?;
 
     Ok(json!({
         "message": {

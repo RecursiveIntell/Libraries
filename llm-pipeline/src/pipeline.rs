@@ -335,19 +335,23 @@ where
             let invoke = payload.invoke(&stage_ctx, current_input);
             tokio::pin!(invoke);
 
-            let output = loop {
+            let result = loop {
                 tokio::select! {
+                    biased;
                     Some(chunk) = rx.recv() => {
                         on_token(stage_idx, &chunk);
                     }
-                    result = &mut invoke => {
-                        break result.map_err(|e| PipelineError::StageFailed {
-                            stage: payload.name().to_string(),
-                            message: e.to_string(),
-                        })?;
-                    }
+                    result = &mut invoke => break result,
                 }
             };
+            // What arrived together with the end of the answer.
+            while let Ok(chunk) = rx.try_recv() {
+                on_token(stage_idx, &chunk);
+            }
+            let output = result.map_err(|e| PipelineError::StageFailed {
+                stage: payload.name().to_string(),
+                message: e.to_string(),
+            })?;
 
             let parsed: T = output.parse_as().map_err(|e| PipelineError::StageFailed {
                 stage: payload.name().to_string(),

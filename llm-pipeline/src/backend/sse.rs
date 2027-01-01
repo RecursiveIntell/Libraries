@@ -3,6 +3,7 @@
 //! Handles the `data: ` prefix, `[DONE]` termination, line buffering across
 //! TCP chunk boundaries, and empty keep-alive lines.
 
+use crate::streaming::LineBuffer;
 use serde_json::Value;
 
 /// SSE stream decoder for OpenAI-compatible APIs.
@@ -22,7 +23,8 @@ use serde_json::Value;
 /// ```
 #[derive(Debug)]
 pub struct SseDecoder {
-    buffer: String,
+    buffer: LineBuffer,
+    done: bool,
 }
 
 /// Result of decoding one SSE chunk: parsed JSON payloads plus any malformed data frames.
@@ -38,7 +40,8 @@ impl SseDecoder {
     /// Create a new empty SSE decoder.
     pub fn new() -> Self {
         Self {
-            buffer: String::new(),
+            buffer: LineBuffer::default(),
+            done: false,
         }
     }
 
@@ -52,22 +55,33 @@ impl SseDecoder {
 
     /// Feed raw bytes and return both parsed payloads and malformed `data:` frames.
     pub fn decode_with_diagnostics(&mut self, chunk: &[u8]) -> SseDecodeBatch {
-        let text = String::from_utf8_lossy(chunk);
-        self.buffer.push_str(&text);
+        self.buffer.push(chunk);
 
         let mut batch = SseDecodeBatch::default();
-        while let Some(pos) = self.buffer.find('\n') {
-            let line: String = self.buffer.drain(..=pos).collect();
-            if let Some((is_data, data)) = parse_sse_line(&line) {
-                if is_data {
-                    match serde_json::from_str::<Value>(data) {
-                        Ok(value) => batch.values.push(value),
-                        Err(_) => batch.malformed.push(data.chars().take(256).collect()),
-                    }
-                }
-            }
+        while let Some(line) = self.buffer.next_line() {
+            self.decode_line(&line, &mut batch);
         }
         batch
+    }
+
+    /// Whether the `[DONE]` terminator has arrived.
+    #[cfg(feature = "openai")]
+    pub(crate) fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn decode_line(&mut self, line: &str, batch: &mut SseDecodeBatch) {
+        let Some(data) = parse_sse_line(line) else {
+            return;
+        };
+        if data == "[DONE]" {
+            self.done = true;
+            return;
+        }
+        match serde_json::from_str::<Value>(data) {
+            Ok(value) => batch.values.push(value),
+            Err(_) => batch.malformed.push(data.chars().take(256).collect()),
+        }
     }
 
     /// Flush remaining buffered content into parsed payloads.
@@ -77,38 +91,23 @@ impl SseDecoder {
 
     /// Flush remaining buffered content, reporting malformed data frames.
     pub fn flush_with_diagnostics(&mut self) -> SseDecodeBatch {
-        let remaining = self.buffer.trim().to_string();
-        self.buffer.clear();
+        let remaining = self.buffer.take_rest();
         let mut batch = SseDecodeBatch::default();
         for line in remaining.lines() {
-            if let Some((is_data, data)) = parse_sse_line(line) {
-                if is_data {
-                    match serde_json::from_str::<Value>(data) {
-                        Ok(value) => batch.values.push(value),
-                        Err(_) => batch.malformed.push(data.chars().take(256).collect()),
-                    }
-                }
-            }
+            self.decode_line(line, &mut batch);
         }
         batch
     }
 }
 
-/// Parse one SSE line into `(is_data, payload)`. Returns `None` for comments, event lines,
-/// empty keep-alives and the `[DONE]` terminator.
-fn parse_sse_line(line: &str) -> Option<(bool, &str)> {
+/// The payload of one SSE `data:` line. Returns `None` for comments, event lines
+/// and empty keep-alives.
+fn parse_sse_line(line: &str) -> Option<&str> {
     let line = line.trim();
     if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
         return None;
     }
-    let data = line
-        .strip_prefix("data: ")
-        .or_else(|| line.strip_prefix("data:"))?;
-    let data = data.trim();
-    if data == "[DONE]" {
-        return None;
-    }
-    Some((true, data))
+    line.strip_prefix("data:").map(str::trim)
 }
 
 impl Default for SseDecoder {
