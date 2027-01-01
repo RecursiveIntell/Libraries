@@ -125,11 +125,7 @@ impl TracingActivityLayer {
 
     /// Check if an event's crate name matches our capture prefixes.
     fn should_capture(&self, crate_name: &str) -> bool {
-        self.crate_prefixes.is_empty()
-            || self
-                .crate_prefixes
-                .iter()
-                .any(|p| crate_name.starts_with(p))
+        crate::target_matches(crate_name, &self.crate_prefixes)
     }
 
     /// Map a tracing field to an event type string.
@@ -254,8 +250,9 @@ where
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         // Check minimum level
         if let Some(ref min_level) = self.min_level {
-            let event_level = event.metadata().level();
-            if event_level < min_level {
+            // `tracing` orders levels by how much they let through: ERROR is the
+            // smallest and TRACE the greatest.
+            if event.metadata().level() > min_level {
                 return;
             }
         }
@@ -369,6 +366,28 @@ mod tests {
             .iter()
             .any(|e| e.summary.contains("llama3.2:3b") && e.crate_name == "llm-pipeline");
         assert!(found, "captured event should contain model summary");
+    }
+
+    #[test]
+    fn test_layer_keeps_warnings_and_errors_and_skips_debug() {
+        let store = ActivityStore::open(":memory:").unwrap();
+        let layer = TracingActivityLayer::new(&store);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // Rust's own targets have underscores, the configured crate names hyphens.
+        tracing::error!(target: "llm_pipeline::backend", "error");
+        tracing::warn!(target: "agent-graph", "warning");
+        tracing::info!(target: "agent_graph", "info");
+        tracing::debug!(target: "agent-graph", "debug");
+
+        let mut summaries: Vec<String> = store
+            .get_recent(10)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.summary)
+            .collect();
+        summaries.sort();
+        assert_eq!(summaries, ["error", "info", "warning"]);
     }
 
     #[test]

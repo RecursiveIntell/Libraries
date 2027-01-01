@@ -61,6 +61,46 @@ pub use transport::{
     ObservationEmitter, TransportStats,
 };
 
+/// Whether a log target belongs to one of `prefixes`, or `prefixes` is empty.
+///
+/// A crate named `llm-pipeline` logs as `llm_pipeline::…`, so hyphens and
+/// underscores count as the same.
+pub(crate) fn target_matches(target: &str, prefixes: &[String]) -> bool {
+    let target = target.replace('-', "_");
+    prefixes.is_empty()
+        || prefixes
+            .iter()
+            .any(|prefix| target.starts_with(&prefix.replace('-', "_")))
+}
+
+/// Fill `buffer`, however long the other side takes to send. The stream's read
+/// timeout only makes sure that `stop` is noticed.
+#[cfg(unix)]
+pub(crate) fn read_fully(
+    stream: &mut std::os::unix::net::UnixStream,
+    mut buffer: &mut [u8],
+    stop: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Read};
+
+    while !buffer.is_empty() {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ErrorKind::ConnectionAborted.into());
+        }
+        match stream.read(buffer) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(count) => buffer = &mut buffer[count..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Shorten `s` to at most `max` characters, ending in `mark` where it was cut.
 ///
 /// This counts characters, because it runs inside the host program's logging

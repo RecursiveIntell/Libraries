@@ -364,9 +364,15 @@ impl ActivityStore {
             let trace_ctx_json: String = row.get(6)?;
             let tags_json: String = row.get(9)?;
 
-            let timestamp = DateTime::parse_from_str(&timestamp_str, "%Y-%m-%dT%H:%M:%S%.fZ")
+            let timestamp = DateTime::parse_from_rfc3339(&timestamp_str)
                 .map(|timestamp| timestamp.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
 
             let mut trace_ctx: Option<stack_ids::TraceCtx> = None;
             if !trace_ctx_json.is_empty() {
@@ -663,6 +669,29 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].producer_id, "producer-a");
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn an_activity_event_keeps_its_own_time() {
+        let store = ActivityStore::open(":memory:").unwrap();
+        let mut event = MonitoredEvent::new("agent-graph", "graph_run_start", "run r1");
+        for time in ["2026-03-01T12:00:00Z", "2026-03-01T12:00:00.123456789Z"] {
+            event.timestamp = time.parse().unwrap();
+            store.record(&event).unwrap();
+            assert_eq!(store.get_recent(10).unwrap().len(), 1);
+            assert_eq!(store.get_recent(1).unwrap()[0].timestamp, event.timestamp);
+            store.clear().unwrap();
+        }
+
+        store.record(&event).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE activity SET timestamp = 'yesterday'", [])
+            .unwrap();
+        assert!(store.get_recent(1).is_err(), "never the current time");
     }
 
     #[test]
