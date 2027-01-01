@@ -27,8 +27,66 @@ pub(super) enum ChatProviderConfig {
     OpenAi {
         base_url: String,
         model: String,
+        /// A key that an earlier version saved. It keeps working, but a new key never goes here.
+        #[serde(default)]
         api_key: String,
+        /// The key typed in this session. It is not written to the settings file.
+        #[serde(skip)]
+        session_key: String,
     },
+}
+
+/// The environment variable that holds the key for the configured provider.
+pub(super) const API_KEY_VARIABLE: &str = "FORGE_PILOT_API_KEY";
+
+impl ChatProviderConfig {
+    /// Settings for an OpenAI-style provider. An empty `typed_key` keeps the keys of `previous`, and
+    /// a new one replaces them for this session.
+    pub(super) fn open_ai(
+        previous: Option<&Self>,
+        base_url: String,
+        model: String,
+        typed_key: String,
+    ) -> Self {
+        let (api_key, session_key) = match previous {
+            _ if !typed_key.is_empty() => (String::new(), typed_key),
+            Some(Self::OpenAi {
+                api_key,
+                session_key,
+                ..
+            }) => (api_key.clone(), session_key.clone()),
+            _ => (String::new(), String::new()),
+        };
+        Self::OpenAi {
+            base_url,
+            model,
+            api_key,
+            session_key,
+        }
+    }
+}
+
+/// The key to use: one typed in this session, then the environment, then one saved earlier.
+pub(super) fn pick_api_key<'a>(typed: &'a str, environment: &'a str, saved: &'a str) -> &'a str {
+    [typed, environment, saved]
+        .into_iter()
+        .map(str::trim)
+        .find(|key| !key.is_empty())
+        .unwrap_or_default()
+}
+
+/// Enough of a key to recognize it: its last four characters, or none of a short one.
+pub(super) fn masked_key(key: &str) -> String {
+    let length = key.chars().count();
+    if length < 12 {
+        return "set".into();
+    }
+    let end: String = key.chars().skip(length - 4).collect();
+    format!("ends in {end}")
+}
+
+fn key_from_environment() -> String {
+    std::env::var(API_KEY_VARIABLE).unwrap_or_default()
 }
 
 pub(super) async fn configure_provider(state: &mut AppState) -> Result<(), String> {
@@ -49,13 +107,30 @@ pub(super) async fn configure_provider(state: &mut AppState) -> Result<(), Strin
         "2" => {
             let base_url = prompt_default("OpenAI base URL", state.openai_base_url())?;
             let model = prompt_default("OpenAI model", state.openai_model())?;
-            let api_key =
-                prompt_default("OpenAI API key", state.openai_api_key().unwrap_or_default())?;
-            state.provider = Some(ChatProviderConfig::OpenAi {
+            let environment = key_from_environment();
+            let current = state.openai_api_key(&environment);
+            let typed_key = if current.is_empty() {
+                prompt("OpenAI API key")?
+            } else {
+                prompt(&format!(
+                    "OpenAI API key [{}, Enter keeps it]",
+                    masked_key(&current)
+                ))?
+            };
+            let typed_key = typed_key.trim().to_string();
+            if !typed_key.is_empty() {
+                println!(
+                    "The key is kept for this session only. Set {API_KEY_VARIABLE} to have it every time."
+                );
+            } else if current.is_empty() {
+                println!("No key yet. Set {API_KEY_VARIABLE} or type one here.");
+            }
+            state.provider = Some(ChatProviderConfig::open_ai(
+                state.provider.as_ref(),
                 base_url,
                 model,
-                api_key,
-            });
+                typed_key,
+            ));
             println!("OpenAI is configured.");
         }
         "3" => {
@@ -139,7 +214,12 @@ pub(super) async fn chat_with_provider(
             base_url,
             model,
             api_key,
-        } => chat_with_openai(base_url, model, api_key, history).await,
+            session_key,
+        } => {
+            let environment = key_from_environment();
+            let key = pick_api_key(session_key, &environment, api_key);
+            chat_with_openai(base_url, model, key, history).await
+        }
     }
 }
 
@@ -206,7 +286,9 @@ async fn chat_with_openai(
     history: &[ChatMessage],
 ) -> Result<String, String> {
     if api_key.trim().is_empty() {
-        return Err("OpenAI API key is not configured.".into());
+        return Err(format!(
+            "OpenAI API key is not configured. Set {API_KEY_VARIABLE} or use provider setup."
+        ));
     }
 
     // LIB-HIGH-002: add HTTP timeouts to prevent indefinite hangs

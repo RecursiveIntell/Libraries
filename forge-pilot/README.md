@@ -27,6 +27,9 @@ records bounded loop execution without taking ownership of truth.
 cargo run -p forge-pilot --
 ```
 
+The terminal app's chat can use an OpenAI-style provider. Put its key in
+`FORGE_PILOT_API_KEY`; a key typed in the setup lasts for that session only.
+
 ## Ecosystem
 
 **Depends on:**
