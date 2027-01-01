@@ -121,10 +121,37 @@ pub trait Rotation: Send + Sync {
 
 /// Deterministic Hadamard/SRHT-style rotation for power-of-two dimensions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "FastHadamardWire")]
 pub struct FastHadamardRotation {
     dim: usize,
     seed: u64,
     signs: Vec<f32>,
+}
+
+/// The stored form of [`FastHadamardRotation`], not yet checked.
+#[derive(Deserialize)]
+struct FastHadamardWire {
+    dim: usize,
+    seed: u64,
+    signs: Vec<f32>,
+}
+
+impl TryFrom<FastHadamardWire> for FastHadamardRotation {
+    type Error = TurboQuantError;
+
+    /// The seed decides the signs, so stored signs that differ mean a damaged or altered file.
+    /// The length is compared first, so that a stored dimension can't ask for more memory than
+    /// the file itself takes.
+    fn try_from(wire: FastHadamardWire) -> Result<Self> {
+        check_dim(wire.signs.len(), wire.dim)?;
+        let rotation = Self::new(wire.dim, wire.seed)?;
+        if rotation.signs != wire.signs {
+            return Err(TurboQuantError::RotationFailed {
+                reason: "stored signs do not belong to the stored seed".into(),
+            });
+        }
+        Ok(rotation)
+    }
 }
 
 impl FastHadamardRotation {
@@ -160,15 +187,14 @@ impl Rotation for FastHadamardRotation {
         for ((out, value), sign) in output.iter_mut().zip(input.iter()).zip(self.signs.iter()) {
             *out = value * sign;
         }
-        fwht_normalized(output);
-        Ok(())
+        fwht_normalized(output)
     }
 
     fn apply_inverse(&self, input: &[f32], output: &mut [f32]) -> Result<()> {
         check_dim(input.len(), self.dim)?;
         check_dim(output.len(), self.dim)?;
         output.copy_from_slice(input);
-        fwht_normalized(output);
+        fwht_normalized(output)?;
         for (out, sign) in output.iter_mut().zip(self.signs.iter()) {
             *out *= sign;
         }
@@ -183,12 +209,46 @@ impl Rotation for FastHadamardRotation {
 /// reconstructed without storing the matrix itself — only the seed and dimension
 /// need to be persisted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "StoredRotationWire")]
 pub struct StoredRotation {
     dim: usize,
     seed: u64,
     /// Row-major flat storage of the d×d orthogonal matrix.
     #[serde(with = "matrix_serde")]
     matrix: DMatrix<f32>,
+}
+
+/// The stored form of [`StoredRotation`], not yet checked.
+#[derive(Deserialize)]
+struct StoredRotationWire {
+    dim: usize,
+    seed: u64,
+    #[serde(with = "matrix_serde")]
+    matrix: DMatrix<f32>,
+}
+
+impl TryFrom<StoredRotationWire> for StoredRotation {
+    type Error = TurboQuantError;
+
+    /// The stored matrix is kept rather than built again from the seed. Its last digits depend on
+    /// the QR code that made it, and the codes stored next to it were made with this one.
+    fn try_from(wire: StoredRotationWire) -> Result<Self> {
+        if wire.dim == 0 {
+            return Err(TurboQuantError::ZeroDimension);
+        }
+        check_dim(wire.matrix.nrows(), wire.dim)?;
+        check_dim(wire.matrix.ncols(), wire.dim)?;
+        if wire.matrix.iter().any(|value| !value.is_finite()) {
+            return Err(TurboQuantError::RotationFailed {
+                reason: "stored matrix holds a non-finite value".into(),
+            });
+        }
+        Ok(Self {
+            dim: wire.dim,
+            seed: wire.seed,
+            matrix: wire.matrix,
+        })
+    }
 }
 
 impl StoredRotation {
@@ -303,14 +363,25 @@ extern "C" {
     fn tq_fwht_normalized(values: *mut f32, n: usize);
 }
 
-fn fwht_normalized(values: &mut [f32]) {
-    // SAFETY: values is a valid mutable slice; the C function operates in-place.
+fn fwht_normalized(values: &mut [f32]) -> Result<()> {
+    // The kernel works on pairs of blocks, so any other length would take it past the end.
+    if !values.len().is_power_of_two() {
+        return Err(TurboQuantError::RotationFailed {
+            reason: format!(
+                "Hadamard transform requires a power-of-two length, got {}",
+                values.len()
+            ),
+        });
+    }
+    // SAFETY: values is a valid mutable slice whose length is a power of two; the C function
+    // operates in-place and stays inside that length.
     unsafe { tq_fwht_normalized(values.as_mut_ptr(), values.len()) }
+    Ok(())
 }
 
 mod matrix_serde {
     use nalgebra::DMatrix;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize, Deserialize)]
     struct MatrixProxy {
@@ -335,6 +406,14 @@ mod matrix_serde {
         d: D,
     ) -> std::result::Result<DMatrix<f32>, D::Error> {
         let p = MatrixProxy::deserialize(d)?;
+        if p.rows.checked_mul(p.cols) != Some(p.data.len()) {
+            return Err(D::Error::custom(format!(
+                "matrix of {} x {} can't have {} values",
+                p.rows,
+                p.cols,
+                p.data.len()
+            )));
+        }
         Ok(DMatrix::from_vec(p.rows, p.cols, p.data))
     }
 }
@@ -410,6 +489,14 @@ mod tests {
     #[test]
     fn zero_dimension_is_rejected() {
         assert!(StoredRotation::new(0, 0).is_err());
+    }
+
+    #[test]
+    fn hadamard_transform_refuses_lengths_the_kernel_cannot_take() {
+        for len in [0, 3, 6, 12] {
+            assert!(fwht_normalized(&mut vec![1.0; len]).is_err(), "{len}");
+        }
+        assert!(fwht_normalized(&mut [1.0; 8]).is_ok());
     }
 
     #[test]

@@ -173,14 +173,35 @@ impl QjlSketch {
 
 /// Projects vectors to QJL sketches and estimates inner products from sketches.
 ///
-/// The projection matrix is never stored — it is regenerated from `seed` on demand,
-/// keeping the quantizer footprint small regardless of d and m.
+/// The projection matrix follows from `seed`. Loading a stored quantizer builds it again, so a
+/// matrix in the stored form is never used.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "QjlQuantizerWire")]
 pub struct QjlQuantizer {
     dim: usize,
     projections: usize,
     seed: u64,
     projection_matrix: Vec<f32>,
+}
+
+/// The stored form of [`QjlQuantizer`], not yet checked.
+#[derive(Deserialize)]
+struct QjlQuantizerWire {
+    dim: usize,
+    projections: usize,
+    seed: u64,
+    projection_matrix: Vec<f32>,
+}
+
+impl TryFrom<QjlQuantizerWire> for QjlQuantizer {
+    type Error = TurboQuantError;
+
+    /// The length is compared first, so that stored sizes can't ask for more memory than the file
+    /// itself takes.
+    fn try_from(wire: QjlQuantizerWire) -> Result<Self> {
+        check_matrix_len(&wire.projection_matrix, wire.dim, wire.projections)?;
+        Self::new(wire.dim, wire.projections, wire.seed)
+    }
 }
 
 /// Query state prepared once for scoring multiple QJL sketches.
@@ -203,6 +224,11 @@ impl QjlQuantizer {
         if projections == 0 {
             return Err(TurboQuantError::ZeroProjectionCount);
         }
+        if projections.checked_mul(dim).is_none() {
+            return Err(TurboQuantError::MalformedCode {
+                reason: format!("projection matrix of {projections} x {dim} is too large"),
+            });
+        }
         let projection_matrix = generate_projection_matrix(dim, projections, seed);
         Ok(Self {
             dim,
@@ -222,6 +248,11 @@ impl QjlQuantizer {
         self.projections
     }
 
+    /// The seed of the projection matrix.
+    pub(crate) fn seed(&self) -> u64 {
+        self.seed
+    }
+
     /// Project `vector` to a [`QjlSketch`].
     ///
     /// Computes sign(G · x) for random G ~ N(0, 1)^{m×d}, storing only the
@@ -235,10 +266,11 @@ impl QjlQuantizer {
         }
         check_finite_vector(vector)?;
 
+        check_matrix_len(&self.projection_matrix, self.dim, self.projections)?;
         let mut signs = vec![0i8; self.projections];
 
-        // SAFETY: vector and projection_matrix are valid slices with correct
-        // lengths; signs has exactly `projections` elements.
+        // SAFETY: vector has `dim` elements and projection_matrix `projections * dim`, both checked
+        // above; signs has exactly `projections` elements.
         unsafe {
             tq_qjl_sketch(
                 vector.as_ptr(),
@@ -305,10 +337,11 @@ impl QjlQuantizer {
         }
         check_finite_vector(query)?;
 
+        check_matrix_len(&self.projection_matrix, self.dim, self.projections)?;
         let mut projected = vec![0.0f32; self.projections];
 
-        // SAFETY: query and projection_matrix are valid slices with correct
-        // lengths; projected has exactly `projections` elements.
+        // SAFETY: query has `dim` elements and projection_matrix `projections * dim`, both checked
+        // above; projected has exactly `projections` elements.
         unsafe {
             tq_qjl_project_query(
                 query.as_ptr(),
@@ -356,7 +389,8 @@ impl QjlQuantizer {
 
         let signs = sketch.signs()?;
 
-        // SAFETY: signs and query.projected have exactly `projections` elements.
+        // SAFETY: signs and query.projected have exactly `projections` elements, as
+        // `validate_sketch` and the length check above made sure.
         let estimate: f32 = unsafe {
             tq_qjl_ip_estimate(signs.as_ptr(), self.projections, query.projected.as_ptr())
         };
@@ -390,6 +424,18 @@ fn generate_projection_matrix(dim: usize, projections: usize, seed: u64) -> Vec<
     (0..projections * dim)
         .map(|_| dist.sample(&mut rng))
         .collect()
+}
+
+fn check_matrix_len(matrix: &[f32], dim: usize, projections: usize) -> Result<()> {
+    if projections.checked_mul(dim) != Some(matrix.len()) {
+        return Err(TurboQuantError::MalformedCode {
+            reason: format!(
+                "projection matrix has {} values, expected {projections} x {dim}",
+                matrix.len()
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn check_finite_vector(vector: &[f32]) -> Result<()> {
