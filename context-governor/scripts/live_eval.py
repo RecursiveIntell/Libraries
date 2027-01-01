@@ -119,9 +119,10 @@ def ask_deepseek(context_text, question, model="deepseek-chat"):
         print("ERROR: openai package not installed. Run: pip install openai", file=sys.stderr)
         return None
 
-    api_key = os.environ.get("OPENAI_API_KEY")
+    # The request goes to DeepSeek, so only DeepSeek's own key may be used.
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
     if not api_key:
-        print("ERROR: OPENAI_API_KEY not set", file=sys.stderr)
+        print("ERROR: DEEPSEEK_API_KEY not set", file=sys.stderr)
         return None
 
     client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com/v1")
