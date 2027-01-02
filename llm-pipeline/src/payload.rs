@@ -153,12 +153,29 @@ impl PayloadOutput {
     /// ```
     pub fn parse_as<T: DeserializeOwned>(&self) -> Result<T> {
         serde_json::from_value(self.value.clone()).map_err(|e| {
-            let snippet = self.value.to_string();
-            let snippet = &snippet[..snippet.len().min(200)];
+            let snippet: String = self.value.to_string().chars().take(200).collect();
             PipelineError::Other(format!(
                 "Failed to parse PayloadOutput into target type: {}. Value (truncated): {}",
                 e, snippet
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_of_the_wrong_type_is_an_error_in_any_language() {
+        // Wherever the cut of the quoted value falls in "é日本語".
+        for lead in 180..205 {
+            let text = format!("{}é日本語 and more text after it", "a".repeat(lead));
+            let error = PayloadOutput::from_value(serde_json::json!(text))
+                .parse_as::<u32>()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Value (truncated): \"aaa"), "{error}");
+        }
     }
 }

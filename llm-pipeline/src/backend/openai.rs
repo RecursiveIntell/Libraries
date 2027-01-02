@@ -12,6 +12,7 @@ use super::{Backend, LlmRequest, LlmResponse, ProviderMeta, Role};
 use crate::constraints::GenerationConstraint;
 use crate::error::Result;
 use crate::payload::TokenUsage;
+use crate::streaming::StreamWatch;
 use crate::PipelineError;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -271,15 +272,13 @@ impl Backend for OpenAiBackend {
         self.validate_request(request)?;
         let base = base_url.trim_end_matches('/');
         let url = format!("{}/v1/chat/completions", base);
-        let body = Self::build_body(request, false, None);
+        let body = Self::build_body(request, false, request.max_tokens_limit);
 
         let resp = self
             .build_http_request(client, &url, &body, request.request_timeout)
             .send()
             .await
-            .map_err(|e| {
-                PipelineError::Other(format!("Failed to connect to LLM at {}: {}", url, e))
-            })?;
+            .map_err(PipelineError::Request)?;
 
         let status = resp.status().as_u16();
 
@@ -351,95 +350,58 @@ impl Backend for OpenAiBackend {
         self.validate_request(request)?;
         let base = base_url.trim_end_matches('/');
         let url = format!("{}/v1/chat/completions", base);
-        let body = Self::build_body(request, true, None);
+        let mut body = Self::build_body(request, true, request.max_tokens_limit);
+        // Without this a streamed answer comes without its token usage.
+        body["stream_options"] = json!({"include_usage": true});
 
-        let resp = self
-            .build_http_request(client, &url, &body, request.request_timeout)
-            .send()
-            .await
-            .map_err(|e| {
-                PipelineError::Other(format!("Failed to connect to LLM at {}: {}", url, e))
-            })?;
+        let resp = loop {
+            let resp = self
+                .build_http_request(client, &url, &body, request.request_timeout)
+                .send()
+                .await
+                .map_err(PipelineError::Request)?;
+            if resp.status().is_success() {
+                break resp;
+            }
 
-        let status = resp.status().as_u16();
-
-        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
             let retry_after = resp
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(Self::parse_retry_after);
             let text = resp.text().await.unwrap_or_default();
-            return Err(PipelineError::HttpError {
-                status,
-                body: text,
-                retry_after,
-            });
-        }
+            // Some compatible servers refuse fields that they don't know.
+            let refused = text.contains("stream_options")
+                && body
+                    .as_object_mut()
+                    .is_some_and(|body| body.remove("stream_options").is_some());
+            if !refused {
+                return Err(PipelineError::HttpError {
+                    status,
+                    body: text,
+                    retry_after,
+                });
+            }
+        };
+        let status = resp.status().as_u16();
 
         let mut stream = resp.bytes_stream();
         let mut decoder = SseDecoder::new();
         let mut accumulated = String::new();
         let mut reasoning = String::new();
+        let mut token_usage = None;
+        let mut watch = StreamWatch::default();
 
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(PipelineError::Request)?;
-            let batch = decoder.decode_with_diagnostics(&chunk);
-            if let Some(frame) = batch.malformed.first() {
-                return Err(PipelineError::InvalidConfig(format!(
-                    "malformed SSE data frame from OpenAI-compatible provider: {frame}"
-                )));
+        let mut take_frame = |json_val: Value| -> Result<()> {
+            watch.frame(&json_val, Self::extract_finish_reason(&json_val).is_some())?;
+            if let Some(usage) = Self::extract_token_usage(&json_val) {
+                token_usage = Some(usage);
             }
-            for json_val in batch.values {
-                let choice = json_val.get("choices").and_then(|c| c.get(0));
-
-                // Capture reasoning chunks from the delta (reasoning models like
-                // tencent/hy3 emit their answer under delta.reasoning, not delta.content).
-                if let Some(reasoning_text) = choice
-                    .and_then(|c| c.get("delta"))
-                    .and_then(|d| d.get("reasoning"))
-                    .and_then(|v| v.as_str())
-                {
-                    if !reasoning_text.is_empty() {
-                        reasoning.push_str(reasoning_text);
-                        on_token(reasoning_text.to_string());
-                    }
-                }
-
-                // Capture the final message-level reasoning as a fallback.
-                if let Some(final_reasoning) = choice
-                    .and_then(|c| c.get("reasoning"))
-                    .and_then(|v| v.as_str())
-                {
-                    if !final_reasoning.is_empty() && reasoning.is_empty() {
-                        reasoning = final_reasoning.to_string();
-                    }
-                }
-
-                // Content chunk (existing behavior).
-                if let Some(content) = choice
-                    .and_then(|c| c.get("delta"))
-                    .and_then(|d| d.get("content"))
-                    .and_then(|v| v.as_str())
-                {
-                    if !content.is_empty() {
-                        accumulated.push_str(content);
-                        on_token(content.to_string());
-                    }
-                }
-            }
-        }
-
-        // Flush remaining SSE buffer
-        let tail = decoder.flush_with_diagnostics();
-        if let Some(frame) = tail.malformed.first() {
-            return Err(PipelineError::InvalidConfig(format!(
-                "malformed trailing SSE data frame from OpenAI-compatible provider: {frame}"
-            )));
-        }
-        for json_val in tail.values {
             let choice = json_val.get("choices").and_then(|c| c.get(0));
 
+            // Capture reasoning chunks from the delta (reasoning models like
+            // tencent/hy3 emit their answer under delta.reasoning, not delta.content).
             if let Some(reasoning_text) = choice
                 .and_then(|c| c.get("delta"))
                 .and_then(|d| d.get("reasoning"))
@@ -451,6 +413,17 @@ impl Backend for OpenAiBackend {
                 }
             }
 
+            // Capture the final message-level reasoning as a fallback.
+            if let Some(final_reasoning) = choice
+                .and_then(|c| c.get("reasoning"))
+                .and_then(|v| v.as_str())
+            {
+                if !final_reasoning.is_empty() && reasoning.is_empty() {
+                    reasoning = final_reasoning.to_string();
+                }
+            }
+
+            // Content chunk (existing behavior).
             if let Some(content) = choice
                 .and_then(|c| c.get("delta"))
                 .and_then(|d| d.get("content"))
@@ -461,6 +434,36 @@ impl Backend for OpenAiBackend {
                     on_token(content.to_string());
                 }
             }
+            Ok(())
+        };
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(PipelineError::Request)?;
+            let batch = decoder.decode_with_diagnostics(&chunk);
+            if let Some(frame) = batch.malformed.first() {
+                return Err(PipelineError::InvalidConfig(format!(
+                    "malformed SSE data frame from OpenAI-compatible provider: {frame}"
+                )));
+            }
+            for json_val in batch.values {
+                take_frame(json_val)?;
+            }
+        }
+
+        // Flush remaining SSE buffer
+        let tail = decoder.flush_with_diagnostics();
+        if let Some(frame) = tail.malformed.first() {
+            return Err(PipelineError::InvalidConfig(format!(
+                "malformed trailing SSE data frame from OpenAI-compatible provider: {frame}"
+            )));
+        }
+        for json_val in tail.values {
+            take_frame(json_val)?;
+        }
+        // Some compatible servers leave out the `[DONE]` line, others the finish
+        // reason. Either one will do.
+        if !decoder.is_done() {
+            watch.finish()?;
         }
 
         // When reasoning consumed the entire token budget (hy3 behavior), content
@@ -477,7 +480,7 @@ impl Backend for OpenAiBackend {
             status,
             metadata: None,
             provider_meta: ProviderMeta::default(),
-            token_usage: None,
+            token_usage,
             finish_reason: None,
             ttft_ms: None,
             cache_hit: false,

@@ -81,7 +81,7 @@ impl EventHandler for LlmPipelineEventHandler {
                 const SAMPLE_EVERY: u64 = 25;
                 if is_boundary || seq % SAMPLE_EVERY == 0 {
                     let preview = if is_boundary {
-                        truncate(&chunk, 120)
+                        crate::truncate(&chunk, 120, "…")
                     } else {
                         format!("…({} tokens)…", seq + 1)
                     };
@@ -209,16 +209,6 @@ impl EventHandler for LlmPipelineEventHandler {
                 let _ = self.store.record(&monitored);
             }
         }
-    }
-}
-
-/// Truncate a string for display in event summaries.
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let shortened: String = s.chars().take(max.saturating_sub(1)).collect();
-        format!("{}…", shortened)
     }
 }
 

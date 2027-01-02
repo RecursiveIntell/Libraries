@@ -12,7 +12,7 @@ use crate::{
 use serde_json::from_slice;
 use stack_observation::{ObservationEnvelope, ObservationError, MAX_PAYLOAD_BYTES};
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -169,46 +169,47 @@ fn producer_loop(
     let mut stream: Option<UnixStream> = None;
     while !stop.load(Ordering::Acquire) {
         match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(event) => {
-                if stream.is_none() {
-                    stream = connect(&path, &counters);
-                }
-                if let Some(current) = stream.as_mut() {
-                    match write_frame(current, &event) {
-                        Ok(()) => {
-                            counters.sent.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(_) => {
-                            stream = None;
-                            counters.connection_failures.fetch_add(1, Ordering::Relaxed);
-                            counters.dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                    };
-                } else {
-                    counters.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            Ok(event) => send_event(&path, &mut stream, &event, &counters),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
     while let Ok(event) = rx.try_recv() {
+        send_event(&path, &mut stream, &event, &counters);
+    }
+}
+
+/// Send one event. A connection can turn out to be closed only when something
+/// is written to it, for example after a restart of the collector, so the event
+/// that finds out is sent again over a new one.
+fn send_event(
+    path: &Path,
+    stream: &mut Option<UnixStream>,
+    event: &ObservationEnvelope,
+    counters: &IpcCounters,
+) {
+    for _ in 0..2 {
         if stream.is_none() {
-            stream = connect(&path, &counters);
+            *stream = connect(path, counters);
         }
-        if let Some(current) = stream.as_mut() {
-            if write_frame(current, &event).is_ok() {
+        let Some(current) = stream.as_mut() else {
+            break;
+        };
+        match write_frame(current, event) {
+            Ok(()) => {
                 counters.sent.fetch_add(1, Ordering::Relaxed);
-            } else {
-                counters.connection_failures.fetch_add(1, Ordering::Relaxed);
-                counters.dropped.fetch_add(1, Ordering::Relaxed);
-                stream = None;
+                return;
             }
-        } else {
-            counters.dropped.fetch_add(1, Ordering::Relaxed);
+            Err(IpcError::Io(_)) => {
+                *stream = None;
+                counters.connection_failures.fetch_add(1, Ordering::Relaxed);
+            }
+            // Nothing was written: the event itself can't be sent.
+            Err(_) => break,
         }
     }
+    counters.dropped.fetch_add(1, Ordering::Relaxed);
 }
 
 fn connect(path: &Path, counters: &IpcCounters) -> Option<UnixStream> {
@@ -359,7 +360,7 @@ fn accept_loop(listener: UnixListener, sink: MonitorClient, stop: Arc<AtomicBool
 fn read_connection(mut stream: UnixStream, sink: MonitorClient, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
         let mut header = [0u8; FRAME_HEADER_BYTES];
-        if stream.read_exact(&mut header).is_err() {
+        if crate::read_fully(&mut stream, &mut header, &stop).is_err() {
             break;
         }
         let length = u32::from_be_bytes(header) as usize;
@@ -367,7 +368,7 @@ fn read_connection(mut stream: UnixStream, sink: MonitorClient, stop: Arc<Atomic
             break;
         }
         let mut payload = vec![0u8; length];
-        if stream.read_exact(&mut payload).is_err() {
+        if crate::read_fully(&mut stream, &mut payload, &stop).is_err() {
             break;
         }
         let event: ObservationEnvelope = match from_slice(&payload) {

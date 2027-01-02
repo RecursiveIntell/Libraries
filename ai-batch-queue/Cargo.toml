@@ -23,6 +23,7 @@ tracing = "0.1"
 stack-ids = { version = "0.1.4", path = "../stack-ids" }
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 tempfile = "3"
 
 [[example]]

@@ -1,8 +1,8 @@
 #![allow(deprecated)] // Constructs events with legacy trace_id/attempt_count fields during migration
 
 use crate::{
-    config::QueueConfig, db, error::QueueError, events::*, types::JobResult, JobContext,
-    JobHandler, QueueEventEmitter,
+    config::QueueConfig, db, error::QueueError, events::*, open_lock::OpenLock,
+    panics::catch_panic, types::JobResult, JobContext, JobHandler, QueueEventEmitter,
 };
 use rusqlite::Connection;
 use std::sync::{
@@ -25,6 +25,16 @@ pub struct ProcessedJob {
     pub error: Option<String>,
 }
 
+/// Stops a job's heartbeat when the job is over, however it ends. A heartbeat
+/// that outlives its job keeps other workers from ever taking the job over.
+struct HeartbeatGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The background job executor.
 ///
 /// Polls the database for pending jobs and processes them using the
@@ -35,6 +45,8 @@ pub struct QueueExecutor {
     pub(crate) db: Arc<Mutex<Connection>>,
     paused: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    /// Kept here because a spawned executor can outlive its `QueueManager`.
+    _open_lock: Option<OpenLock>,
 }
 
 impl QueueExecutor {
@@ -44,7 +56,13 @@ impl QueueExecutor {
             db,
             paused: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
+            _open_lock: None,
         }
+    }
+
+    pub(crate) fn with_open_lock(mut self, open_lock: Option<OpenLock>) -> Self {
+        self._open_lock = open_lock;
+        self
     }
 
     async fn job_details(
@@ -199,6 +217,54 @@ impl QueueExecutor {
         });
     }
 
+    /// Take back jobs whose worker went silent, and report those that had no
+    /// attempts left.
+    async fn take_back_stale(&self, event_emitter: &Arc<dyn QueueEventEmitter>) {
+        let stale_after_secs = self.config.stale_after.as_secs();
+        if stale_after_secs == 0 {
+            return;
+        }
+        let max_retries = self.config.max_retries;
+        let taken_back = match self
+            .with_db(move |conn| db::take_back_stale(conn, stale_after_secs, max_retries))
+            .await
+        {
+            Ok(taken_back) => taken_back,
+            Err(e) => {
+                tracing::error!("Failed to reclaim stale jobs: {:#}", e);
+                return;
+            }
+        };
+        if taken_back.requeued > 0 {
+            tracing::warn!(
+                reclaimed = taken_back.requeued,
+                "Reclaimed stale queue jobs"
+            );
+        }
+        for job_id in taken_back.given_up {
+            tracing::error!(job_id = %job_id, "Job was interrupted on its last attempt, giving up");
+            let Some(details) = self.job_details(&job_id).await.ok().flatten() else {
+                continue;
+            };
+            event_emitter.emit_job_failed(JobFailedEvent {
+                job_id,
+                error: details.error_message.unwrap_or_default(),
+                trace_ctx: details
+                    .trace_id
+                    .as_ref()
+                    .map(stack_ids::TraceCtx::from_legacy_trace_id),
+                trace_id: details.trace_id,
+                worker_id: details.worker_id,
+                attempt_count: Some(details.attempt_count),
+                status: Some(details.status.as_str().to_string()),
+                failure_class: details.failure_class,
+                next_retry_at: None,
+                attempt_id: details.attempt_id.map(stack_ids::AttemptId::new),
+                trial_id: details.trial_id.map(stack_ids::TrialId::new),
+            });
+        }
+    }
+
     async fn run_loop<H>(&self, event_emitter: Arc<dyn QueueEventEmitter>)
     where
         H: JobHandler,
@@ -218,19 +284,7 @@ impl QueueExecutor {
                 continue;
             }
 
-            let stale_after_secs = self.config.stale_after.as_secs();
-            if stale_after_secs > 0 {
-                match self
-                    .with_db(move |conn| db::reclaim_stale(conn, stale_after_secs))
-                    .await
-                {
-                    Ok(reclaimed) if reclaimed > 0 => {
-                        tracing::warn!(reclaimed, "Reclaimed stale queue jobs");
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::error!("Failed to reclaim stale jobs: {:#}", e),
-                }
-            }
+            self.take_back_stale(&event_emitter).await;
 
             // Check consecutive limit
             if self.config.max_consecutive > 0 && consecutive_count >= self.config.max_consecutive {
@@ -349,7 +403,7 @@ impl QueueExecutor {
             };
 
             // Process the job — process_job owns all DB transitions and events
-            let _result = self
+            let result = self
                 .process_job::<H>(
                     &event_emitter,
                     &job_id,
@@ -361,6 +415,16 @@ impl QueueExecutor {
                     trial_id,
                 )
                 .await;
+            match result {
+                // Already recorded on the job and sent out as an event.
+                Ok(_) | Err(QueueError::Cancelled | QueueError::Execution(_)) => {}
+                Err(error) => tracing::error!(
+                    job_id = %job_id,
+                    %error,
+                    "Job ended, but its result could not be saved. \
+                     It stays 'processing' and runs again when its lease runs out"
+                ),
+            }
 
             if self.config.cooldown.as_secs() > 0 {
                 tokio::time::sleep(self.config.cooldown).await;
@@ -408,19 +472,14 @@ impl QueueExecutor {
             db: Arc::clone(&self.db),
         };
 
-        let heartbeat_stop = Arc::new(AtomicBool::new(false));
-        if !self.config.heartbeat_interval.is_zero() {
+        let heartbeat = (!self.config.heartbeat_interval.is_zero()).then(|| {
             let db = Arc::clone(&self.db);
             let job_id = job_id.to_string();
             let worker_id = worker_id.clone();
-            let stop = Arc::clone(&heartbeat_stop);
             let heartbeat_interval = self.config.heartbeat_interval;
-            tokio::spawn(async move {
-                while !stop.load(Ordering::Relaxed) {
+            HeartbeatGuard(tokio::spawn(async move {
+                loop {
                     tokio::time::sleep(heartbeat_interval).await;
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
                     let db = Arc::clone(&db);
                     let job_id = job_id.clone();
                     let worker_id = worker_id.clone();
@@ -431,12 +490,18 @@ impl QueueExecutor {
                     })
                     .await;
                 }
-            });
-        }
+            }))
+        });
 
-        // Execute job
-        let result = job_handler.execute(&ctx).await;
-        heartbeat_stop.store(true, Ordering::Relaxed);
+        // Execute job. A panic in the handler is a failure of this job only.
+        let result = match catch_panic(async { job_handler.execute(&ctx).await }).await {
+            Ok(result) => result,
+            Err(panic) => {
+                tracing::error!(job_id = %job_id, %panic, "Job handler panicked");
+                Err(QueueError::Other(format!("Job handler panicked: {panic}")))
+            }
+        };
+        drop(heartbeat);
 
         // Check cancellation before deciding what to write to DB
         let jid = job_id.to_string();
@@ -633,6 +698,8 @@ impl QueueExecutor {
     ///
     /// This is useful for CLI tools that want to drive the execution loop
     /// manually (e.g., to run cascade logic between jobs).
+    ///
+    /// A handler that panics fails its job; the panic does not reach the caller.
     pub async fn process_one<H>(
         &self,
         event_emitter: &Arc<dyn QueueEventEmitter>,
@@ -640,6 +707,8 @@ impl QueueExecutor {
     where
         H: JobHandler,
     {
+        self.take_back_stale(event_emitter).await;
+
         let worker_id = self.config.worker_id.clone();
         let visibility_timeout_secs = self.config.stale_after.as_secs();
         let claimed = self

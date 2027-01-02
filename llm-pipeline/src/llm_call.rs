@@ -25,6 +25,7 @@ use llm_output_parser::ParseOptions;
 use serde_json::{json, Value};
 use stack_ids::{AttemptId, TrialId};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
 use tokio::sync::{mpsc, watch};
@@ -190,6 +191,9 @@ impl LlmCall {
     /// This allows mixed-latency payloads (e.g., a 5 s classifier and a
     /// 120 s generator) to coexist on the same [`ExecCtx`].
     ///
+    /// A timeout longer than that default also extends the limit for the whole
+    /// call, retries included.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -329,30 +333,32 @@ impl LlmCall {
         }
     }
 
+    /// Refuse to start another request once the shared token budget is used up.
+    fn check_token_budget(ctx: &ExecCtx) -> Result<()> {
+        match &ctx.token_budget {
+            Some(budget) if budget.load(Ordering::Acquire) == 0 => {
+                Err(PipelineError::BudgetExceeded { used: 0, limit: 0 })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Charge a response to the shared token budget. A response that costs more
+    /// than what is left uses up the rest.
     fn enforce_token_budget(ctx: &ExecCtx, response: &LlmResponse) -> Result<()> {
         if let (Some(budget), Some(usage)) = (&ctx.token_budget, &response.token_usage) {
             let used = usage.total_tokens;
-            let limit = budget.load(std::sync::atomic::Ordering::Acquire);
-            loop {
-                if used > limit {
-                    return Err(PipelineError::BudgetExceeded { used, limit });
-                }
-                match budget.compare_exchange(
-                    limit,
-                    limit - used,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => {
-                        if used > actual {
-                            return Err(PipelineError::BudgetExceeded {
-                                used,
-                                limit: actual,
-                            });
-                        }
-                    }
-                }
+            let mut left = budget.load(Ordering::Acquire);
+            while let Err(now) = budget.compare_exchange_weak(
+                left,
+                left.saturating_sub(used),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                left = now;
+            }
+            if used > left {
+                return Err(PipelineError::BudgetExceeded { used, limit: left });
             }
         }
         Ok(())
@@ -447,6 +453,7 @@ impl LlmCall {
                 request_timeout: Some(effective_timeout),
             };
 
+            Self::check_token_budget(ctx)?;
             let (retry_response, tr, bt) = self.call_backend(ctx, &retry_request).await?;
             Self::enforce_token_budget(ctx, &retry_response)?;
             *total_transport_retries += tr;
@@ -507,6 +514,7 @@ impl LlmCall {
         retry_attempt_id: &mut Option<AttemptId>,
         retry_trial_id: &mut Option<TrialId>,
     ) -> Result<bool> {
+        Self::check_token_budget(ctx)?;
         let attempt_id = AttemptId::generate();
         *retry_attempt_id = Some(attempt_id.clone());
         let parser_opts = Self::parser_options(ctx);
@@ -1025,6 +1033,7 @@ impl Payload for LlmCall {
 
                 // Preflight: reject constraints the backend cannot satisfy.
                 Self::preflight_constraint(ctx, &request)?;
+                Self::check_token_budget(ctx)?;
 
                 let result = if self.streaming {
                     self.call_backend_streaming(ctx, &request).await
@@ -1160,7 +1169,10 @@ impl Payload for LlmCall {
                 Ok(output)
             };
 
-            let result = tokio::time::timeout(ctx.limits.request_timeout, execution).await;
+            // The limit covers the whole call, but a call that was given more time
+            // for a single request must get it.
+            let call_timeout = ctx.limits.request_timeout.max(self.effective_timeout(ctx));
+            let result = tokio::time::timeout(call_timeout, execution).await;
             match result {
                 Ok(Ok(output)) => {
                     emit(
@@ -1191,8 +1203,8 @@ impl Payload for LlmCall {
                         },
                     );
                     Err(crate::PipelineError::Timeout {
-                        elapsed_ms: ctx.limits.request_timeout.as_millis() as u64,
-                        limit_ms: ctx.limits.request_timeout.as_millis() as u64,
+                        elapsed_ms: call_timeout.as_millis() as u64,
+                        limit_ms: call_timeout.as_millis() as u64,
                     })
                 }
             }

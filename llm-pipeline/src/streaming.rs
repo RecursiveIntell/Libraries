@@ -5,7 +5,76 @@
 
 use serde_json::Value;
 
+use crate::error::{PipelineError, Result};
 use crate::output_parser::streaming::auto_complete_json;
+
+/// Collects network chunks and hands them out as whole lines.
+///
+/// It keeps bytes, not text, because a chunk can end in the middle of a
+/// character.
+#[derive(Debug, Default)]
+pub(crate) struct LineBuffer(Vec<u8>);
+
+impl LineBuffer {
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.0.extend_from_slice(chunk);
+    }
+
+    /// The next line that has arrived completely.
+    pub(crate) fn next_line(&mut self) -> Option<String> {
+        let end = self.0.iter().position(|byte| *byte == b'\n')?;
+        let line: Vec<u8> = self.0.drain(..=end).collect();
+        Some(String::from_utf8_lossy(&line).into_owned())
+    }
+
+    /// What is left after the last line break.
+    pub(crate) fn take_rest(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.0)).into_owned()
+    }
+}
+
+/// Keeps a stream that broke off from passing for a complete, shorter answer.
+///
+/// By the time a model fails in the middle of an answer, the provider has long
+/// sent HTTP status 200, so the stream itself is the only sign.
+#[derive(Debug, Default)]
+pub(crate) struct StreamWatch {
+    complete: bool,
+}
+
+impl StreamWatch {
+    /// Look at one frame of the stream. `is_end` tells whether the provider
+    /// marks the end of the answer with it.
+    pub(crate) fn frame(&mut self, frame: &Value, is_end: bool) -> Result<()> {
+        if let Some(error) = frame.get("error").filter(|error| !error.is_null()) {
+            let text = error
+                .as_str()
+                .or_else(|| error.get("message").and_then(|message| message.as_str()))
+                .map_or_else(|| error.to_string(), str::to_string);
+            return Err(PipelineError::Other(format!(
+                "LLM failed while answering: {text}"
+            )));
+        }
+        self.complete |= is_end;
+        Ok(())
+    }
+
+    /// Call this when the stream is over.
+    pub(crate) fn finish(self) -> Result<()> {
+        if self.complete {
+            Ok(())
+        } else {
+            Err(PipelineError::Other(
+                "LLM stream ended before the answer was complete".into(),
+            ))
+        }
+    }
+}
+
+/// Whether this is the last line of an Ollama stream.
+pub(crate) fn is_ollama_end(line: &Value) -> bool {
+    line.get("done").and_then(|done| done.as_bool()) == Some(true)
+}
 
 /// Buffered decoder for newline-delimited JSON streams (NDJSON).
 ///
@@ -30,14 +99,14 @@ use crate::output_parser::streaming::auto_complete_json;
 /// assert_eq!(values[0]["response"], "hello");
 /// ```
 pub struct StreamingDecoder {
-    buffer: String,
+    buffer: LineBuffer,
 }
 
 impl StreamingDecoder {
     /// Create a new empty decoder.
     pub fn new() -> Self {
         Self {
-            buffer: String::new(),
+            buffer: LineBuffer::default(),
         }
     }
 
@@ -46,13 +115,11 @@ impl StreamingDecoder {
     /// Each returned value is a parsed JSON `Value` from one complete line.
     /// Incomplete lines are buffered until the next chunk arrives.
     pub fn decode(&mut self, chunk: &[u8]) -> Vec<Value> {
-        let text = String::from_utf8_lossy(chunk);
-        self.buffer.push_str(&text);
+        self.buffer.push(chunk);
 
         let mut values = Vec::new();
 
-        while let Some(pos) = self.buffer.find('\n') {
-            let line: String = self.buffer.drain(..=pos).collect();
+        while let Some(line) = self.buffer.next_line() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -72,17 +139,17 @@ impl StreamingDecoder {
     /// auto-completion of truncated JSON (closing unclosed strings,
     /// brackets, and braces).
     pub fn flush(&mut self) -> Option<Value> {
-        let remaining = self.buffer.trim().to_string();
-        self.buffer.clear();
+        let remaining = self.buffer.take_rest();
+        let remaining = remaining.trim();
         if remaining.is_empty() {
             return None;
         }
         // Try direct parse first
-        if let Ok(val) = serde_json::from_str::<Value>(&remaining) {
+        if let Ok(val) = serde_json::from_str::<Value>(remaining) {
             return Some(val);
         }
         // Try auto-completing truncated JSON
-        if let Some(completed) = auto_complete_json(&remaining) {
+        if let Some(completed) = auto_complete_json(remaining) {
             return serde_json::from_str::<Value>(&completed).ok();
         }
         None

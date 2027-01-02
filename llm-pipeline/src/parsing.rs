@@ -12,31 +12,51 @@ use serde_json::Value;
 
 /// Extract `<think>...</think>` blocks from a response (DeepSeek R1 style).
 ///
-/// Returns `(thinking_content, cleaned_text)` where `cleaned_text` has the
+/// Returns `(thinking_content, cleaned_text)` where `cleaned_text` has every
 /// thinking block removed and is trimmed.
+///
+/// Chat templates often supply the opening tag themselves, so a response whose
+/// first tag is a closing one is taken to start inside a thinking block.
 pub fn extract_thinking(text: &str) -> (Option<String>, String) {
-    let think_start = "<think>";
-    let think_end = "</think>";
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
 
-    if let Some(start_idx) = text.find(think_start) {
-        if let Some(end_idx) = text.find(think_end) {
-            let thinking = text[start_idx + think_start.len()..end_idx]
-                .trim()
-                .to_string();
-            let mut cleaned = String::new();
-            cleaned.push_str(&text[..start_idx]);
-            cleaned.push_str(&text[end_idx + think_end.len()..]);
-            let cleaned = cleaned.trim().to_string();
-            let thinking = if thinking.is_empty() {
-                None
-            } else {
-                Some(thinking)
-            };
-            return (thinking, cleaned);
+    let mut thoughts: Vec<&str> = Vec::new();
+    let mut cleaned = String::new();
+    let mut rest = text;
+
+    if let Some(end) = text.find(CLOSE) {
+        if !text[..end].contains(OPEN) {
+            thoughts.push(&text[..end]);
+            rest = &text[end + CLOSE.len()..];
         }
     }
+    // A block that is never closed stays in the text.
+    while let Some(start) = rest.find(OPEN) {
+        let block = &rest[start + OPEN.len()..];
+        let Some(end) = block.find(CLOSE) else {
+            break;
+        };
+        thoughts.push(&block[..end]);
+        cleaned.push_str(&rest[..start]);
+        rest = &block[end + CLOSE.len()..];
+    }
 
-    (None, text.to_string())
+    if thoughts.is_empty() {
+        return (None, text.to_string());
+    }
+    cleaned.push_str(rest);
+
+    let thinking = thoughts
+        .into_iter()
+        .map(str::trim)
+        .filter(|thought| !thought.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (
+        (!thinking.is_empty()).then_some(thinking),
+        cleaned.trim().to_string(),
+    )
 }
 
 /// Extract JSON content from markdown fenced code blocks.
@@ -126,6 +146,33 @@ mod tests {
         let (thinking, cleaned) = extract_thinking(text);
         assert!(thinking.is_none());
         assert_eq!(cleaned, "actual content");
+    }
+
+    #[test]
+    fn test_extract_thinking_without_opening_tag() {
+        let (thinking, cleaned) = extract_thinking("The plan is set.</think>\nAnswer: 42");
+        assert_eq!(thinking.as_deref(), Some("The plan is set."));
+        assert_eq!(cleaned, "Answer: 42");
+
+        // The answer may talk about the tag.
+        let (thinking, cleaned) =
+            extract_thinking("The plan is set.</think>\nAnswer: wrap it in <think> tags.");
+        assert_eq!(thinking.as_deref(), Some("The plan is set."));
+        assert_eq!(cleaned, "Answer: wrap it in <think> tags.");
+    }
+
+    #[test]
+    fn test_extract_thinking_several_blocks() {
+        let (thinking, cleaned) =
+            extract_thinking("first</think> one <think>second</think> two <think></think>");
+        assert_eq!(thinking.as_deref(), Some("first\n\nsecond"));
+        assert_eq!(cleaned, "one  two");
+    }
+
+    #[test]
+    fn test_extract_thinking_never_closed() {
+        let text = " <think>cut off in the middle";
+        assert_eq!(extract_thinking(text), (None, text.to_string()));
     }
 
     #[test]

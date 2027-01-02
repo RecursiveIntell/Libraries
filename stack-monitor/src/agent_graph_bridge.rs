@@ -139,7 +139,7 @@ impl EventSink for AgentGraphMonitorSink {
             } => MonitoredEvent::new(
                 "agent-graph",
                 "graph_token",
-                format!("  {}…", truncate(&token, 80)),
+                format!("  {}…", crate::truncate(&token, 80, "...")),
             )
             .with_trace_opt(trace_ctx)
             .with_tag("graph_node")
@@ -259,15 +259,6 @@ impl EventSink for AgentGraphMonitorSink {
     }
 }
 
-/// Truncate a string to a max length, adding "..." if truncated.
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max.saturating_sub(3)])
-    }
-}
-
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
@@ -317,6 +308,23 @@ mod tests {
         );
         assert_eq!(e.trial_id.as_deref(), Some(trial_id.to_string().as_str()));
         assert!(e.tags.contains(&"success".to_string()));
+    }
+
+    #[test]
+    fn test_record_long_token_in_any_language() {
+        let store = ActivityStore::open(":memory:").unwrap();
+        let sink = AgentGraphMonitorSink::new(&store);
+        // Wherever the cut falls in the multi-byte text.
+        for lead in 70..85 {
+            sink.emit(GraphEvent::Token {
+                run_id: "r1".into(),
+                trace_id: "legacy".into(),
+                trace_ctx: None,
+                node_id: "n".into(),
+                token: format!("{}日本語 and more text", "a".repeat(lead)),
+            });
+        }
+        assert_eq!(store.get_recent(100).unwrap().len(), 15);
     }
 
     #[test]

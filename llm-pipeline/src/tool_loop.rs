@@ -1,12 +1,15 @@
 use crate::{
-    client::LlmConfig, exec_ctx::ExecCtx, streaming::StreamingDecoder, PipelineError, Result,
+    client::LlmConfig,
+    exec_ctx::ExecCtx,
+    streaming::{is_ollama_end, StreamWatch, StreamingDecoder},
+    PipelineError, Result,
 };
 use futures::StreamExt;
 use llm_tool_runtime::{
     render_ollama_tool, render_openai_tool, ApprovalGrant, ToolBudgetContext, ToolCall, ToolCtx,
-    ToolDescriptor, ToolError, ToolExecutionPermit, ToolExposureDecision, ToolExposureRequest,
-    ToolOriginKind, ToolPlannerStage, ToolReceiptSink, ToolRegistry, ToolResult, ToolRetryOwner,
-    ToolRuntime,
+    ToolDescriptor, ToolError, ToolErrorClass, ToolExecutionPermit, ToolExposureDecision,
+    ToolExposureRequest, ToolOriginKind, ToolPlannerStage, ToolReceiptSink, ToolRegistry,
+    ToolResult, ToolRetryOwner, ToolRuntime,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -186,13 +189,7 @@ impl ToolLoopRunner {
             .result
             .as_ref()
             .map(ToolResult::to_model_output)
-            .unwrap_or_else(|error| {
-                json!({
-                    "error_class": error.class,
-                    "message": error.message,
-                })
-                .to_string()
-            });
+            .unwrap_or_else(tool_error_output);
         invocations.push(ToolInvocation {
             call,
             outcome: execution.result,
@@ -209,35 +206,38 @@ impl ToolLoopRunner {
         descriptors_by_name: &BTreeMap<String, ToolDescriptor>,
         function_calls: Vec<OpenAiFunctionCall>,
         invocations: &mut Vec<ToolInvocation>,
-    ) -> Result<Vec<Value>> {
+    ) -> Vec<Value> {
         let mut outputs = Vec::with_capacity(function_calls.len());
-        for function_call in function_calls {
-            let descriptor = descriptors_by_name
-                .get(&function_call.name)
-                .ok_or_else(|| {
-                    PipelineError::Other(format!(
-                        "provider requested unknown or unexposed tool {}",
-                        function_call.name
-                    ))
-                })?;
-            let call = ToolCall {
-                descriptor_name: descriptor.name.clone(),
-                descriptor_version: descriptor.version.clone(),
-                arguments: function_call.arguments.clone(),
-                origin_kind: ToolOriginKind::OpenAiResponses,
-                provider_call_id: Some(function_call.call_id.clone()),
-                tool_run_id: uuid::Uuid::new_v4().to_string(),
+        for (index, function_call) in function_calls.into_iter().enumerate() {
+            let accepted = accept_tool_call(
+                request,
+                descriptors_by_name,
+                index,
+                &function_call.name,
+                function_call.arguments,
+            );
+            let tool_output = match accepted {
+                Ok((descriptor, arguments)) => {
+                    let call = ToolCall {
+                        descriptor_name: descriptor.name.clone(),
+                        descriptor_version: descriptor.version.clone(),
+                        arguments,
+                        origin_kind: ToolOriginKind::OpenAiResponses,
+                        provider_call_id: Some(function_call.call_id.clone()),
+                        tool_run_id: uuid::Uuid::new_v4().to_string(),
+                    };
+                    self.execute_tool_call(ctx, request, attempt_id, call, invocations)
+                        .await
+                }
+                Err(refusal) => tool_error_output(&refusal),
             };
-            let tool_output = self
-                .execute_tool_call(ctx, request, attempt_id, call, invocations)
-                .await;
             outputs.push(json!({
                 "type": "function_call_output",
                 "call_id": function_call.call_id,
                 "output": tool_output,
             }));
         }
-        Ok(outputs)
+        outputs
     }
 
     async fn execute_ollama_tool_calls(
@@ -248,39 +248,63 @@ impl ToolLoopRunner {
         descriptors_by_name: &BTreeMap<String, ToolDescriptor>,
         tool_calls: Vec<OllamaFunctionCall>,
         invocations: &mut Vec<ToolInvocation>,
-    ) -> Result<Vec<Value>> {
+    ) -> Vec<Value> {
         let mut outputs = Vec::with_capacity(tool_calls.len());
-        for tool_call in tool_calls {
-            let descriptor = descriptors_by_name.get(&tool_call.name).ok_or_else(|| {
-                PipelineError::Other(format!(
-                    "provider requested unknown or unexposed tool {}",
-                    tool_call.name
-                ))
-            })?;
-            let call = ToolCall {
-                descriptor_name: descriptor.name.clone(),
-                descriptor_version: descriptor.version.clone(),
-                arguments: tool_call.arguments.clone(),
-                origin_kind: ToolOriginKind::OllamaChat,
-                provider_call_id: None,
-                tool_run_id: uuid::Uuid::new_v4().to_string(),
+        for (index, tool_call) in tool_calls.into_iter().enumerate() {
+            let accepted = accept_tool_call(
+                request,
+                descriptors_by_name,
+                index,
+                &tool_call.name,
+                Ok(tool_call.arguments),
+            );
+            let tool_output = match accepted {
+                Ok((descriptor, arguments)) => {
+                    let call = ToolCall {
+                        descriptor_name: descriptor.name.clone(),
+                        descriptor_version: descriptor.version.clone(),
+                        arguments,
+                        origin_kind: ToolOriginKind::OllamaChat,
+                        provider_call_id: None,
+                        tool_run_id: uuid::Uuid::new_v4().to_string(),
+                    };
+                    self.execute_tool_call(ctx, request, attempt_id, call, invocations)
+                        .await
+                }
+                Err(refusal) => tool_error_output(&refusal),
             };
-            let tool_output = self
-                .execute_tool_call(ctx, request, attempt_id, call, invocations)
-                .await;
             outputs.push(json!({
                 "role": "tool",
                 "name": tool_call.name,
                 "content": tool_output,
             }));
         }
-        Ok(outputs)
+        outputs
     }
 
+    /// Run a tool loop against an OpenAI Responses endpoint.
+    ///
+    /// An error says nothing about the tools that had run before it. To know
+    /// them, use [`run_openai_responses_recording`](Self::run_openai_responses_recording).
     pub async fn run_openai_responses(
         &self,
         ctx: &ExecCtx,
         request: ToolLoopRequest,
+    ) -> Result<ToolLoopResponse> {
+        self.run_openai_responses_recording(ctx, request, &mut Vec::new())
+            .await
+    }
+
+    /// Like [`run_openai_responses`](Self::run_openai_responses), and adds every
+    /// tool call to `invocations` as soon as it has run.
+    ///
+    /// When the loop fails or is dropped halfway, `invocations` tells which tools
+    /// have already run, so that a retry need not repeat what they did.
+    pub async fn run_openai_responses_recording(
+        &self,
+        ctx: &ExecCtx,
+        request: ToolLoopRequest,
+        invocations: &mut Vec<ToolInvocation>,
     ) -> Result<ToolLoopResponse> {
         let api_key = request.api_key.clone();
         let organization = request.organization.clone();
@@ -298,7 +322,7 @@ impl ToolLoopRunner {
                 .await
             })
         };
-        self.run_openai_responses_with_fetcher(ctx, request, &mut fetch)
+        self.run_openai_responses_with_fetcher(ctx, request, &mut fetch, invocations)
             .await
     }
 
@@ -307,6 +331,7 @@ impl ToolLoopRunner {
         ctx: &ExecCtx,
         request: ToolLoopRequest,
         fetch: &mut JsonFetcher<'_>,
+        invocations: &mut Vec<ToolInvocation>,
     ) -> Result<ToolLoopResponse> {
         let prepared = self.prepare_tool_loop(&request, |descriptor| {
             render_openai_tool(descriptor, request.strict)
@@ -316,7 +341,7 @@ impl ToolLoopRunner {
             "role": "user",
             "content": [{"type": "input_text", "text": request.user_input}],
         })];
-        let mut invocations = Vec::new();
+        let already_recorded = invocations.len();
         let attempt_id = request
             .attempt_id
             .clone()
@@ -324,8 +349,13 @@ impl ToolLoopRunner {
 
         for round in 0..request.max_round_trips {
             ctx.check_cancelled()?;
-            let response =
-                fetch(openai_request_body(&request, &input_items, &prepared.tools)).await?;
+            let response = fetch(openai_request_body(
+                &request,
+                next_tool_choice(&request, &invocations[already_recorded..]),
+                &input_items,
+                &prepared.tools,
+            ))
+            .await?;
 
             let provider_response_id = response
                 .get("id")
@@ -344,16 +374,10 @@ impl ToolLoopRunner {
                     final_text: openai_output_text(&response),
                     rounds: round + 1,
                     trace_ctx: ctx.trace_ctx.clone(),
-                    invocations,
+                    invocations: invocations[already_recorded..].to_vec(),
                     exposure_decisions: prepared.exposure_decisions.clone(),
                     provider_response_id,
                 });
-            }
-
-            if function_calls.len() > 1 && !request.parallel_tool_calls {
-                return Err(PipelineError::InvalidConfig(
-                    "parallel tool calls are disabled by default".into(),
-                ));
             }
 
             input_items.extend(output_items);
@@ -364,9 +388,9 @@ impl ToolLoopRunner {
                     &attempt_id,
                     &prepared.descriptors_by_name,
                     function_calls,
-                    &mut invocations,
+                    invocations,
                 )
-                .await?,
+                .await,
             );
         }
 
@@ -376,13 +400,32 @@ impl ToolLoopRunner {
         )))
     }
 
+    /// Run a tool loop against an Ollama chat endpoint.
+    ///
+    /// An error says nothing about the tools that had run before it. To know
+    /// them, use [`run_ollama_recording`](Self::run_ollama_recording).
     pub async fn run_ollama(
         &self,
         ctx: &ExecCtx,
         request: ToolLoopRequest,
     ) -> Result<ToolLoopResponse> {
+        self.run_ollama_recording(ctx, request, &mut Vec::new())
+            .await
+    }
+
+    /// Like [`run_ollama`](Self::run_ollama), and adds every tool call to
+    /// `invocations` as soon as it has run.
+    ///
+    /// When the loop fails or is dropped halfway, `invocations` tells which tools
+    /// have already run, so that a retry need not repeat what they did.
+    pub async fn run_ollama_recording(
+        &self,
+        ctx: &ExecCtx,
+        request: ToolLoopRequest,
+        invocations: &mut Vec<ToolInvocation>,
+    ) -> Result<ToolLoopResponse> {
         if request.stream {
-            return self.run_ollama_streaming(ctx, request).await;
+            return self.run_ollama_streaming(ctx, request, invocations).await;
         }
 
         let mut fetch = |body: Value| -> JsonFetchFuture<'_> {
@@ -390,7 +433,8 @@ impl ToolLoopRunner {
                 async move { post_json_with_backoff(ctx, "/api/chat", &body, None, None).await },
             )
         };
-        self.run_ollama_with_fetcher(ctx, request, &mut fetch).await
+        self.run_ollama_with_fetcher(ctx, request, &mut fetch, invocations)
+            .await
     }
 
     async fn run_ollama_with_fetcher(
@@ -398,6 +442,7 @@ impl ToolLoopRunner {
         ctx: &ExecCtx,
         request: ToolLoopRequest,
         fetch: &mut JsonFetcher<'_>,
+        invocations: &mut Vec<ToolInvocation>,
     ) -> Result<ToolLoopResponse> {
         let prepared = self.prepare_tool_loop(&request, render_ollama_tool)?;
 
@@ -407,7 +452,7 @@ impl ToolLoopRunner {
         }
         messages.push(json!({"role": "user", "content": request.user_input}));
 
-        let mut invocations = Vec::new();
+        let already_recorded = invocations.len();
         let attempt_id = request
             .attempt_id
             .clone()
@@ -438,16 +483,10 @@ impl ToolLoopRunner {
                         .to_string(),
                     rounds: round + 1,
                     trace_ctx: ctx.trace_ctx.clone(),
-                    invocations,
+                    invocations: invocations[already_recorded..].to_vec(),
                     exposure_decisions: prepared.exposure_decisions.clone(),
                     provider_response_id: None,
                 });
-            }
-
-            if tool_calls.len() > 1 && !request.parallel_tool_calls {
-                return Err(PipelineError::InvalidConfig(
-                    "parallel tool calls are disabled by default".into(),
-                ));
             }
 
             messages.extend(
@@ -457,9 +496,9 @@ impl ToolLoopRunner {
                     &attempt_id,
                     &prepared.descriptors_by_name,
                     tool_calls,
-                    &mut invocations,
+                    invocations,
                 )
-                .await?,
+                .await,
             );
         }
 
@@ -473,6 +512,7 @@ impl ToolLoopRunner {
         &self,
         ctx: &ExecCtx,
         request: ToolLoopRequest,
+        invocations: &mut Vec<ToolInvocation>,
     ) -> Result<ToolLoopResponse> {
         let prepared = self.prepare_tool_loop(&request, render_ollama_tool)?;
 
@@ -482,7 +522,7 @@ impl ToolLoopRunner {
         }
         messages.push(json!({"role": "user", "content": request.user_input}));
 
-        let mut invocations = Vec::new();
+        let already_recorded = invocations.len();
         let attempt_id = request
             .attempt_id
             .clone()
@@ -507,16 +547,10 @@ impl ToolLoopRunner {
                         .to_string(),
                     rounds: round + 1,
                     trace_ctx: ctx.trace_ctx.clone(),
-                    invocations,
+                    invocations: invocations[already_recorded..].to_vec(),
                     exposure_decisions: prepared.exposure_decisions.clone(),
                     provider_response_id: None,
                 });
-            }
-
-            if tool_calls.len() > 1 && !request.parallel_tool_calls {
-                return Err(PipelineError::InvalidConfig(
-                    "parallel tool calls are disabled by default".into(),
-                ));
             }
 
             messages.extend(
@@ -526,9 +560,9 @@ impl ToolLoopRunner {
                     &attempt_id,
                     &prepared.descriptors_by_name,
                     tool_calls,
-                    &mut invocations,
+                    invocations,
                 )
-                .await?,
+                .await,
             );
         }
 
@@ -539,11 +573,63 @@ impl ToolLoopRunner {
     }
 }
 
+/// Decide whether a requested tool call may run. A call that can't is answered
+/// like a tool that failed, so that the model can correct itself. Ending the
+/// loop would throw away what the earlier calls did.
+fn accept_tool_call<'a>(
+    request: &ToolLoopRequest,
+    descriptors_by_name: &'a BTreeMap<String, ToolDescriptor>,
+    index: usize,
+    name: &str,
+    arguments: std::result::Result<Value, ToolError>,
+) -> std::result::Result<(&'a ToolDescriptor, Value), ToolError> {
+    if index > 0 && !request.parallel_tool_calls {
+        return Err(ToolError::new(
+            ToolErrorClass::Denied,
+            "not run: only one tool call at a time is allowed",
+        ));
+    }
+    let descriptor = descriptors_by_name.get(name).ok_or_else(|| {
+        ToolError::new(
+            ToolErrorClass::UnknownTool,
+            format!("there is no tool named {name}"),
+        )
+    })?;
+    Ok((descriptor, arguments?))
+}
+
+/// What the model gets to see of a tool call that failed.
+fn tool_error_output(error: &ToolError) -> String {
+    json!({
+        "error_class": error.class,
+        "message": error.message,
+    })
+    .to_string()
+}
+
+/// The tool choice for the next round. A tool that is required in every round
+/// leaves the model no way to answer, so it is only required until it has run.
+fn next_tool_choice<'a>(
+    request: &'a ToolLoopRequest,
+    invocations: &[ToolInvocation],
+) -> &'a ToolLoopChoice {
+    match &request.tool_choice {
+        ToolLoopChoice::Required { tool_name }
+            if invocations
+                .iter()
+                .any(|done| done.call.descriptor_name == *tool_name) =>
+        {
+            &ToolLoopChoice::Auto
+        }
+        choice => choice,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct OpenAiFunctionCall {
     name: String,
     call_id: String,
-    arguments: Value,
+    arguments: std::result::Result<Value, ToolError>,
 }
 
 #[derive(Debug, Clone)]
@@ -611,7 +697,12 @@ fn build_tool_ctx(ctx: &ExecCtx, request: &ToolLoopRequest, attempt_id: &Attempt
     }
 }
 
-fn openai_request_body(request: &ToolLoopRequest, input_items: &[Value], tools: &[Value]) -> Value {
+fn openai_request_body(
+    request: &ToolLoopRequest,
+    tool_choice: &ToolLoopChoice,
+    input_items: &[Value],
+    tools: &[Value],
+) -> Value {
     let mut body = json!({
         "model": request.model,
         "input": input_items,
@@ -624,7 +715,7 @@ fn openai_request_body(request: &ToolLoopRequest, input_items: &[Value], tools: 
 
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
-        body["tool_choice"] = match &request.tool_choice {
+        body["tool_choice"] = match tool_choice {
             ToolLoopChoice::Auto => json!("auto"),
             ToolLoopChoice::None => json!("none"),
             ToolLoopChoice::Required { tool_name } => json!({
@@ -688,22 +779,25 @@ async fn post_json_with_backoff(
         if let Some(organization) = organization {
             request = request.header("OpenAI-Organization", organization);
         }
-        let response = request.send().await.map_err(PipelineError::Request)?;
-
-        if response.status().is_success() {
-            return response.json().await.map_err(PipelineError::Request);
-        }
-
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Duration::from_secs);
-        let error = PipelineError::HttpError {
-            status: response.status().as_u16(),
-            body: response.text().await.unwrap_or_default(),
-            retry_after,
+        let (error, retry_after) = match request.send().await {
+            Ok(response) if response.status().is_success() => {
+                return response.json().await.map_err(PipelineError::Request);
+            }
+            Ok(response) => {
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                let error = PipelineError::HttpError {
+                    status: response.status().as_u16(),
+                    body: response.text().await.unwrap_or_default(),
+                    retry_after,
+                };
+                (error, retry_after)
+            }
+            Err(error) => (PipelineError::Request(error), None),
         };
 
         if attempt >= ctx.backoff.max_retries || !crate::backend::is_retryable(&error, &ctx.backoff)
@@ -764,6 +858,7 @@ where
     let mut content = String::new();
     let mut thinking = String::new();
     let mut tool_calls = Vec::new();
+    let mut watch = StreamWatch::default();
 
     loop {
         ctx.check_cancelled()?;
@@ -772,13 +867,16 @@ where
         };
         let chunk = chunk?;
         for value in decoder.decode(&chunk) {
+            watch.frame(&value, is_ollama_end(&value))?;
             accumulate_ollama_stream_message(&value, &mut content, &mut thinking, &mut tool_calls);
         }
     }
     ctx.check_cancelled()?;
     if let Some(value) = decoder.flush() {
+        watch.frame(&value, is_ollama_end(&value))?;
         accumulate_ollama_stream_message(&value, &mut content, &mut thinking, &mut tool_calls);
     }
+    watch.finish()?;
 
     Ok(json!({
         "message": {
@@ -828,12 +926,16 @@ fn parse_openai_function_calls(output_items: &[Value]) -> Result<Vec<OpenAiFunct
             .ok_or_else(|| PipelineError::Other("OpenAI function call missing call_id".into()))?;
         let arguments = match item.get("arguments") {
             Some(Value::String(arguments)) if arguments.trim().is_empty() => {
-                Value::Object(Default::default())
+                Ok(Value::Object(Default::default()))
             }
-            Some(Value::String(arguments)) => serde_json::from_str(arguments)
-                .map_err(|error| PipelineError::Other(error.to_string()))?,
-            Some(arguments) => arguments.clone(),
-            None => Value::Object(Default::default()),
+            Some(Value::String(arguments)) => serde_json::from_str(arguments).map_err(|error| {
+                ToolError::new(
+                    ToolErrorClass::InvalidArguments,
+                    format!("the arguments are not valid JSON: {error}"),
+                )
+            }),
+            Some(arguments) => Ok(arguments.clone()),
+            None => Ok(Value::Object(Default::default())),
         };
 
         calls.push(OpenAiFunctionCall {
@@ -983,6 +1085,7 @@ mod tests {
                 &ctx,
                 ToolLoopRequest::new("gpt-4.1", "add 2 and 3"),
                 &mut fetch,
+                &mut Vec::new(),
             )
             .await
             .unwrap();
@@ -1023,12 +1126,155 @@ mod tests {
                 &ctx,
                 ToolLoopRequest::new("qwen3", "add 4 and 6"),
                 &mut fetch,
+                &mut Vec::new(),
             )
             .await
             .unwrap();
 
         assert_eq!(output.final_text, "10");
         assert_eq!(output.invocations.len(), 1);
+    }
+
+    /// A provider that does what `tool_choice` says: it calls a tool it is told
+    /// to call, and answers otherwise.
+    fn obedient_fetcher() -> impl FnMut(Value) -> JsonFetchFuture<'static> {
+        move |body: Value| {
+            let choice = &body["tool_choice"];
+            let response = if choice["type"] == "function" {
+                openai_calls(&[(choice["name"].as_str().unwrap(), "{\"a\":1,\"b\":2}")])
+            } else {
+                json!({"id": "resp", "output_text": "3"})
+            };
+            Box::pin(async move { Ok(response) })
+        }
+    }
+
+    fn openai_calls(calls: &[(&str, &str)]) -> Value {
+        let output: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(number, (name, arguments))| {
+                json!({
+                    "type": "function_call",
+                    "call_id": format!("call_{number}"),
+                    "name": name,
+                    "arguments": arguments,
+                })
+            })
+            .collect();
+        json!({"id": "resp", "output": output})
+    }
+
+    #[tokio::test]
+    async fn a_required_tool_runs_once_and_then_the_model_may_answer() {
+        let ctx = ExecCtx::builder("http://provider.invalid").build();
+        let mut request = ToolLoopRequest::new("m", "add 1 and 2");
+        request.tool_choice = ToolLoopChoice::Required {
+            tool_name: "add".into(),
+        };
+        let output = runner()
+            .run_openai_responses_with_fetcher(
+                &ctx,
+                request,
+                &mut obedient_fetcher(),
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.final_text, "3");
+        assert_eq!(output.invocations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_openai_call_that_cannot_run_is_answered_with_an_error() {
+        let ctx = ExecCtx::builder("http://provider.invalid").build();
+        let good = ("add", "{\"a\":1,\"b\":2}");
+        for (calls, refused, error_class, runs) in [
+            (vec![("subtract", "{}")], 0, "unknown_tool", 0),
+            (vec![("add", "{\"a\":1,")], 0, "invalid_arguments", 0),
+            (vec![good, good], 1, "denied", 1),
+        ] {
+            let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = bodies.clone();
+            let mut canned = canned_fetcher(vec![
+                openai_calls(&calls),
+                json!({"id": "resp", "output_text": "sorry"}),
+            ]);
+            let mut fetch = move |body: Value| {
+                seen.lock().unwrap().push(body.clone());
+                canned(body)
+            };
+            let output = runner()
+                .run_openai_responses_with_fetcher(
+                    &ctx,
+                    ToolLoopRequest::new("m", "add 1 and 2"),
+                    &mut fetch,
+                    &mut Vec::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.final_text, "sorry");
+            assert_eq!(output.invocations.len(), runs);
+
+            // Every call needs its output, or the provider refuses the request.
+            let input = bodies.lock().unwrap()[1]["input"].clone();
+            let outputs = &input.as_array().unwrap()[1 + calls.len()..];
+            assert_eq!(outputs.len(), calls.len());
+            let refusal: Value =
+                serde_json::from_str(outputs[refused]["output"].as_str().unwrap()).unwrap();
+            assert_eq!(refusal["error_class"], error_class);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ollama_call_that_cannot_run_is_answered_with_an_error() {
+        let ctx = ExecCtx::builder("http://provider.invalid").build();
+        let call = |name: &str| json!({"function": {"name": name, "arguments": {"a": 1, "b": 2}}});
+        let mut fetch = canned_fetcher(vec![
+            json!({"message": {"tool_calls": [call("subtract")]}}),
+            json!({"message": {"tool_calls": [call("add"), call("add")]}}),
+            json!({"message": {"content": "3"}}),
+        ]);
+        let output = runner()
+            .run_ollama_with_fetcher(
+                &ctx,
+                ToolLoopRequest::new("m", "add 1 and 2"),
+                &mut fetch,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.final_text, "3");
+        assert_eq!(output.invocations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_loop_leaves_a_record_of_the_tools_that_ran() {
+        let ctx = ExecCtx::builder("http://provider.invalid").build();
+        let mut request = ToolLoopRequest::new("m", "add 1 and 2");
+        request.max_round_trips = 2;
+        let mut invocations = Vec::new();
+
+        let call = openai_calls(&[("add", "{\"a\":1,\"b\":2}")]);
+        let mut fetch = canned_fetcher(vec![call.clone(), call]);
+        let failed = runner()
+            .run_openai_responses_with_fetcher(&ctx, request.clone(), &mut fetch, &mut invocations)
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(invocations.len(), 2);
+
+        // A later loop adds to the same record and reports only its own calls.
+        let call = json!({"function": {"name": "add", "arguments": {"a": 1, "b": 2}}});
+        let mut fetch = canned_fetcher(vec![
+            json!({"message": {"tool_calls": [call]}}),
+            json!({"message": {"content": "3"}}),
+        ]);
+        let output = runner()
+            .run_ollama_with_fetcher(&ctx, request, &mut fetch, &mut invocations)
+            .await
+            .unwrap();
+        assert_eq!(output.invocations.len(), 1);
+        assert_eq!(invocations.len(), 3);
     }
 
     #[tokio::test]

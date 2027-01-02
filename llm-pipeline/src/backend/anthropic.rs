@@ -7,6 +7,7 @@ use super::sse::SseDecoder;
 use super::{Backend, LlmConfig, LlmRequest, LlmResponse, ProviderMeta, Role};
 use crate::error::{PipelineError, Result};
 use crate::payload::TokenUsage;
+use crate::streaming::StreamWatch;
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
@@ -132,6 +133,26 @@ impl AnthropicBackend {
         body
     }
 
+    /// Pass on a successful response. Anything else is an error that transport
+    /// retries understand, with the `Retry-After` hint if there is one.
+    async fn check_status(response: reqwest::Response) -> Result<reqwest::Response> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse().ok())
+            .map(std::time::Duration::from_secs);
+        Err(PipelineError::HttpError {
+            status,
+            body: response.text().await.unwrap_or_default(),
+            retry_after,
+        })
+    }
+
     /// Send a request to the Anthropic Messages API.
     async fn send_request(
         &self,
@@ -143,7 +164,7 @@ impl AnthropicBackend {
         self.validate_request(request)?;
         Self::validate_temperature(&request.config)?;
         let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-        let body = Self::build_body(request, stream, None);
+        let body = Self::build_body(request, stream, request.max_tokens_limit);
         let timeout = request
             .request_timeout
             .unwrap_or_else(|| std::time::Duration::from_secs(300));
@@ -164,6 +185,7 @@ impl AnthropicBackend {
             .send()
             .await
             .map_err(PipelineError::Request)?;
+        let response = Self::check_status(response).await?;
 
         let status = response.status().as_u16();
         let provider_meta = ProviderMeta::from_headers_and_json(response.headers(), None);
@@ -259,7 +281,7 @@ impl Backend for AnthropicBackend {
         self.validate_request(request)?;
         Self::validate_temperature(&request.config)?;
         let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-        let body = Self::build_body(request, true, None);
+        let body = Self::build_body(request, true, request.max_tokens_limit);
         let timeout = request
             .request_timeout
             .unwrap_or_else(|| std::time::Duration::from_secs(300));
@@ -277,6 +299,7 @@ impl Backend for AnthropicBackend {
             .send()
             .await
             .map_err(PipelineError::Request)?;
+        let response = Self::check_status(response).await?;
 
         let status = response.status().as_u16();
         let provider_meta = ProviderMeta::from_headers_and_json(response.headers(), None);
@@ -284,6 +307,40 @@ impl Backend for AnthropicBackend {
         let mut accumulated = String::new();
         let mut stream = response.bytes_stream();
         let mut decoder = SseDecoder::new();
+        let mut watch = StreamWatch::default();
+        let mut token_usage: Option<TokenUsage> = None;
+
+        let mut take_frame = |parsed: Value| -> Result<()> {
+            let kind = parsed.get("type").and_then(|t| t.as_str());
+            watch.frame(&parsed, kind == Some("message_stop"))?;
+            match kind {
+                Some("content_block_delta") => {
+                    if let Some(text) = parsed
+                        .get("delta")
+                        .and_then(|d| d.get("text"))
+                        .and_then(|t| t.as_str())
+                    {
+                        accumulated.push_str(text);
+                        on_token(text.to_string());
+                    }
+                }
+                // The prompt is counted at the start, the answer so far in each delta.
+                Some("message_start") => {
+                    token_usage = parsed.get("message").and_then(Self::extract_token_usage);
+                }
+                Some("message_delta") => {
+                    if let Some(usage) = Self::extract_token_usage(&parsed) {
+                        let prompt_tokens = token_usage.as_ref().map_or(0, |u| u.prompt_tokens);
+                        token_usage = Some(TokenUsage::new(
+                            prompt_tokens.max(usage.prompt_tokens),
+                            usage.completion_tokens,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        };
 
         while let Some(chunk_result) = stream.next().await {
             let chunk = chunk_result.map_err(PipelineError::Request)?;
@@ -294,16 +351,7 @@ impl Backend for AnthropicBackend {
                 )));
             }
             for parsed in batch.values {
-                if parsed.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
-                    if let Some(text) = parsed
-                        .get("delta")
-                        .and_then(|d| d.get("text"))
-                        .and_then(|t| t.as_str())
-                    {
-                        accumulated.push_str(text);
-                        on_token(text.to_string());
-                    }
-                }
+                take_frame(parsed)?;
             }
         }
 
@@ -315,24 +363,16 @@ impl Backend for AnthropicBackend {
             )));
         }
         for parsed in tail.values {
-            if parsed.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
-                if let Some(text) = parsed
-                    .get("delta")
-                    .and_then(|d| d.get("text"))
-                    .and_then(|t| t.as_str())
-                {
-                    accumulated.push_str(text);
-                    on_token(text.to_string());
-                }
-            }
+            take_frame(parsed)?;
         }
+        watch.finish()?;
 
         Ok(LlmResponse {
             text: accumulated,
             status,
             metadata: None,
             provider_meta,
-            token_usage: None,
+            token_usage,
             finish_reason: None,
             ttft_ms: None,
             cache_hit: false,

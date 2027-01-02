@@ -1,7 +1,11 @@
+use std::any::Any;
+use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::queue::BatchQueue;
 use crate::types::*;
@@ -46,7 +50,9 @@ struct BatchJobCompletedEvent {
 /// processes one batch at a time. Progress events are emitted for each item.
 ///
 /// The `BatchQueue<D>` must be registered in Tauri's managed state.
-pub fn spawn<D, H>(app_handle: AppHandle, handler: H)
+///
+/// An item whose handler panics is marked failed, and the batch goes on.
+pub fn spawn<D, H>(app_handle: AppHandle<impl Runtime>, handler: H)
 where
     D: Clone + Send + Sync + Serialize + serde::de::DeserializeOwned + 'static,
     H: BatchItemHandler<D> + 'static,
@@ -55,8 +61,11 @@ where
 }
 
 /// Spawn with a custom poll interval.
-pub fn spawn_with_interval<D, H>(app_handle: AppHandle, handler: H, poll_interval: Duration)
-where
+pub fn spawn_with_interval<D, H>(
+    app_handle: AppHandle<impl Runtime>,
+    handler: H,
+    poll_interval: Duration,
+) where
     D: Clone + Send + Sync + Serialize + serde::de::DeserializeOwned + 'static,
     H: BatchItemHandler<D> + 'static,
 {
@@ -65,7 +74,33 @@ where
     });
 }
 
-async fn run_loop<D, H>(app_handle: AppHandle, handler: H, poll_interval: Duration)
+/// Run `future` to its end. A panic inside it comes back as an error.
+async fn catch_panic<T>(future: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(move |cx| {
+        catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx)))
+            .unwrap_or_else(|panic| Poll::Ready(Err(panic_error(panic.as_ref()))))
+    })
+    .await
+}
+
+fn panic_error(panic: &(dyn Any + Send)) -> anyhow::Error {
+    let text = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    anyhow::anyhow!("Item handler panicked: {text}")
+}
+
+/// Whether an item needs no more work in this run. `Running` is not finished:
+/// no other executor shares the queue, so an item found in that state was
+/// interrupted earlier.
+fn is_finished(status: &BatchItemStatus) -> bool {
+    !matches!(status, BatchItemStatus::Pending | BatchItemStatus::Running)
+}
+
+async fn run_loop<D, H>(app_handle: AppHandle<impl Runtime>, handler: H, poll_interval: Duration)
 where
     D: Clone + Send + Sync + Serialize + serde::de::DeserializeOwned + 'static,
     H: BatchItemHandler<D>,
@@ -92,7 +127,7 @@ where
 }
 
 async fn process_batch_job<D, H>(
-    app_handle: &AppHandle,
+    app_handle: &AppHandle<impl Runtime>,
     queue: &BatchQueue<D>,
     handler: &H,
     job: &BatchJob<D>,
@@ -118,13 +153,17 @@ async fn process_batch_job<D, H>(
     );
 
     let total = job.items.len();
-    let mut completed_count: usize = 0;
+    // After `retry_failed` only the failed items are pending again. The others
+    // keep their result.
+    let (finished, unfinished): (Vec<_>, Vec<_>) =
+        job.items.iter().partition(|item| is_finished(&item.status));
+    let mut completed_count: usize = finished.len();
 
-    for item in &job.items {
+    for item in unfinished {
         // Check if the item or job was cancelled
         if let Some(current_job) = queue.get_job(&job_id) {
             if let Some(ci) = current_job.items.iter().find(|i| i.id == item.id) {
-                if ci.status == BatchItemStatus::Cancelled {
+                if is_finished(&ci.status) {
                     completed_count += 1;
                     continue;
                 }
@@ -135,9 +174,12 @@ async fn process_batch_job<D, H>(
         }
 
         // Check overwrite/skip policy
-        if job.overwrite_policy == OverwritePolicy::Skip
-            && handler.should_skip(&item.data, &job.operation)
-        {
+        let should_skip = if job.overwrite_policy == OverwritePolicy::Skip {
+            catch_panic(async { Ok(handler.should_skip(&item.data, &job.operation)) }).await
+        } else {
+            Ok(false)
+        };
+        if matches!(should_skip, Ok(true)) {
             let _ = queue.update_item(
                 &job_id,
                 &item.id,
@@ -175,9 +217,17 @@ async fn process_batch_job<D, H>(
 
         // Process the item
         let start = Instant::now();
-        let result = handler
-            .process(&item.data, &job.resource_key, &job.operation)
-            .await;
+        let result = match should_skip {
+            Ok(_) => {
+                catch_panic(async {
+                    handler
+                        .process(&item.data, &job.resource_key, &job.operation)
+                        .await
+                })
+                .await
+            }
+            Err(panic) => Err(panic),
+        };
         let duration_ms = start.elapsed().as_millis() as u64;
 
         let (status, error) = match result {

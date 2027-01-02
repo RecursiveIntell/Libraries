@@ -6,12 +6,12 @@ use crate::{LiveEvent, LiveHub};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -70,7 +70,7 @@ impl Drop for UnixLiveClientHandle {
     }
 }
 
-/// Start a read-only live client.
+/// Start a read-only live client. It connects again when the collector restarts.
 pub fn start_unix_live_client(
     path: impl AsRef<Path>,
     capacity: usize,
@@ -92,28 +92,20 @@ pub fn start_unix_live_client(
 }
 
 fn live_client_loop(path: PathBuf, tx: SyncSender<LiveEvent>, stop: Arc<AtomicBool>) {
-    let mut stream = loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        match UnixStream::connect(&path) {
-            Ok(stream) => break stream,
-            Err(_) => thread::sleep(Duration::from_millis(100)),
-        }
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    // The collector can come later than the viewer, and be restarted under it.
     while !stop.load(Ordering::Acquire) {
-        match read_frame::<LiveEvent>(&mut stream) {
-            Ok(event) => {
-                if tx.try_send(event).is_err() {
-                    // The bounded UI queue is full. The next cursor exposes the gap.
-                    break;
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+            while let Ok(event) = read_frame::<LiveEvent>(&mut stream, &stop) {
+                match tx.try_send(event) {
+                    // When the viewer is too slow this event is lost to it. The
+                    // gap in the cursors shows that.
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => return,
                 }
             }
-            Err(LiveIpcError::Io(error))
-                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
-            Err(_) => break,
         }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -228,9 +220,12 @@ fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<(), L
     Ok(())
 }
 
-fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> Result<T, LiveIpcError> {
+fn read_frame<T: DeserializeOwned>(
+    stream: &mut UnixStream,
+    stop: &AtomicBool,
+) -> Result<T, LiveIpcError> {
     let mut header = [0u8; 4];
-    stream.read_exact(&mut header)?;
+    crate::read_fully(stream, &mut header, stop)?;
     let length = u32::from_be_bytes(header) as usize;
     if length == 0 || length > MAX_LIVE_FRAME_BYTES {
         return Err(LiveIpcError::Io(std::io::Error::new(
@@ -239,7 +234,7 @@ fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> Result<T, LiveIpc
         )));
     }
     let mut payload = vec![0u8; length];
-    stream.read_exact(&mut payload)?;
+    crate::read_fully(stream, &mut payload, stop)?;
     Ok(serde_json::from_slice(&payload)?)
 }
 

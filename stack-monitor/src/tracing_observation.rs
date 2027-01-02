@@ -31,11 +31,7 @@ impl TracingObservationLayer {
     }
 
     fn accepts(&self, target: &str) -> bool {
-        self.prefixes.is_empty()
-            || self
-                .prefixes
-                .iter()
-                .any(|prefix| target.starts_with(prefix))
+        crate::target_matches(target, &self.prefixes)
     }
 }
 

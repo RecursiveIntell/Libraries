@@ -10,7 +10,7 @@ use super::{Backend, LlmRequest, LlmResponse, ProviderMeta, Role};
 use crate::constraints::GenerationConstraint;
 use crate::error::Result;
 use crate::payload::TokenUsage;
-use crate::streaming::StreamingDecoder;
+use crate::streaming::{is_ollama_end, StreamWatch, StreamingDecoder};
 use crate::PipelineError;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -92,7 +92,7 @@ impl OllamaBackend {
             "model": request.model,
             "prompt": request.prompt,
             "stream": stream,
-            "options": Self::build_options(request, None),
+            "options": Self::build_options(request, request.max_tokens_limit),
         });
         if request.config.json_mode {
             body["format"] = json!("json");
@@ -132,7 +132,7 @@ impl OllamaBackend {
             "model": request.model,
             "messages": messages,
             "stream": stream,
-            "options": Self::build_options(request, None),
+            "options": Self::build_options(request, request.max_tokens_limit),
         });
         if request.config.json_mode {
             body["format"] = json!("json");
@@ -165,9 +165,7 @@ impl OllamaBackend {
         if let Some(timeout) = request_timeout {
             req = req.timeout(timeout);
         }
-        let resp = req.send().await.map_err(|e| {
-            PipelineError::Other(format!("Failed to connect to LLM at {}: {}", url, e))
-        })?;
+        let resp = req.send().await.map_err(PipelineError::Request)?;
 
         let status = resp.status().as_u16();
 
@@ -331,9 +329,7 @@ impl Backend for OllamaBackend {
         if let Some(timeout) = request.request_timeout {
             req = req.timeout(timeout);
         }
-        let resp = req.send().await.map_err(|e| {
-            PipelineError::Other(format!("Failed to connect to LLM at {}: {}", url, e))
-        })?;
+        let resp = req.send().await.map_err(PipelineError::Request)?;
 
         let status = resp.status().as_u16();
 
@@ -355,32 +351,10 @@ impl Backend for OllamaBackend {
         let mut decoder = StreamingDecoder::new();
         let mut accumulated = String::new();
         let mut last_metadata = None;
+        let mut watch = StreamWatch::default();
 
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(PipelineError::Request)?;
-            for json_val in decoder.decode(&chunk) {
-                let token_str = if use_chat {
-                    json_val
-                        .get("message")
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                } else {
-                    json_val.get("response").and_then(|r| r.as_str())
-                };
-                if let Some(t) = token_str {
-                    if !t.is_empty() {
-                        accumulated.push_str(t);
-                        on_token(t.to_string());
-                    }
-                }
-                if json_val.get("done").and_then(|v| v.as_bool()) == Some(true) {
-                    last_metadata = Self::extract_metadata(&json_val);
-                }
-            }
-        }
-
-        // Flush remaining buffer
-        if let Some(json_val) = decoder.flush() {
+        let mut take_line = |json_val: Value| -> Result<()> {
+            watch.frame(&json_val, is_ollama_end(&json_val))?;
             let token_str = if use_chat {
                 json_val
                     .get("message")
@@ -395,10 +369,24 @@ impl Backend for OllamaBackend {
                     on_token(t.to_string());
                 }
             }
-            if json_val.get("done").and_then(|v| v.as_bool()) == Some(true) {
+            if is_ollama_end(&json_val) {
                 last_metadata = Self::extract_metadata(&json_val);
             }
+            Ok(())
+        };
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(PipelineError::Request)?;
+            for json_val in decoder.decode(&chunk) {
+                take_line(json_val)?;
+            }
         }
+
+        // Flush remaining buffer
+        if let Some(json_val) = decoder.flush() {
+            take_line(json_val)?;
+        }
+        watch.finish()?;
 
         let usage_metadata = last_metadata.clone();
         Ok(LlmResponse {
