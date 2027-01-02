@@ -10,6 +10,7 @@ Crate-agnostic governed context compaction for AI agents.
 - a `ContextAllocationPlanV1`
 - a structured loss/anchor report
 - exact fallback records recoverable by item id
+- tool calls kept with their results, and recoverable with their arguments (`metadata.tool_calls`, `metadata.tool_call_id`)
 - searchable file-backed receipt storage
 - recall-quality filters for speculative memory and artifact-pack noise
 - CLI commands usable from any host agent
@@ -68,7 +69,8 @@ Receipts and records:
 
 Policy controls:
 
-- `BudgetMode::SoftWarn` — current safety-first behavior, warn if budget is exceeded
+- `protect_last_n` — the most recent messages that stay word for word. Together they take at most half of the target; the newest step may take more
+- `BudgetMode::SoftWarn` — current safety-first behavior, warn if budget is exceeded. V2 receipts are planned to fit in this mode too, and warn only when the instructions, the latest request and the newest step alone are over the target
 - `BudgetMode::HardCascade` — shrink/remove summary to fit when exact-preserve content allows it; emits `hard budget not met` when protected content itself overflows
 - `BudgetMode::FailClosed` — refuse when required exact content cannot fit
 - `TokenCounterKind::ApproxChars` — explicit char/4 estimator recorded in receipts
