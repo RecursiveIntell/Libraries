@@ -106,6 +106,12 @@ impl AgentGraph {
 
     /// Resume execution from an interrupt checkpoint.
     ///
+    /// Goes on where the run paused: with the step it paused before, with the
+    /// steps that follow the one it paused after, or with the step that raised
+    /// the interrupt itself. If that was one of several parallel steps, they all
+    /// run again. Should the graph pause again, this returns an `InterruptError`;
+    /// use [`Self::resume_with_interrupt`] to go on from there too.
+    ///
     /// Validates that the graph topology hasn't changed since the checkpoint
     /// was taken. Returns `CheckpointMismatch` if the graph hash differs.
     /// Use [`Self::resume_force`] to skip this check.
@@ -115,6 +121,14 @@ impl AgentGraph {
         config: GraphConfig,
         checkpoint: crate::interrupt::InterruptCheckpoint,
     ) -> Result<AgentState> {
+        self.check_same_graph(&checkpoint)?;
+        self.resume_run(state, config, checkpoint).await
+    }
+
+    pub(crate) fn check_same_graph(
+        &self,
+        checkpoint: &crate::interrupt::InterruptCheckpoint,
+    ) -> Result<()> {
         if let Some(ref saved_hash) = checkpoint.graph_hash {
             let current_hash = self.compute_graph_hash();
             if *saved_hash != current_hash {
@@ -124,8 +138,7 @@ impl AgentGraph {
                 });
             }
         }
-        self.execute_with_config(&checkpoint.resume_node, state, config)
-            .await
+        Ok(())
     }
 
     /// Resume execution from an interrupt checkpoint without validating graph topology.
@@ -135,8 +148,7 @@ impl AgentGraph {
         config: GraphConfig,
         checkpoint: crate::interrupt::InterruptCheckpoint,
     ) -> Result<AgentState> {
-        self.execute_with_config(&checkpoint.resume_node, state, config)
-            .await
+        self.resume_run(state, config, checkpoint).await
     }
 
     /// Get current state from checkpointer.
@@ -267,7 +279,8 @@ impl AgentGraph {
 #[async_trait::async_trait]
 impl Node for AgentGraph {
     async fn execute(&self, state: &AgentState, config: &GraphConfig) -> Result<NodeOutput> {
-        let subgraph_state = state.fork().await;
+        let subgraph_state = state.fork_subgraph().await?;
+        let before = subgraph_state.export().await;
 
         let start = if self.edges.contains_key(START) {
             START
@@ -296,10 +309,7 @@ impl Node for AgentGraph {
             .execute_with_config(start, subgraph_state, config.clone())
             .await?;
 
-        let result_data = result.export().await;
-        for (key, value) in result_data {
-            state.set(&key, value).await?;
-        }
+        state.merge_subgraph(&before, &result).await?;
 
         Ok(NodeOutput::Done)
     }

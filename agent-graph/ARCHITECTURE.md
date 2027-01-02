@@ -160,7 +160,7 @@ struct Interrupt {
 4. Execution pauses, returns `ExecutionResult::Interrupted`.
 5. Caller injects response data into state.
 6. Caller calls `graph.resume(state, config, checkpoint)`.
-7. Runtime loads checkpoint, validates correlation_id, continues from interrupted node.
+7. Runtime checks the graph hash and continues with the checkpoint's `active_nodes`. Steps up to `resume_node` are not paused before again.
 
 ### Legacy Interrupt
 Existing `InterruptConfig` (interrupt_before/after) continues to work via `AgentGraphError::InterruptError`.

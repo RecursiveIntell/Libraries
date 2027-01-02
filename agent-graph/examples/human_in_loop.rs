@@ -31,6 +31,11 @@ async fn main() -> Result<()> {
             node!(|state| async move {
                 println!("[review] Reviewing document...");
                 let doc: String = state.get("document").await?;
+                let note: String = state
+                    .get_opt("human_note")
+                    .await?
+                    .unwrap_or_else(|| "(none)".to_string());
+                println!("[review] Human note: {}", note);
                 // Simulate a review pass that adds annotations
                 let reviewed = format!("{} [Reviewed: looks good]", doc);
                 state.set("document", reviewed).await?;
@@ -69,11 +74,11 @@ async fn main() -> Result<()> {
         .execute_with_interrupt("draft", state, GraphConfig::new())
         .await;
 
-    let resumed_state = match result {
+    let (state, checkpoint) = match result {
         ExecutionResult::Interrupted {
             state,
             node,
-            checkpoint_data,
+            checkpoint_data: Some(checkpoint),
             ..
         } => {
             println!("\nExecution interrupted before node '{}'.", node);
@@ -82,10 +87,7 @@ async fn main() -> Result<()> {
             let doc: String = state.get("document").await?;
             println!("  Current status : {}", status);
             println!("  Document so far: {}", doc);
-
-            if let Some(ref cp) = checkpoint_data {
-                println!("  Resume node    : {}", cp.resume_node);
-            }
+            println!("  Resume node    : {}", checkpoint.resume_node);
 
             println!("\n  (A human would inspect the draft here and decide to proceed.)\n");
 
@@ -93,61 +95,26 @@ async fn main() -> Result<()> {
             // human adding a note.
             state.set("human_note", "Approved by reviewer.").await?;
 
-            state
-        }
-        ExecutionResult::Complete(_) => {
-            println!("ERROR: Expected an interrupt but the graph completed.");
-            return Ok(());
+            (state, checkpoint)
         }
         ExecutionResult::Failed { error, .. } => {
             eprintln!("ERROR: Graph execution failed: {error}");
             return Err(error);
         }
+        _ => {
+            println!("ERROR: Expected an interrupt but the graph completed.");
+            return Ok(());
+        }
     };
 
     // ---------------------------------------------------------------
-    // Second run: resume from the "review" node with the state that
-    // was captured at the interrupt point (including human edits).
-    // We use execute_with_config to bypass the interrupt on resume.
+    // Second run: resume the same graph with the state that was
+    // captured at the interrupt point (including human edits).
     // ---------------------------------------------------------------
 
     println!("--- Run 2: Resume from 'review' (completing the workflow) ---\n");
 
-    // Build a graph without the interrupt so the review node runs.
-    let resume_graph = AgentGraph::builder()
-        .add_node(
-            "review",
-            node!(|state| async move {
-                println!("[review] Reviewing document...");
-                let doc: String = state.get("document").await?;
-                let note: String = state
-                    .get_opt("human_note")
-                    .await?
-                    .unwrap_or_else(|| "(none)".to_string());
-                println!("[review] Human note: {}", note);
-                let reviewed = format!("{} [Reviewed: looks good]", doc);
-                state.set("document", reviewed).await?;
-                state.set("status", "reviewed").await?;
-                println!("[review] Review complete.");
-                Ok(())
-            }),
-        )
-        .add_node(
-            "finalize",
-            node!(|state| async move {
-                println!("[finalize] Finalizing document...");
-                let doc: String = state.get("document").await?;
-                let finalized = format!("{} [Final version]", doc);
-                state.set("document", finalized).await?;
-                state.set("status", "finalized").await?;
-                println!("[finalize] Document finalized.");
-                Ok(())
-            }),
-        )
-        .add_edge("review", "finalize")
-        .build()?;
-
-    let final_state = resume_graph.execute("review", resumed_state).await?;
+    let final_state = graph.resume(state, GraphConfig::new(), checkpoint).await?;
 
     // ---------------------------------------------------------------
     // Print the final results

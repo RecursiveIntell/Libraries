@@ -86,9 +86,6 @@ impl Node for LlmNode {
             .get_opt::<Value>(&self.input_key)
             .await?
             .unwrap_or(Value::Null);
-        let rendered = self
-            .prompt
-            .replace("{input}", &serde_json::to_string(&input)?);
         let model = self.model.as_deref().unwrap_or(&self.default_model);
         let mut config = LlmConfig::default().with_json_mode(self.json_mode);
         if let Some(tokens) = self.max_tokens {
@@ -100,7 +97,10 @@ impl Node for LlmNode {
             })?;
             config = config.with_constraint(GenerationConstraint::JsonSchema(schema));
         }
-        let mut call = LlmCall::new(&self.id, rendered)
+        // The call fills in `{input}`, so the input must not be in the template
+        // yet: an `{input}` in the data itself would be filled in as well.
+        let input = Value::String(serde_json::to_string(&input)?);
+        let mut call = LlmCall::new(&self.id, &self.prompt)
             .with_model(model)
             .with_timeout(std::time::Duration::from_millis(self.timeout_ms));
         if let Some(n) = self.best_of_n {
@@ -177,10 +177,6 @@ impl Node for TransformNode {
 }
 
 async fn apply_transform(state: &AgentState, op: &TransformOp) -> Result<()> {
-    let current = state
-        .get_opt::<Value>(&op.path)
-        .await?
-        .unwrap_or(Value::Null);
     match op.op.as_str() {
         "set" => state.set_raw(&op.path, op.value.clone()).await?,
         "copy" => {
@@ -195,27 +191,35 @@ async fn apply_transform(state: &AgentState, op: &TransformOp) -> Result<()> {
             state.remove(&op.path).await;
         }
         "increment" => {
-            let a = current.as_f64().unwrap_or(0.0);
             let b = op.value.as_f64().unwrap_or(1.0);
-            state.set_raw(&op.path, serde_json::json!(a + b)).await?;
+            change(state, &op.path, |current| {
+                serde_json::json!(current.as_f64().unwrap_or(0.0) + b)
+            })
+            .await?;
         }
         "append" => {
-            let mut out = match current {
-                Value::Array(v) => v,
-                Value::Null => vec![],
-                v => vec![v],
-            };
-            out.push(op.value.clone());
-            state.set_raw(&op.path, Value::Array(out)).await?;
+            change(state, &op.path, |current| {
+                let mut out = match current {
+                    Value::Array(v) => v,
+                    Value::Null => vec![],
+                    v => vec![v],
+                };
+                out.push(op.value.clone());
+                Value::Array(out)
+            })
+            .await?;
         }
         "merge" | "merge_object" => {
-            let mut out = current.as_object().cloned().unwrap_or_default();
             let add = op
                 .value
                 .as_object()
                 .ok_or_else(|| AgentGraphError::StateError("merge value must be object".into()))?;
-            out.extend(add.clone());
-            state.set_raw(&op.path, Value::Object(out)).await?;
+            change(state, &op.path, |current| {
+                let mut out = current.as_object().cloned().unwrap_or_default();
+                out.extend(add.clone());
+                Value::Object(out)
+            })
+            .await?;
         }
         "select" => {
             let mut out = Map::new();
@@ -227,16 +231,21 @@ async fn apply_transform(state: &AgentState, op: &TransformOp) -> Result<()> {
             state.set_raw(&op.path, Value::Object(out)).await?;
         }
         "compare" => {
+            let current = state
+                .get_opt::<Value>(&op.path)
+                .await?
+                .unwrap_or(Value::Null);
             state
                 .set_raw(&op.path, Value::Bool(current == op.value))
                 .await?
         }
         "format" => {
-            let mut text = op.template.clone().unwrap_or_default();
+            let mut values = Vec::new();
             for key in &op.values {
                 let v = state.get_opt::<Value>(key).await?.unwrap_or(Value::Null);
-                text = text.replace(&format!("{{{key}}}"), value_text(&v).as_str());
+                values.push((format!("{{{key}}}"), value_text(&v)));
             }
+            let text = fill_in(op.template.as_deref().unwrap_or_default(), &values);
             state.set_raw(&op.path, Value::String(text)).await?;
         }
         other => {
@@ -246,6 +255,35 @@ async fn apply_transform(state: &AgentState, op: &TransformOp) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Change a value in place, so that parallel nodes that change the same one each
+/// add to it once.
+async fn change(state: &AgentState, path: &str, f: impl FnOnce(Value) -> Value) -> Result<()> {
+    if state.contains(path).await {
+        state.update(path, f).await
+    } else {
+        state.set_raw(path, f(Value::Null)).await
+    }
+}
+
+/// Replace each placeholder in `template`. Text that is filled in is not searched
+/// again, so it may contain a placeholder itself.
+fn fill_in(template: &str, values: &[(String, String)]) -> String {
+    let mut text = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        text.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if let Some((placeholder, value)) = values.iter().find(|(p, _)| rest.starts_with(p)) {
+            text.push_str(value);
+            rest = &rest[placeholder.len()..];
+        } else {
+            text.push('{');
+            rest = &rest[1..];
+        }
+    }
+    text + rest
 }
 
 fn value_text(value: &Value) -> String {

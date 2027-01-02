@@ -161,6 +161,8 @@ Without a registered reducer, a later write replaces the previous value. Built-i
 
 Reducers are correctness controls, not presentation helpers: concurrent branches must have an explicit merge policy when write order is not the business rule.
 
+`set` passes its value through the key's reducer. When parallel branches or a subgraph end, each of their updates goes through the parent's reducer once. A branch that changes a value in place with `update` passes on only the difference, if the reducer can tell it (`Reducer::difference`; the built-in ones can). `set_raw` bypasses the reducer on the spot, but the merge gives the whole raw value to it, so in a branch write only what the branch adds. A step that is retried starts with these keys as they were before its first try; keys without a reducer keep what the failed try wrote.
+
 ## Execution controls
 
 The builder defaults to cycle detection and a maximum of 100 graph iterations. Configure limits explicitly when the workflow has a known bound:
@@ -201,12 +203,24 @@ let graph = AgentGraph::builder()
     .build()?;
 ```
 
-An interrupt carries the current state, node, optional interrupt value, and an `InterruptCheckpoint`. Normal `resume` validates the saved graph topology hash before continuing. `resume_force` skips that topology check and is therefore an explicit escape hatch, not the default recovery path.
+An interrupt carries the current state, node, optional interrupt value, and an `InterruptCheckpoint`. `resume` goes on from there, on the same graph:
+
+- after a pause before a node, with that node;
+- after a pause after a node, with the nodes that follow it;
+- after a pause that a node raised itself with `interrupt(..)`, with that node again, so check the state for the answer first.
+
+When parallel nodes are configured to pause before they run, each one pauses on its own. When one of several parallel nodes raises a pause itself, the results of the others are dropped and the whole round runs again.
+
+`resume` returns an `InterruptError` when the graph pauses once more; `resume_with_interrupt` returns an `ExecutionResult` with the next checkpoint instead. A pause inside a subgraph is not kept: the subgraph starts over when the parent is resumed.
+
+Normal `resume` validates the saved graph topology hash before continuing. `resume_force` skips that topology check and is therefore an explicit escape hatch, not the default recovery path.
 
 There are two persistence abstractions:
 
 - `CheckpointSaver`: the older thread/superstep-oriented interface used by `get_state`, `get_state_history`, and `update_state`;
 - `CheckpointStore`: the granular run/attempt-oriented interface used for durable run IDs and per-attempt recording.
+
+`SqliteCheckpointStore` marks runs whose program is gone as interrupted when it is opened. Runs of a store that is still open are left alone; such a store keeps a small `<database>-runs-<id>` file beside the database.
 
 If a configured durable store cannot create a run, the error is returned. The runtime does not silently replace a failed durable identity operation with a random local ID.
 

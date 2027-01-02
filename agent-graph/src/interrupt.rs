@@ -71,13 +71,14 @@ pub enum ExecutionResult {
 /// Data needed to resume from an interrupt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterruptCheckpoint {
-    /// The node to resume from
+    /// The node that the pause is about
     pub resume_node: String,
-    /// Whether to re-execute the node or continue to next
+    /// Whether that node still has to run (a pause before it, or one that it
+    /// raised itself) or is done (a pause after it)
     pub resume_before: bool,
-    /// The iteration count at interrupt
+    /// The number of rounds done at the pause
     pub iteration: usize,
-    /// Active nodes in current superstep
+    /// The nodes to go on with. When empty, the run goes on with `resume_node`.
     pub active_nodes: Vec<String>,
     /// Hash of the graph topology at checkpoint time.
     /// Used to detect graph-definition drift on resume.
