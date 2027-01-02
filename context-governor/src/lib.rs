@@ -2543,13 +2543,38 @@ fn assemble_compacted_messages(
         generated_summary_index = out.len();
         out.push(summary_message(plan, summary));
     }
-    let role_at = |index: Option<usize>| Some(out.get(index?)?.role.as_str());
-    let role = choose_summary_role(
-        role_at(generated_summary_index.checked_sub(1)),
-        role_at(Some(generated_summary_index + 1)),
-    );
-    out[generated_summary_index].role = role.to_string();
+    let generated_summary_index = settle_summary(&mut out, generated_summary_index);
     (out, checks, generated_summary_index)
+}
+
+/// Give the summary a place and a role in which it stays a message of its own.
+///
+/// A host merges a message into the one before it when both have the same role,
+/// and a summary that became part of another message can't be told from it any
+/// more: the next pass would keep it and add one. Between a question and its
+/// answer no role is free, so the summary goes before the question then. Next
+/// to an assistant message it is a user message. Returns its index.
+fn settle_summary(messages: &mut [Message], mut index: usize) -> usize {
+    let roles = messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>();
+    let role_at = |index: Option<usize>| roles.get(index?).copied();
+    let mut previous = role_at(index.checked_sub(1));
+    let mut next = role_at(Some(index + 1));
+    let between_question_and_answer = (previous, next) == (Some("user"), Some("assistant"));
+    if between_question_and_answer {
+        previous = role_at(index.checked_sub(2));
+        next = Some("user");
+    }
+    let role = if [previous, next].contains(&Some("assistant")) {
+        "user"
+    } else {
+        "assistant"
+    };
+    messages[index].role = role.to_string();
+    if between_question_and_answer {
+        messages.swap(index - 1, index);
+        index -= 1;
+    }
+    index
 }
 
 fn summary_message(plan: &ContextAllocationPlanV1, summary: &str) -> Message {
@@ -2559,15 +2584,6 @@ fn summary_message(plan: &ContextAllocationPlanV1, summary: &str) -> Message {
         content: summary.to_string(),
         name: Some("context_governor".to_string()),
         metadata: BTreeMap::from([("compressed_summary".to_string(), Value::Bool(true))]),
-    }
-}
-
-/// A host merges two assistant messages in a row, and a summary that was merged
-/// with a call can't be told from it any more. Next to one it is a user message.
-fn choose_summary_role(previous: Option<&str>, next: Option<&str>) -> &'static str {
-    match (previous, next) {
-        (Some("assistant"), _) | (_, Some("assistant")) => "user",
-        _ => "assistant",
     }
 }
 

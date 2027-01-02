@@ -187,12 +187,12 @@ impl Chat {
         }
         assert_eq!(after[0], before[0], "the instructions stay first");
         let at = after.iter().position(is_summary).unwrap();
-        for neighbour in [after.get(at - 1), after.get(at + 1)].into_iter().flatten() {
-            assert!(
-                after[at].role != "assistant" || neighbour.role != "assistant",
-                "pass {pass}: a host would merge the summary into another message"
-            );
-        }
+        let role_at = |index: usize| after.get(index).map(|message| message.role.as_str());
+        assert!(
+            role_at(at - 1) != role_at(at)
+                && (role_at(at) == Some("user") || role_at(at + 1) != Some("assistant")),
+            "pass {pass}: a host would merge the summary into another message"
+        );
         let without_ids = |message: &Message| (message.role.clone(), message.content.clone());
         assert_eq!(
             without_ids(after.last().unwrap()),
