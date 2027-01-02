@@ -2,7 +2,7 @@
 
 use crate::checkpoint::Checkpoint;
 use crate::checkpoint_store::{CheckpointStore, RunStatus, RunSummary};
-use crate::command::{Navigation, NodeOutput};
+use crate::command::{Navigation, NodeOutput, SendOp};
 use crate::config::GraphConfig;
 use crate::edge::EdgeType;
 use crate::error::{AgentGraphError, CheckpointStoreOperation, Result};
@@ -13,8 +13,9 @@ use crate::retry::RetryPolicy;
 use crate::router::RouterOutput;
 use crate::state::AgentState;
 use crate::stream::StreamEvent;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,6 +29,65 @@ fn checkpoint_store_error(
         operation,
         message: error.to_string(),
     }
+}
+
+/// State key that holds the steps a paused run still has to do, if a
+/// [`Navigation::Send`] gave any of them input of its own. Resuming takes it out.
+const PENDING_SENDS: &str = "__pending_sends__";
+
+/// A step of the next round.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PlannedStep {
+    node: String,
+    /// Values that only this step sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input: Option<HashMap<String, Value>>,
+}
+
+impl From<String> for PlannedStep {
+    fn from(node: String) -> Self {
+        Self { node, input: None }
+    }
+}
+
+impl From<SendOp> for PlannedStep {
+    fn from(op: SendOp) -> Self {
+        Self {
+            node: op.node,
+            input: Some(op.state),
+        }
+    }
+}
+
+fn step_names(steps: &[PlannedStep]) -> Vec<String> {
+    steps.iter().map(|step| step.node.clone()).collect()
+}
+
+/// Where a run begins.
+enum RunStart {
+    Node(String),
+    Paused(InterruptCheckpoint),
+}
+
+/// Where a run paused.
+struct PausePoint {
+    /// The step that the pause is about.
+    step: String,
+    /// Whether that step still has to run.
+    before: bool,
+    iteration: usize,
+    /// The steps to go on with.
+    steps: Vec<String>,
+}
+
+/// What a finished parallel branch hands back.
+struct BranchResult {
+    index: usize,
+    name: String,
+    /// The branch's state as its step found it.
+    before: HashMap<String, Value>,
+    state: AgentState,
+    output: NodeOutput,
 }
 
 /// Execution-related methods on AgentGraph.
@@ -65,11 +125,22 @@ impl AgentGraph {
         state: AgentState,
         config: GraphConfig,
     ) -> (Result<AgentState>, RunSummary) {
+        let start = RunStart::Node(start_node.to_string());
+        let (result, summary, _) = self.run_from(start, state, config).await;
+        (result, summary)
+    }
+
+    async fn run_from(
+        &self,
+        start: RunStart,
+        state: AgentState,
+        config: GraphConfig,
+    ) -> (Result<AgentState>, RunSummary, Option<PausePoint>) {
         self.register_reducers_on_state(&state).await;
         let trace_ctx = config.resolve_trace_ctx();
         let run_id = match self.create_run_id().await {
             Ok(run_id) => run_id,
-            Err(error) => return (Err(error), self.unstarted_run_summary(trace_ctx)),
+            Err(error) => return (Err(error), self.unstarted_run_summary(trace_ctx), None),
         };
         let event_sink = self.resolve_event_sink(None);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -87,9 +158,10 @@ impl AgentGraph {
             total_attempts: 0,
             failed_attempts: 0,
             executed_nodes: HashSet::new(),
+            paused: None,
         };
 
-        executor.execute(start_node).await
+        executor.execute(start).await
     }
 
     /// Execute the graph with a runtime config.
@@ -110,37 +182,49 @@ impl AgentGraph {
         state: AgentState,
         config: GraphConfig,
     ) -> ExecutionResult {
-        self.register_reducers_on_state(&state).await;
+        self.run_interruptible(RunStart::Node(start_node.to_string()), state, config)
+            .await
+    }
+
+    /// Resume from an interrupt without checking the graph's topology.
+    pub(crate) async fn resume_run(
+        &self,
+        state: AgentState,
+        config: GraphConfig,
+        checkpoint: InterruptCheckpoint,
+    ) -> Result<AgentState> {
+        let (result, _summary, _) = self
+            .run_from(RunStart::Paused(checkpoint), state, config)
+            .await;
+        result
+    }
+
+    /// Resume execution from an interrupt checkpoint, with interrupt support.
+    ///
+    /// Like [`resume`](Self::resume), for a graph that may pause again: the next
+    /// pause comes back as [`ExecutionResult::Interrupted`], with a checkpoint to
+    /// resume from.
+    pub async fn resume_with_interrupt(
+        &self,
+        state: AgentState,
+        config: GraphConfig,
+        checkpoint: InterruptCheckpoint,
+    ) -> ExecutionResult {
+        if let Err(error) = self.check_same_graph(&checkpoint) {
+            return ExecutionResult::Failed { error, state };
+        }
+        self.run_interruptible(RunStart::Paused(checkpoint), state, config)
+            .await
+    }
+
+    async fn run_interruptible(
+        &self,
+        start: RunStart,
+        state: AgentState,
+        config: GraphConfig,
+    ) -> ExecutionResult {
         let state_clone = state.clone();
-        let trace_ctx = config.resolve_trace_ctx();
-        let run_id = match self.create_run_id().await {
-            Ok(run_id) => run_id,
-            Err(error) => {
-                return ExecutionResult::Failed {
-                    error,
-                    state: state_clone,
-                }
-            }
-        };
-        let event_sink = self.resolve_event_sink(None);
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        let executor = GraphExecutor {
-            graph: self,
-            state,
-            config,
-            iteration: 0,
-            event_sink,
-            run_id,
-            trace_ctx,
-            cancel_flag: cancel,
-            started_at: chrono::Utc::now(),
-            total_attempts: 0,
-            failed_attempts: 0,
-            executed_nodes: HashSet::new(),
-        };
-
-        let (result, _summary) = executor.execute(start_node).await;
+        let (result, _summary, paused) = self.run_from(start, state, config).await;
         match result {
             Ok(final_state) => ExecutionResult::Complete(final_state),
             Err(AgentGraphError::InterruptError {
@@ -150,11 +234,11 @@ impl AgentGraph {
                 state: state_clone,
                 node: node.clone(),
                 interrupt_value: value.clone(),
-                checkpoint_data: Some(InterruptCheckpoint {
-                    resume_node: node.clone(),
-                    resume_before: false,
-                    iteration: 0,
-                    active_nodes: Vec::new(),
+                checkpoint_data: paused.map(|paused| InterruptCheckpoint {
+                    resume_node: paused.step,
+                    resume_before: paused.before,
+                    iteration: paused.iteration,
+                    active_nodes: paused.steps,
                     graph_hash: Some(self.compute_graph_hash()),
                 }),
             },
@@ -199,9 +283,10 @@ impl AgentGraph {
                 total_attempts: 0,
                 failed_attempts: 0,
                 executed_nodes: HashSet::new(),
+                paused: None,
             };
 
-            let (result, _summary) = executor.execute(&start).await;
+            let (result, _, _) = executor.execute(RunStart::Node(start)).await;
             result
         });
 
@@ -243,9 +328,10 @@ impl AgentGraph {
                 total_attempts: 0,
                 failed_attempts: 0,
                 executed_nodes: HashSet::new(),
+                paused: None,
             };
 
-            let (result, _summary) = executor.execute(&start).await;
+            let (result, _, _) = executor.execute(RunStart::Node(start)).await;
             result
         });
 
@@ -270,6 +356,7 @@ struct GraphExecutor<'a> {
     total_attempts: usize,
     failed_attempts: usize,
     executed_nodes: HashSet<String>,
+    paused: Option<PausePoint>,
 }
 
 impl<'a> GraphExecutor<'a> {
@@ -278,7 +365,10 @@ impl<'a> GraphExecutor<'a> {
         self.trace_ctx.to_legacy_trace_id().to_string()
     }
 
-    async fn execute(mut self, start_node: &str) -> (Result<AgentState>, RunSummary) {
+    async fn execute(
+        mut self,
+        start: RunStart,
+    ) -> (Result<AgentState>, RunSummary, Option<PausePoint>) {
         // Derive legacy trace_id once at the run-level compatibility boundary.
         let run_legacy_tid = self.legacy_trace_id();
 
@@ -290,7 +380,7 @@ impl<'a> GraphExecutor<'a> {
             graph_name: self.graph.graph_name.clone(),
         });
 
-        let mut result = self.execute_inner(start_node).await;
+        let mut result = self.execute_inner(start).await;
 
         // A configured checkpoint store is part of the execution contract.
         // Do not report success (or a durable failure) if its terminal state
@@ -334,24 +424,103 @@ impl<'a> GraphExecutor<'a> {
             trace_ctx: Some(self.trace_ctx.clone()),
         });
 
-        (result, summary)
+        (result, summary, self.paused)
     }
 
-    async fn execute_inner(&mut self, start_node: &str) -> Result<AgentState> {
-        let mut current_superstep = if start_node == START {
-            self.get_edge_targets(START).await?
-        } else {
-            vec![start_node.to_string()]
+    /// The first round of a run, and the steps in it whose "before" pause is
+    /// already answered.
+    async fn first_round(
+        &mut self,
+        start: RunStart,
+    ) -> Result<(Vec<PlannedStep>, HashSet<String>)> {
+        let sends = self.state.remove(PENDING_SENDS).await;
+        let checkpoint = match start {
+            RunStart::Node(node) if node == START => {
+                let targets = self.get_edge_targets(START).await?;
+                return Ok((
+                    targets.into_iter().map(PlannedStep::from).collect(),
+                    HashSet::new(),
+                ));
+            }
+            RunStart::Node(node) => return Ok((vec![node.into()], HashSet::new())),
+            RunStart::Paused(checkpoint) => checkpoint,
         };
 
-        let mut step_number: usize = 0;
+        self.iteration = checkpoint.iteration;
+        if checkpoint.active_nodes.is_empty() {
+            // Made by an earlier version, which recorded only the step.
+            let answered = HashSet::from([checkpoint.resume_node.clone()]);
+            return Ok((vec![checkpoint.resume_node.into()], answered));
+        }
+
+        // Steps are asked about in order, so those after the paused one haven't
+        // been asked about yet.
+        let asked = checkpoint
+            .active_nodes
+            .iter()
+            .position(|node| *node == checkpoint.resume_node)
+            .filter(|_| checkpoint.resume_before)
+            .map_or(0, |index| index + 1);
+        let answered = checkpoint.active_nodes[..asked].iter().cloned().collect();
+
+        let sends: Option<Vec<PlannedStep>> = match sends {
+            Some(sends) => Some(serde_json::from_value(sends)?),
+            None => None,
+        };
+        let steps = sends
+            .filter(|steps| step_names(steps) == checkpoint.active_nodes)
+            .unwrap_or_else(|| {
+                checkpoint
+                    .active_nodes
+                    .into_iter()
+                    .map(PlannedStep::from)
+                    .collect()
+            });
+        Ok((steps, answered))
+    }
+
+    /// Note where this run pauses, so that it can go on from there.
+    async fn pause_at(
+        &mut self,
+        step: &str,
+        before: bool,
+        mut steps: Vec<PlannedStep>,
+    ) -> Result<()> {
+        steps.retain(|step| step.node != END);
+        if steps.iter().any(|step| step.input.is_some()) {
+            self.state
+                .set_raw(PENDING_SENDS, serde_json::to_value(&steps)?)
+                .await?;
+        }
+        if steps.is_empty() {
+            steps.push(END.to_string().into());
+        }
+        self.paused = Some(PausePoint {
+            step: step.to_string(),
+            before,
+            iteration: if before {
+                self.iteration
+            } else {
+                self.iteration + 1
+            },
+            steps: step_names(&steps),
+        });
+        Ok(())
+    }
+
+    async fn execute_inner(&mut self, start: RunStart) -> Result<AgentState> {
+        let (mut current_superstep, mut answered) = self.first_round(start).await?;
+
+        // The limits count from here, also in a resumed run.
+        let first_iteration = self.iteration;
+        let mut step_number: usize = self.iteration;
         let max_iter = self.config.recursion_limit.min(self.graph.max_iterations);
 
         // Derive legacy trace_id once for all superstep-level events in this execution.
         let loop_legacy_tid = self.legacy_trace_id();
 
         loop {
-            current_superstep.retain(|n| n != END);
+            current_superstep.retain(|step| step.node != END);
 
             if current_superstep.is_empty() {
                 break;
@@ -363,17 +532,18 @@ impl<'a> GraphExecutor<'a> {
             }
 
             // Check max iterations
-            if self.iteration >= max_iter {
+            let iterations = self.iteration - first_iteration;
+            if iterations >= max_iter {
                 return Err(AgentGraphError::MaxIterationsExceeded {
-                    current: self.iteration,
+                    current: iterations,
                     max: max_iter,
                 });
             }
 
             // Cycle detection
-            if self.graph.enable_cycle_detection && step_number > max_iter * 2 {
+            if self.graph.enable_cycle_detection && iterations > max_iter * 2 {
                 return Err(AgentGraphError::CycleDetected {
-                    path: current_superstep.clone(),
+                    path: step_names(&current_superstep),
                 });
             }
 
@@ -383,13 +553,21 @@ impl<'a> GraphExecutor<'a> {
                 trace_id: loop_legacy_tid.clone(),
                 trace_ctx: Some(self.trace_ctx.clone()),
                 step: step_number,
-                nodes: current_superstep.clone(),
+                nodes: step_names(&current_superstep),
             });
 
             // Check interrupt_before
             if let Some(ref interrupt_cfg) = self.graph.interrupt_config {
-                for node_name in &current_superstep {
-                    if interrupt_cfg.should_interrupt_before(node_name) {
+                for PlannedStep {
+                    node: node_name, ..
+                } in &current_superstep
+                {
+                    if interrupt_cfg.should_interrupt_before(node_name)
+                        && !answered.contains(node_name)
+                    {
+                        self.pause_at(node_name, true, current_superstep.clone())
+                            .await?;
+
                         self.event_sink.emit(GraphEvent::InterruptRaised {
                             run_id: self.run_id.clone(),
                             trace_id: loop_legacy_tid.clone(),
@@ -409,7 +587,7 @@ impl<'a> GraphExecutor<'a> {
                                     iteration: self.iteration,
                                     state: self.state.snapshot().await,
                                     step_number,
-                                    active_nodes: current_superstep.clone(),
+                                    active_nodes: step_names(&current_superstep),
                                 };
                                 checkpointer.save(&cp).await.map_err(|error| {
                                     AgentGraphError::CheckpointError(format!(
@@ -441,49 +619,58 @@ impl<'a> GraphExecutor<'a> {
                 }
             }
 
-            // Execute the superstep
-            let mut next_nodes = Vec::new();
+            answered.clear();
 
-            if current_superstep.len() == 1 {
-                let node_name = &current_superstep[0];
-                let output = self.execute_single_node(node_name).await?;
+            // Execute the superstep
+            let mut next_nodes: Vec<PlannedStep> = Vec::new();
+
+            if let [PlannedStep { node, input: None }] = current_superstep.as_slice() {
+                let node_name = node.as_str();
+                let output = match self.execute_single_node(node_name).await {
+                    Ok(output) => output,
+                    Err(error) => {
+                        if matches!(error, AgentGraphError::InterruptError { .. }) {
+                            self.pause_at(node_name, true, current_superstep.clone())
+                                .await?;
+                        }
+                        return Err(error);
+                    }
+                };
                 let targets = self.resolve_output(node_name, output).await?;
                 next_nodes.extend(targets);
             } else {
                 // Parallel execution
-                let snapshot_data = self.state.export().await;
                 let mut join_set = tokio::task::JoinSet::new();
                 let max_parallelism = self.config.max_parallelism.max(1);
-                let mut pending = current_superstep.iter();
+                let mut pending = current_superstep.iter().enumerate();
 
-                for _ in 0..max_parallelism {
-                    let Some(node_name) = pending.next() else {
-                        break;
-                    };
-                    self.spawn_parallel_branch(&mut join_set, node_name).await?;
+                for (index, step) in pending.by_ref().take(max_parallelism) {
+                    self.spawn_parallel_branch(&mut join_set, index, step)
+                        .await?;
                 }
 
-                let mut branch_results = Vec::new();
-                let mut active_branches: std::collections::HashSet<String> = current_superstep
+                let mut branch_results: Vec<BranchResult> = Vec::new();
+                let mut active_branches: BTreeMap<usize, String> = current_superstep
                     .iter()
+                    .map(|step| step.node.clone())
+                    .enumerate()
                     .take(max_parallelism)
-                    .cloned()
                     .collect();
                 while let Some(result) = join_set.join_next().await {
                     let inner = result.map_err(|e| AgentGraphError::ExecutionError(e.to_string()));
                     let branch = match inner {
                         Ok(Ok(branch)) => {
-                            active_branches.remove(&branch.0);
+                            active_branches.remove(&branch.index);
                             branch
                         }
-                        Ok(Err(error)) => {
+                        Ok(Err((index, error))) => {
                             self.failed_attempts += 1;
                             // A branch failure is terminal for this superstep. Abort every
                             // still-running sibling and drain the JoinSet before returning so
                             // no task can continue producing effects after the parent fails.
                             join_set.abort_all();
                             while join_set.join_next().await.is_some() {}
-                            for node_id in active_branches {
+                            for node_id in active_branches.into_values() {
                                 self.event_sink.emit(GraphEvent::NodeEnd {
                                     run_id: self.run_id.clone(),
                                     trace_id: self.legacy_trace_id(),
@@ -500,13 +687,23 @@ impl<'a> GraphExecutor<'a> {
                                 trace_ctx: Some(self.trace_ctx.clone()),
                                 external_effects_may_have_escaped: true,
                             });
+                            // What the other branches did was not merged, so the
+                            // whole round runs again.
+                            if matches!(error, AgentGraphError::InterruptError { .. }) {
+                                self.pause_at(
+                                    &current_superstep[index].node,
+                                    true,
+                                    current_superstep.clone(),
+                                )
+                                .await?;
+                            }
                             return Err(error);
                         }
                         Err(error) => {
                             self.failed_attempts += 1;
                             join_set.abort_all();
                             while join_set.join_next().await.is_some() {}
-                            for node_id in active_branches {
+                            for node_id in active_branches.into_values() {
                                 self.event_sink.emit(GraphEvent::NodeEnd {
                                     run_id: self.run_id.clone(),
                                     trace_id: self.legacy_trace_id(),
@@ -528,34 +725,41 @@ impl<'a> GraphExecutor<'a> {
                     };
                     branch_results.push(branch);
 
-                    if let Some(node_name) = pending.next() {
-                        active_branches.insert(node_name.to_string());
-                        self.spawn_parallel_branch(&mut join_set, node_name).await?;
+                    if let Some((index, step)) = pending.next() {
+                        active_branches.insert(index, step.node.clone());
+                        self.spawn_parallel_branch(&mut join_set, index, step)
+                            .await?;
                     }
                 }
 
-                let order: HashMap<&str, usize> = current_superstep
-                    .iter()
-                    .enumerate()
-                    .map(|(index, node)| (node.as_str(), index))
-                    .collect();
-                branch_results.sort_by_key(|(name, _, _)| {
-                    order.get(name.as_str()).copied().unwrap_or(usize::MAX)
-                });
+                branch_results.sort_by_key(|branch| branch.index);
 
-                self.merge_parallel_states(&snapshot_data, &branch_results)
-                    .await?;
+                for branch in &branch_results {
+                    self.state
+                        .merge_branch(&branch.before, &branch.state)
+                        .await?;
+                }
 
-                for (name, _, output) in branch_results {
-                    let targets = self.resolve_output(&name, output).await?;
+                for branch in branch_results {
+                    let targets = self.resolve_output(&branch.name, branch.output).await?;
                     next_nodes.extend(targets);
                 }
             }
 
+            // Two branches that lead to the same step run it once. A step with
+            // input of its own is never the same as another.
+            let mut seen = HashSet::new();
+            next_nodes.retain(|step| step.input.is_some() || seen.insert(step.node.clone()));
+
             // Check interrupt_after
             if let Some(ref interrupt_cfg) = self.graph.interrupt_config {
-                for node_name in &current_superstep {
+                for PlannedStep {
+                    node: node_name, ..
+                } in &current_superstep
+                {
                     if interrupt_cfg.should_interrupt_after(node_name) {
+                        self.pause_at(node_name, false, next_nodes.clone()).await?;
+
                         if let Some(ref checkpointer) = self.graph.checkpointer {
                             if let Some(ref thread_id) = self.config.thread_id {
                                 let cp = Checkpoint {
@@ -565,7 +769,7 @@ impl<'a> GraphExecutor<'a> {
                                     iteration: self.iteration,
                                     state: self.state.snapshot().await,
                                     step_number,
-                                    active_nodes: next_nodes.clone(),
+                                    active_nodes: step_names(&next_nodes),
                                 };
                                 checkpointer.save(&cp).await.map_err(|error| {
                                     AgentGraphError::CheckpointError(format!(
@@ -599,7 +803,10 @@ impl<'a> GraphExecutor<'a> {
             // Save checkpoint after superstep
             if let Some(ref checkpointer) = self.graph.checkpointer {
                 if let Some(ref thread_id) = self.config.thread_id {
-                    let current = current_superstep.first().cloned().unwrap_or_default();
+                    let current = current_superstep
+                        .first()
+                        .map(|step| step.node.clone())
+                        .unwrap_or_default();
                     let cp = Checkpoint {
                         execution_id: thread_id.clone(),
                         timestamp: chrono::Utc::now(),
@@ -607,7 +814,7 @@ impl<'a> GraphExecutor<'a> {
                         iteration: self.iteration,
                         state: self.state.snapshot().await,
                         step_number,
-                        active_nodes: next_nodes.clone(),
+                        active_nodes: step_names(&next_nodes),
                     };
                     checkpointer.save(&cp).await.map_err(|error| {
                         AgentGraphError::CheckpointError(format!(
@@ -635,10 +842,6 @@ impl<'a> GraphExecutor<'a> {
                 trace_ctx: Some(self.trace_ctx.clone()),
                 step: step_number,
             });
-
-            // Deduplicate next nodes
-            let mut seen = std::collections::HashSet::new();
-            next_nodes.retain(|n| seen.insert(n.clone()));
 
             self.iteration += 1;
             step_number += 1;
@@ -774,18 +977,24 @@ impl<'a> GraphExecutor<'a> {
         }
     }
 
-    /// Resolve the output of a node to a list of next node names.
-    async fn resolve_output(&self, node_name: &str, output: NodeOutput) -> Result<Vec<String>> {
-        match output {
-            NodeOutput::Done => self.get_edge_targets(node_name).await,
-            NodeOutput::Command(cmd) => match cmd.goto {
-                Navigation::Default => self.get_edge_targets(node_name).await,
-                Navigation::Node(n) => Ok(vec![n]),
-                Navigation::Nodes(ns) => Ok(ns),
-                Navigation::End => Ok(vec![END.to_string()]),
-                Navigation::Send(ops) => Ok(ops.into_iter().map(|op| op.node).collect()),
-            },
-        }
+    /// Resolve the output of a node to the steps that come next.
+    async fn resolve_output(
+        &self,
+        node_name: &str,
+        output: NodeOutput,
+    ) -> Result<Vec<PlannedStep>> {
+        let goto = match output {
+            NodeOutput::Done => Navigation::Default,
+            NodeOutput::Command(cmd) => cmd.goto,
+        };
+        let names = match goto {
+            Navigation::Default => self.get_edge_targets(node_name).await?,
+            Navigation::Node(n) => vec![n],
+            Navigation::Nodes(ns) => ns,
+            Navigation::End => vec![END.to_string()],
+            Navigation::Send(ops) => return Ok(ops.into_iter().map(PlannedStep::from).collect()),
+        };
+        Ok(names.into_iter().map(PlannedStep::from).collect())
     }
 
     /// Get all edge targets from a node.
@@ -808,51 +1017,19 @@ impl<'a> GraphExecutor<'a> {
         Ok(targets)
     }
 
-    /// Merge state changes from parallel branches back into the main state.
-    async fn merge_parallel_states(
-        &self,
-        snapshot: &HashMap<String, Value>,
-        branches: &[(String, AgentState, NodeOutput)],
-    ) -> Result<()> {
-        let mut changes: HashMap<String, Vec<Value>> = HashMap::new();
-
-        for (_, branch_state, _) in branches {
-            let branch_data = branch_state.export().await;
-            for (key, new_value) in &branch_data {
-                let changed = match snapshot.get(key) {
-                    Some(old_val) => old_val != new_value,
-                    None => true,
-                };
-                if changed {
-                    changes
-                        .entry(key.clone())
-                        .or_default()
-                        .push(new_value.clone());
-                }
-            }
-        }
-
-        for (key, values) in changes {
-            let base = snapshot.get(&key).cloned().unwrap_or(Value::Null);
-            let mut current = base;
-            for value in values {
-                current = self.state.apply_reducer(&key, &current, &value).await?;
-            }
-            self.state.set_raw(&key, current).await?;
-        }
-
-        Ok(())
-    }
-
     async fn spawn_parallel_branch(
         &mut self,
-        join_set: &mut tokio::task::JoinSet<Result<(String, AgentState, NodeOutput)>>,
-        node_name: &str,
+        join_set: &mut tokio::task::JoinSet<
+            std::result::Result<BranchResult, (usize, AgentGraphError)>,
+        >,
+        index: usize,
+        step: &PlannedStep,
     ) -> Result<()> {
+        let node_name = step.node.as_str();
         self.total_attempts += 1;
         self.executed_nodes.insert(node_name.to_string());
 
-        let forked_state = self.state.fork().await;
+        let forked_state = self.state.fork_branch(step.input.as_ref()).await?;
         let node = self
             .graph
             .nodes
@@ -935,7 +1112,13 @@ impl<'a> GraphExecutor<'a> {
                             trial_id: Some(outcome.trial_id),
                         });
 
-                        Ok::<_, AgentGraphError>((name, forked_state, outcome.output))
+                        Ok(BranchResult {
+                            index,
+                            name,
+                            before,
+                            state: forked_state,
+                            output: outcome.output,
+                        })
                     }
                     Err(failure) => {
                         event_sink.emit(GraphEvent::NodeEnd {
@@ -947,7 +1130,7 @@ impl<'a> GraphExecutor<'a> {
                             attempt_id: Some(canonical_attempt_id),
                             trial_id: Some(failure.trial_id),
                         });
-                        Err(failure.error)
+                        Err((index, failure.error))
                     }
                 }
             });
@@ -1014,7 +1197,13 @@ impl<'a> GraphExecutor<'a> {
                             trial_id: Some(outcome.trial_id),
                         });
 
-                        Ok::<_, AgentGraphError>((name, forked_state, outcome.output))
+                        Ok(BranchResult {
+                            index,
+                            name,
+                            before,
+                            state: forked_state,
+                            output: outcome.output,
+                        })
                     }
                     Err(failure) => {
                         event_sink.emit(GraphEvent::NodeEnd {
@@ -1026,7 +1215,7 @@ impl<'a> GraphExecutor<'a> {
                             attempt_id: Some(canonical_attempt_id),
                             trial_id: Some(failure.trial_id),
                         });
-                        Err(failure.error)
+                        Err((index, failure.error))
                     }
                 }
             });
@@ -1092,6 +1281,15 @@ where
     let max_attempts = retry
         .as_ref()
         .map_or(1, |policy| policy.max_attempts.max(1));
+    let fail = |error| AttemptFamilyFailure {
+        error,
+        outcome: NodeOutcomeKind::Failed,
+        trial_id: stack_ids::TrialId::generate(),
+    };
+    let untried = match max_attempts {
+        1 => None,
+        _ => Some(state.retry_mark().await.map_err(fail)?),
+    };
 
     for attempt_index in 0..max_attempts {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -1216,9 +1414,11 @@ where
                     NodeOutcomeKind::Failed
                 };
 
-                let should_retry = retry.as_ref().is_some_and(|policy| {
-                    attempt_index + 1 < max_attempts && policy.should_retry(&error)
-                });
+                // A step that asks for a pause has not failed.
+                let should_retry = !matches!(outcome, NodeOutcomeKind::Interrupted)
+                    && retry.as_ref().is_some_and(|policy| {
+                        attempt_index + 1 < max_attempts && policy.should_retry(&error)
+                    });
 
                 if should_retry {
                     event_sink.emit(GraphEvent::NodeEnd {
@@ -1253,6 +1453,9 @@ where
                             break;
                         }
                         remaining -= tick;
+                    }
+                    if let Some(untried) = &untried {
+                        state.undo_additions(untried).await.map_err(fail)?;
                     }
                 } else {
                     return Err(AttemptFamilyFailure {

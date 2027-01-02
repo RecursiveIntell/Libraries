@@ -1,5 +1,6 @@
 use agent_graph::prelude::*;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -318,4 +319,71 @@ async fn test_checkpoint_store_records_every_retry_trial() {
     assert!(matches!(attempts[0].status, AttemptStatus::Failed));
     assert!(matches!(attempts[1].status, AttemptStatus::Failed));
     assert!(matches!(attempts[2].status, AttemptStatus::Completed));
+}
+
+#[tokio::test]
+async fn a_retry_adds_to_the_history_once() {
+    // Alone in its round, and as one of two branches.
+    for beside in [false, true] {
+        let mut builder = AgentGraph::builder()
+            .add_node(
+                "start",
+                node!(|state| async move {
+                    state.set("messages", vec!["hello"]).await?;
+                    Ok(())
+                }),
+            )
+            .add_node_with_retry(
+                "call",
+                node!(|state| async move {
+                    state.set("messages", vec!["question"]).await?;
+                    state.set("cost", 1.0).await?;
+                    // What has no reducer stays for the next try to see.
+                    let tries: u32 = state.get_opt("tries").await?.unwrap_or(0) + 1;
+                    state.set("tries", tries).await?;
+                    if tries < 3 {
+                        return Err(AgentGraphError::ExecutionError("timeout".into()));
+                    }
+                    Ok(())
+                }),
+                RetryPolicy::new().with_initial_interval(Duration::from_millis(1)),
+            )
+            .add_edge("start", "call")
+            .with_reducer("messages", AppendReducer)
+            .with_reducer("cost", AddReducer);
+        if beside {
+            builder = builder
+                .add_node("beside", node!(|_state| async move { Ok(()) }))
+                .add_edge("start", "beside");
+        }
+        let graph = builder.build().unwrap();
+
+        let result = graph.execute("start", AgentState::new()).await.unwrap();
+
+        let messages: Vec<String> = result.get("messages").await.unwrap();
+        assert_eq!(messages, ["hello", "question"], "beside: {beside}");
+        assert_eq!(result.get::<f64>("cost").await.unwrap(), 1.0);
+        assert_eq!(result.get::<u32>("tries").await.unwrap(), 3);
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_asks_for_a_pause_is_not_tried_again() {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let graph = AgentGraph::builder()
+        .add_node_with_retry(
+            "ask",
+            node!(|_state| async move {
+                RUNS.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(agent_graph::error::interrupt("ask", None))
+            }),
+            RetryPolicy::new().with_initial_interval(Duration::from_millis(1)),
+        )
+        .build()
+        .unwrap();
+
+    let error = graph.execute("ask", AgentState::new()).await.unwrap_err();
+
+    assert!(matches!(error, AgentGraphError::InterruptError { .. }));
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
 }

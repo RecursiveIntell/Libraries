@@ -65,6 +65,8 @@ pub mod reducer;
 pub mod remote_work;
 pub mod retry;
 pub mod router;
+#[cfg(feature = "checkpointing")]
+mod run_owner;
 pub mod state;
 pub mod stream;
 

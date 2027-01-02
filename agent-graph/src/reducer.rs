@@ -6,6 +6,17 @@ use serde_json::Value;
 pub trait Reducer: Send + Sync {
     /// Combine the current value with the new value
     fn reduce(&self, current: &Value, update: &Value) -> Result<Value>;
+
+    /// The update that turns `before` into `after`, if this reducer can tell.
+    ///
+    /// When a parallel branch changes a value in place with
+    /// [`AgentState::update`](crate::state::AgentState::update), the merge then
+    /// gets only what the branch added. With `None`, the default, it gets the
+    /// whole new value.
+    fn difference(&self, before: &Value, after: &Value) -> Option<Value> {
+        let _ = (before, after);
+        None
+    }
 }
 
 /// Default reducer: the new value replaces the old value.
@@ -49,6 +60,13 @@ impl Reducer for AppendReducer {
             _ => Ok(Value::Array(vec![current.clone(), update.clone()])),
         }
     }
+
+    fn difference(&self, before: &Value, after: &Value) -> Option<Value> {
+        let added = after
+            .as_array()?
+            .strip_prefix(before.as_array()?.as_slice())?;
+        Some(Value::Array(added.to_vec()))
+    }
 }
 
 /// Add reducer: adds numeric values together.
@@ -77,6 +95,10 @@ impl Reducer for AddReducer {
         };
         Ok(serde_json::json!(a_f + b_f))
     }
+
+    fn difference(&self, before: &Value, after: &Value) -> Option<Value> {
+        Some(serde_json::json!(after.as_f64()? - before.as_f64()?))
+    }
 }
 
 /// Merge reducer: deep-merges JSON objects.
@@ -102,6 +124,23 @@ impl Reducer for MergeReducer {
             }
             _ => Ok(update.clone()),
         }
+    }
+
+    fn difference(&self, before: &Value, after: &Value) -> Option<Value> {
+        let (before, after) = (before.as_object()?, after.as_object()?);
+        // A merge can't take a key away.
+        if before.keys().any(|key| !after.contains_key(key)) {
+            return None;
+        }
+        let mut changed = serde_json::Map::new();
+        for (key, value) in after {
+            let old = before.get(key);
+            if old != Some(value) {
+                let inner = old.and_then(|old| self.difference(old, value));
+                changed.insert(key.clone(), inner.unwrap_or_else(|| value.clone()));
+            }
+        }
+        Some(Value::Object(changed))
     }
 }
 

@@ -2,9 +2,9 @@ use crate::error::{AgentGraphError, Result};
 use crate::reducer::Reducer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -40,6 +40,7 @@ impl Default for StateLimits {
 pub struct StateTransaction {
     state: AgentState,
     working: RwLock<HashMap<String, Value>>,
+    updates: Mutex<Vec<(String, Value)>>,
     snapshot_version: u64,
     committed: bool,
 }
@@ -60,6 +61,7 @@ impl StateTransaction {
     /// Write a value within the transaction.
     pub async fn set<T: Serialize>(&self, key: &str, value: T) -> Result<()> {
         let json_value = self.state.serialize_value(key, value)?;
+        let update = self.state.update_to_note(key, &json_value).await?;
         let existing = {
             let working = self.working.read().await;
             working.get(key).cloned()
@@ -75,6 +77,9 @@ impl StateTransaction {
         let mut working = self.working.write().await;
         self.state.validate_insert(&working, key, &next_value)?;
         working.insert(key.to_string(), next_value);
+        if let Some(update) = update {
+            lock(&self.updates).push((key.to_string(), update));
+        }
         Ok(())
     }
 
@@ -90,8 +95,9 @@ impl StateTransaction {
             ));
         }
         let next = self.working.read().await.clone();
+        let updates = std::mem::take(&mut *lock(&self.updates));
         // replace_data increments the version internally.
-        self.state.replace_data(next).await;
+        self.state.replace_data(next, Some(updates)).await;
         self.committed = true;
         Ok(())
     }
@@ -110,6 +116,20 @@ impl Drop for StateTransaction {
     }
 }
 
+/// Updates in the order they were made, each as it was given to the reducer.
+type UpdateLog = Mutex<Vec<(String, Value)>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a step could have added to before it failed. See
+/// [`AgentState::retry_mark`].
+pub(crate) struct RetryMark {
+    values: HashMap<String, Option<Value>>,
+    updates: Vec<(String, Value)>,
+}
+
 /// Shared state that persists across graph execution.
 /// All nodes can read and write to this state.
 #[derive(Clone)]
@@ -119,6 +139,10 @@ pub struct AgentState {
     pub(crate) reducers: Arc<RwLock<HashMap<String, Arc<dyn Reducer>>>>,
     limits: StateLimits,
     version: Arc<AtomicU64>,
+    /// Only on the copy that a branch or a subgraph works on: what it gave to
+    /// keys with a reducer. The merge repeats these updates. The values in
+    /// `data` would not do, because they include what was there before.
+    updates: Option<Arc<UpdateLog>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +165,7 @@ impl AgentState {
             reducers: Arc::new(RwLock::new(HashMap::new())),
             limits,
             version: Arc::new(AtomicU64::new(0)),
+            updates: None,
         }
     }
 
@@ -152,6 +177,7 @@ impl AgentState {
             reducers: Arc::new(RwLock::new(HashMap::new())),
             limits: StateLimits::default(),
             version: Arc::new(AtomicU64::new(0)),
+            updates: None,
         }
     }
 
@@ -163,6 +189,7 @@ impl AgentState {
             reducers: Arc::new(RwLock::new(HashMap::new())),
             limits,
             version: Arc::new(AtomicU64::new(0)),
+            updates: None,
         }
     }
 
@@ -218,29 +245,41 @@ impl AgentState {
         T: Serialize,
     {
         let json_value = self.serialize_value(key, value)?;
-        let existing = {
-            let data = self.read_data().await?;
-            data.get(key).cloned()
-        };
-        let next_value = if let Some(existing) = existing.as_ref() {
-            self.reduce_value_if_needed(key, existing, &json_value)
-                .await?
-        } else {
-            json_value
+        let existing = self.read_data().await?.get(key).cloned();
+        self.reduce_into(key, existing, json_value).await
+    }
+
+    /// Combine `update` with `current` and store the result.
+    async fn reduce_into(&self, key: &str, current: Option<Value>, update: Value) -> Result<()> {
+        let noted = self.update_to_note(key, &update).await?;
+        let next_value = match current {
+            Some(current) => self.apply_reducer(key, &current, &update).await?,
+            None => update,
         };
 
         let mut data = self.write_data().await?;
         self.validate_insert(&data, key, &next_value)?;
         data.insert(key.to_string(), next_value);
+        if let Some(update) = noted {
+            self.note_update(key, update);
+        }
         self.version.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     /// Set a raw JSON value without applying reducers.
+    ///
+    /// In a parallel branch the merge gives the whole value to the key's
+    /// reducer, so write only what the branch adds. To change a value that is
+    /// already there, use [`set`](Self::set) or [`update`](Self::update).
     pub async fn set_raw(&self, key: &str, value: Value) -> Result<()> {
+        let noted = self.update_to_note(key, &value).await?;
         let mut data = self.write_data().await?;
         self.validate_insert(&data, key, &value)?;
-        data.insert(key.to_string(), value);
+        let before = data.insert(key.to_string(), value);
+        if let Some(value) = noted.filter(|value| before.as_ref() != Some(value)) {
+            self.note_replacement(key, value);
+        }
         self.version.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -262,13 +301,25 @@ impl AgentState {
         T: serde::de::DeserializeOwned + Serialize,
         F: FnOnce(T) -> T,
     {
+        let reducer = match &self.updates {
+            Some(_) => self.read_reducers().await?.get(key).cloned(),
+            None => None,
+        };
         let mut data = self.write_data().await?;
 
         if let Some(value) = data.get(key).cloned() {
+            let before = reducer.is_some().then(|| value.clone());
             let current: T = serde_json::from_value(value)?;
             let updated = f(current);
             let updated = self.serialize_value(key, updated)?;
             self.validate_insert(&data, key, &updated)?;
+            if let Some((reducer, before)) = reducer.zip(before) {
+                match reducer.difference(&before, &updated) {
+                    Some(added) => self.note_update(key, added),
+                    None if before == updated => {}
+                    None => self.note_replacement(key, updated.clone()),
+                }
+            }
             data.insert(key.to_string(), updated);
             self.version.fetch_add(1, Ordering::SeqCst);
         }
@@ -290,6 +341,7 @@ impl AgentState {
             Ok(mut data) => {
                 let removed = data.remove(key);
                 if removed.is_some() {
+                    self.forget_updates(key);
                     self.version.fetch_add(1, Ordering::SeqCst);
                 }
                 removed
@@ -331,7 +383,7 @@ impl AgentState {
 
     /// Restore state from snapshot
     pub async fn restore(&self, snapshot: &StateSnapshot) {
-        self.replace_data(snapshot.data.clone()).await;
+        self.replace_data(snapshot.data.clone(), None).await;
     }
 
     /// Get state history
@@ -356,6 +408,7 @@ impl AgentState {
         StateTransaction {
             state: self.clone(),
             working: RwLock::new(self.export().await),
+            updates: Mutex::new(Vec::new()),
             snapshot_version,
             committed: false,
         }
@@ -371,6 +424,149 @@ impl AgentState {
             reducers: self.reducers.clone(),
             limits: self.limits.clone(),
             version: Arc::new(AtomicU64::new(0)),
+            updates: None,
+        }
+    }
+
+    /// A copy for one branch of a parallel round, to be merged with
+    /// [`merge_branch`](Self::merge_branch). `input` is laid over the copy.
+    pub(crate) async fn fork_branch(
+        &self,
+        input: Option<&HashMap<String, Value>>,
+    ) -> Result<AgentState> {
+        let mut branch = self.fork().await;
+        if let Some(input) = input {
+            let mut data = branch.write_data().await?;
+            for (key, value) in input {
+                branch.validate_insert(&data, key, value)?;
+                data.insert(key.clone(), value.clone());
+            }
+        }
+        branch.updates = Some(Arc::default());
+        Ok(branch)
+    }
+
+    /// A copy for a subgraph, to be merged with
+    /// [`merge_subgraph`](Self::merge_subgraph). Reducers that the subgraph
+    /// registers stay with the copy.
+    pub(crate) async fn fork_subgraph(&self) -> Result<AgentState> {
+        let mut inner = self.fork_branch(None).await?;
+        inner.reducers = Arc::new(RwLock::new(self.read_reducers().await?.clone()));
+        Ok(inner)
+    }
+
+    /// Bring in what one parallel branch changed since it held `base`.
+    pub(crate) async fn merge_branch(
+        &self,
+        base: &HashMap<String, Value>,
+        branch: &AgentState,
+    ) -> Result<()> {
+        self.merge(base, branch, Some(Value::Null)).await
+    }
+
+    /// Bring in what a subgraph changed since it held `base`.
+    pub(crate) async fn merge_subgraph(
+        &self,
+        base: &HashMap<String, Value>,
+        inner: &AgentState,
+    ) -> Result<()> {
+        self.merge(base, inner, None).await
+    }
+
+    /// A key with a reducer gets the other side's updates one by one. Any other
+    /// key gets the other side's value, if that changed. `missing` stands in
+    /// for the current value of a key with a reducer that has none yet.
+    async fn merge(
+        &self,
+        base: &HashMap<String, Value>,
+        other: &AgentState,
+        missing: Option<Value>,
+    ) -> Result<()> {
+        let reduced: HashSet<String> = self.read_reducers().await?.keys().cloned().collect();
+        let mut updates = other
+            .updates
+            .as_ref()
+            .map(|updates| lock(updates).clone())
+            .unwrap_or_default();
+        updates.retain(|(key, _)| reduced.contains(key));
+
+        let data = other.read_data().await?.clone();
+        for (key, value) in data {
+            if base.get(&key) == Some(&value) || updates.iter().any(|(noted, _)| *noted == key) {
+                continue;
+            }
+            if reduced.contains(&key) {
+                // The reducer was registered after the value was written.
+                updates.push((key, value));
+            } else {
+                self.set_raw(&key, value).await?;
+            }
+        }
+
+        for (key, update) in updates {
+            let current = self.read_data().await?.get(&key).cloned();
+            self.reduce_into(&key, current.or_else(|| missing.clone()), update)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Remember what keys with a reducer hold, before a step that may be tried
+    /// again.
+    pub(crate) async fn retry_mark(&self) -> Result<RetryMark> {
+        let reducers = self.read_reducers().await?;
+        let data = self.read_data().await?;
+        Ok(RetryMark {
+            values: reducers
+                .keys()
+                .map(|key| (key.clone(), data.get(key).cloned()))
+                .collect(),
+            updates: self
+                .updates
+                .as_ref()
+                .map(|updates| lock(updates).clone())
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Take back what a failed try added to keys with a reducer, since the next
+    /// try adds it again. Other keys keep what the failed try wrote, so that a
+    /// step can count its tries or leave itself a note.
+    pub(crate) async fn undo_additions(&self, mark: &RetryMark) -> Result<()> {
+        let mut data = self.write_data().await?;
+        for (key, value) in &mark.values {
+            match value {
+                Some(value) => data.insert(key.clone(), value.clone()),
+                None => data.remove(key),
+            };
+        }
+        if let Some(updates) = &self.updates {
+            *lock(updates) = mark.updates.clone();
+        }
+        self.version.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// `update`, if it has to be noted for the merge of this copy.
+    async fn update_to_note(&self, key: &str, update: &Value) -> Result<Option<Value>> {
+        let noted = self.updates.is_some() && self.read_reducers().await?.contains_key(key);
+        Ok(noted.then(|| update.clone()))
+    }
+
+    fn note_update(&self, key: &str, update: Value) {
+        if let Some(updates) = &self.updates {
+            lock(updates).push((key.to_string(), update));
+        }
+    }
+
+    fn note_replacement(&self, key: &str, value: Value) {
+        self.forget_updates(key);
+        self.note_update(key, value);
+    }
+
+    fn forget_updates(&self, key: &str) {
+        if let Some(updates) = &self.updates {
+            lock(updates).retain(|(noted, _)| noted != key);
         }
     }
 
@@ -422,13 +618,44 @@ impl AgentState {
         }
     }
 
-    async fn replace_data(&self, next: HashMap<String, Value>) {
+    /// Replace everything. `updates` are the updates that led from the current
+    /// data to `next`, if they are known.
+    async fn replace_data(
+        &self,
+        next: HashMap<String, Value>,
+        updates: Option<Vec<(String, Value)>>,
+    ) {
         if let Err(error) = self.validate_state_map(&next) {
             tracing::warn!(error = %error, "rejected state replacement that exceeded limits");
             return;
         }
 
+        let reduced: Vec<String> = match &self.updates {
+            Some(_) => match self.read_reducers().await {
+                Ok(reducers) => reducers.keys().cloned().collect(),
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to replace state");
+                    return;
+                }
+            },
+            None => Vec::new(),
+        };
         if let Ok(mut data) = self.write_data().await {
+            if let Some(updates) = updates {
+                for (key, update) in updates {
+                    self.note_update(&key, update);
+                }
+            } else {
+                for key in reduced
+                    .iter()
+                    .filter(|key| data.get(*key) != next.get(*key))
+                {
+                    self.forget_updates(key);
+                    if let Some(value) = next.get(key) {
+                        self.note_update(key, value.clone());
+                    }
+                }
+            }
             *data = next;
             self.version.fetch_add(1, Ordering::SeqCst);
         }

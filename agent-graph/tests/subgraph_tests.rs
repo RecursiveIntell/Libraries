@@ -217,3 +217,98 @@ async fn test_nested_subgraphs() {
     let depth: i32 = result.get("depth").await.unwrap();
     assert_eq!(depth, 1);
 }
+
+#[tokio::test]
+async fn a_subgraph_adds_to_the_history_once() {
+    let inner = AgentGraph::builder()
+        .add_node(
+            "left",
+            node!(|state| async move {
+                state.set("messages", vec!["left"]).await?;
+                Ok(())
+            }),
+        )
+        .add_node(
+            "right",
+            node!(|state| async move {
+                state.set("messages", vec!["right"]).await?;
+                state.set("other", 1).await?;
+                Ok(())
+            }),
+        )
+        .add_edge(START, "left")
+        .add_edge(START, "right")
+        .build()
+        .unwrap();
+    let graph = AgentGraph::builder()
+        .add_node(
+            "start",
+            node!(|state| async move {
+                state.set("messages", vec!["hello"]).await?;
+                Ok(())
+            }),
+        )
+        .add_subgraph("inner", inner)
+        .add_node(
+            "beside",
+            node!(|state| async move {
+                state.set("messages", vec!["beside"]).await?;
+                Ok(())
+            }),
+        )
+        .add_edge("start", "inner")
+        .add_edge("start", "beside")
+        .with_reducer("messages", AppendReducer)
+        .build()
+        .unwrap();
+
+    let result = graph.execute("start", AgentState::new()).await.unwrap();
+
+    let messages: Vec<String> = result.get("messages").await.unwrap();
+    assert_eq!(messages, ["hello", "left", "right", "beside"]);
+    assert_eq!(result.get::<i32>("other").await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_reducer_of_a_subgraph_ends_with_it() {
+    let inner = AgentGraph::builder()
+        .add_node(
+            "inner",
+            node!(|state| async move {
+                state.set("messages", vec!["inner"]).await?;
+                Ok(())
+            }),
+        )
+        .with_reducer("messages", AppendReducer)
+        .build()
+        .unwrap();
+    let graph = AgentGraph::builder()
+        .add_node(
+            "start",
+            node!(|state| async move {
+                state.set("messages", vec!["hello"]).await?;
+                Ok(())
+            }),
+        )
+        .add_subgraph("sub", inner)
+        .add_node(
+            "shorten",
+            node!(|state| async move {
+                let messages: Vec<String> = state.get("messages").await?;
+                state.set("before", messages.clone()).await?;
+                state.set("messages", vec![messages.join("+")]).await?;
+                Ok(())
+            }),
+        )
+        .add_edge("start", "sub")
+        .add_edge("sub", "shorten")
+        .build()
+        .unwrap();
+
+    let result = graph.execute("start", AgentState::new()).await.unwrap();
+
+    let before: Vec<String> = result.get("before").await.unwrap();
+    assert_eq!(before, ["hello", "inner"]);
+    let messages: Vec<String> = result.get("messages").await.unwrap();
+    assert_eq!(messages, ["hello+inner"]);
+}

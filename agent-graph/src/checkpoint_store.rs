@@ -472,41 +472,22 @@ impl CheckpointStore for InMemoryCheckpointStore {
 /// ## Crash recovery
 ///
 /// On construction, any run that was left in the `running` state by a previous
-/// crash is atomically transitioned to `interrupted`.  Callers that know the
-/// run ID can then resume it from the last persisted snapshot and attempt
-/// records.
+/// crash is transitioned to `interrupted`.  Callers that know the run ID can
+/// then resume it from the last persisted snapshot and attempt records.
+///
+/// Runs of a store that is still open, here or in another process, are left
+/// alone. A store that starts a run holds a lock on a small file beside the
+/// database (`<database>-runs-<id>`) until it is dropped or its process ends.
 #[cfg(feature = "checkpointing")]
 pub struct SqliteCheckpointStore {
     conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    owner: Arc<std::sync::Mutex<Option<crate::run_owner::RunOwner>>>,
 }
 
+/// Columns of `graph_attempts`. A step that is visited again, by a loop or by
+/// several branches, has several rows with the same `attempt`.
 #[cfg(feature = "checkpointing")]
-impl SqliteCheckpointStore {
-    /// Open (or create) the checkpoint database at `path`.
-    ///
-    /// Schema is created if it does not exist.  WAL mode is enabled for
-    /// concurrent read/write safety, matching the pattern used by `job-queue`.
-    pub fn new(path: &str) -> Result<Self> {
-        let conn = rusqlite::Connection::open(path).map_err(AgentGraphError::DatabaseError)?;
-
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(AgentGraphError::DatabaseError)?;
-
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS graph_runs (
-                run_id          TEXT PRIMARY KEY,
-                graph_name      TEXT NOT NULL,
-                status          TEXT NOT NULL,
-                interrupted     TEXT,
-                created_at      TEXT NOT NULL,
-                updated_at      TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS graph_attempts (
+const ATTEMPT_COLUMNS: &str = "(
                 attempt_id      TEXT PRIMARY KEY,
                 run_id          TEXT NOT NULL REFERENCES graph_runs(run_id) ON DELETE CASCADE,
                 node_id         TEXT NOT NULL,
@@ -518,9 +499,37 @@ impl SqliteCheckpointStore {
                 meta            TEXT NOT NULL DEFAULT '{}',
                 trace_ctx       TEXT,
                 started_at      TEXT NOT NULL,
-                finished_at     TEXT,
-                UNIQUE (run_id, node_id, attempt)
+                finished_at     TEXT
+            )";
+
+#[cfg(feature = "checkpointing")]
+impl SqliteCheckpointStore {
+    /// Open (or create) the checkpoint database at `path`.
+    ///
+    /// Schema is created if it does not exist.  WAL mode is enabled for
+    /// concurrent read/write safety, matching the pattern used by `job-queue`.
+    pub fn new(path: &str) -> Result<Self> {
+        let mut conn = rusqlite::Connection::open(path).map_err(AgentGraphError::DatabaseError)?;
+
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(AgentGraphError::DatabaseError)?;
+
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS graph_runs (
+                run_id          TEXT PRIMARY KEY,
+                graph_name      TEXT NOT NULL,
+                status          TEXT NOT NULL,
+                interrupted     TEXT,
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL,
+                owner           TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS graph_attempts {ATTEMPT_COLUMNS};
 
             CREATE TABLE IF NOT EXISTS graph_state_snapshots (
                 run_id          TEXT PRIMARY KEY REFERENCES graph_runs(run_id) ON DELETE CASCADE,
@@ -529,19 +538,14 @@ impl SqliteCheckpointStore {
             );
 
             CREATE INDEX IF NOT EXISTS idx_attempts_run
-                ON graph_attempts(run_id);",
-        )
+                ON graph_attempts(run_id);"
+        ))
         .map_err(AgentGraphError::DatabaseError)?;
+        Self::upgrade_schema(&mut conn).map_err(AgentGraphError::DatabaseError)?;
 
         // Crash recovery: mark any run that was left running as interrupted.
-        let now = chrono::Utc::now().to_rfc3339();
-        let recovered = conn
-            .execute(
-                "UPDATE graph_runs SET status = 'interrupted', updated_at = ?1
-                 WHERE status = 'running'",
-                rusqlite::params![now],
-            )
-            .map_err(AgentGraphError::DatabaseError)?;
+        let recovered =
+            Self::interrupt_abandoned_runs(&conn).map_err(AgentGraphError::DatabaseError)?;
 
         if recovered > 0 {
             tracing::warn!(count = recovered, "Crash recovery: marked interrupted runs");
@@ -549,7 +553,91 @@ impl SqliteCheckpointStore {
 
         Ok(Self {
             conn: Arc::new(std::sync::Mutex::new(conn)),
+            owner: Arc::default(),
         })
+    }
+
+    /// Bring a database from an earlier version up to date.
+    fn upgrade_schema(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+        // Another process may be opening the same file, so look and change under
+        // one write lock.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let has_owner = tx
+            .prepare("SELECT 1 FROM pragma_table_info('graph_runs') WHERE name = 'owner'")?
+            .exists([])?;
+        if !has_owner {
+            tx.execute("ALTER TABLE graph_runs ADD COLUMN owner TEXT", [])?;
+        }
+
+        // Earlier versions allowed one row per run, node and attempt, so the
+        // second visit to a node was refused. SQLite can't drop such a rule in
+        // place.
+        let one_visit_only = tx
+            .prepare("SELECT 1 FROM pragma_index_list('graph_attempts') WHERE origin = 'u'")?
+            .exists([])?;
+        if one_visit_only {
+            tx.execute_batch(&format!(
+                "CREATE TABLE graph_attempts_new {ATTEMPT_COLUMNS};
+                 INSERT INTO graph_attempts_new
+                     (attempt_id, run_id, node_id, attempt, input, output, status, error,
+                      meta, trace_ctx, started_at, finished_at)
+                 SELECT attempt_id, run_id, node_id, attempt, input, output, status, error,
+                        meta, trace_ctx, started_at, finished_at
+                 FROM graph_attempts ORDER BY rowid;
+                 DROP TABLE graph_attempts;
+                 ALTER TABLE graph_attempts_new RENAME TO graph_attempts;
+                 CREATE INDEX idx_attempts_run ON graph_attempts(run_id);"
+            ))?;
+        }
+        tx.commit()
+    }
+
+    /// Mark running runs as interrupted if the store that started them is gone.
+    fn interrupt_abandoned_runs(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
+        let owners = conn
+            .prepare("SELECT DISTINCT owner FROM graph_runs WHERE status = 'running'")?
+            .query_map([], |row| row.get::<_, Option<String>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut recovered = 0;
+        for owner in owners {
+            let alive = owner.as_deref().is_some_and(|owner| {
+                conn.path()
+                    .is_some_and(|path| crate::run_owner::is_alive(path, owner))
+            });
+            if !alive {
+                recovered += conn.execute(
+                    "UPDATE graph_runs SET status = 'interrupted', updated_at = ?1
+                     WHERE status = 'running' AND owner IS ?2",
+                    rusqlite::params![Self::now_iso(), owner],
+                )?;
+            }
+        }
+        Ok(recovered)
+    }
+
+    /// The ID under which this store's runs are marked as in progress.
+    ///
+    /// `None` if that can't be shown to others: in an in-memory database, which
+    /// nobody else can open, or where files can't be locked.
+    fn run_owner(
+        owner: &std::sync::Mutex<Option<crate::run_owner::RunOwner>>,
+        conn: &rusqlite::Connection,
+    ) -> Option<String> {
+        let path = conn.path().filter(|path| !path.is_empty())?;
+        let mut owner = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owner.is_none() {
+            match crate::run_owner::RunOwner::claim(path) {
+                Ok(claimed) => *owner = Some(claimed),
+                Err(error) => {
+                    tracing::warn!(error = %error, "cannot show other processes that this store is in use");
+                }
+            }
+        }
+        owner.as_ref().map(|owner| owner.id().to_string())
     }
 
     /// Build a [`RunSummary`] for the given run from its persisted records.
@@ -651,6 +739,7 @@ impl CheckpointStore for SqliteCheckpointStore {
         let run_id = stack_ids::GraphRunId::random("agent-graph").to_string();
         let now = Self::now_iso();
         let conn = self.conn.clone();
+        let owner = self.owner.clone();
 
         Box::pin(async move {
             let rid = run_id.clone();
@@ -658,10 +747,12 @@ impl CheckpointStore for SqliteCheckpointStore {
                 let conn = conn
                     .lock()
                     .map_err(|e| AgentGraphError::Other(e.to_string()))?;
+                let owner = Self::run_owner(&owner, &conn);
                 conn.execute(
-                    "INSERT INTO graph_runs (run_id, graph_name, status, created_at, updated_at)
-                     VALUES (?1, ?2, 'running', ?3, ?3)",
-                    rusqlite::params![rid, graph_name, now],
+                    "INSERT INTO graph_runs
+                     (run_id, graph_name, status, created_at, updated_at, owner)
+                     VALUES (?1, ?2, 'running', ?3, ?3, ?4)",
+                    rusqlite::params![rid, graph_name, now, owner],
                 )
                 .map_err(AgentGraphError::DatabaseError)?;
                 Ok(rid)
@@ -892,7 +983,7 @@ impl CheckpointStore for SqliteCheckpointStore {
                     .prepare(
                         "SELECT attempt_id, node_id, attempt, input, output, status,
                                 error, meta, trace_ctx, started_at, finished_at
-                         FROM graph_attempts WHERE run_id = ?1 ORDER BY started_at",
+                         FROM graph_attempts WHERE run_id = ?1 ORDER BY started_at, rowid",
                     )
                     .map_err(AgentGraphError::DatabaseError)?;
 
@@ -990,10 +1081,13 @@ impl CheckpointStore for SqliteCheckpointStore {
                 let conn = conn
                     .lock()
                     .map_err(|e| AgentGraphError::Other(e.to_string()))?;
+                // A run that reports its end was not abandoned, even if another
+                // program that couldn't tell marked it as interrupted.
                 let affected = conn
                     .execute(
                         "UPDATE graph_runs SET status = 'completed', updated_at = ?2
-                         WHERE run_id = ?1 AND status = 'running'",
+                         WHERE run_id = ?1 AND (status = 'running'
+                             OR (status = 'interrupted' AND interrupted IS NULL))",
                         rusqlite::params![rid, now],
                     )
                     .map_err(AgentGraphError::DatabaseError)?;
@@ -1024,7 +1118,8 @@ impl CheckpointStore for SqliteCheckpointStore {
                 let affected = conn
                     .execute(
                         "UPDATE graph_runs SET status = 'failed', updated_at = ?2
-                         WHERE run_id = ?1 AND status = 'running'",
+                         WHERE run_id = ?1 AND (status = 'running'
+                             OR (status = 'interrupted' AND interrupted IS NULL))",
                         rusqlite::params![rid, now],
                     )
                     .map_err(AgentGraphError::DatabaseError)?;
