@@ -55,6 +55,7 @@ jobs:
           gate release-lineage cargo test --locked --release --test lineage -- --ignored
           gate build cargo build --locked --release
           gate roi python3 scripts/codex_roi_eval.py
+          gate live-eval-key python3 scripts/test_live_eval.py
           gate lockfile git diff --exit-code -- Cargo.lock
           exit "$failed"
       - uses: actions/upload-artifact@v4

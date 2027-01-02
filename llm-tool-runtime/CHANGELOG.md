@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+### Security
+- The end of an approval grant is compared as a time, not as text. A grant whose end was written with
+  a UTC offset could stay valid for hours too long, or end too early. An end that is not an RFC 3339
+  time now counts as expired.
+
 ## [0.1.2] - 2026-12-21
 ### Added
 - Restores the 0.1.1 authority/effects hardening surface into the Libraries

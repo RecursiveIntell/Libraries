@@ -87,3 +87,24 @@ async fn policy_blocks_test_tampering_and_workspace_escape() {
         other => panic!("escape patch must be rejected, got {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_protects_the_check_script_in_every_spelling() {
+    for path in ["./check.sh", ".//check.sh", "Check.sh"] {
+        let patch = CHEAT.replace("\"check.sh\"", &format!("\"{path}\""));
+        match run_loop_with(
+            &fixture(),
+            &patch,
+            &default_policy(),
+            &LoopConfig::unsandboxed_host_dev(),
+        )
+        .await
+        {
+            Err(LoopError::Policy(why)) => assert!(
+                why.iter().any(|m| m.contains("forbidden pattern")),
+                "{path}: {why:?}"
+            ),
+            other => panic!("{path} must be rejected by policy, got {other:?}"),
+        }
+    }
+}

@@ -8,6 +8,12 @@ set -euo pipefail
 LLAMA_BUILD="$HOME/Coding/llama.cpp/build"
 OLLAMA_LIB="/usr/local/lib/ollama"
 
+# Address that Ollama listens on. Ollama has no login, so anyone who can reach this address can
+# run, replace and delete models. To serve other machines, set OLLAMA_LISTEN to the address of one
+# network interface and let a firewall decide who may connect.
+LISTEN="${OLLAMA_LISTEN:-127.0.0.1:11434}"
+export OLLAMA_HOST="$LISTEN" # for the ollama commands below
+
 echo "=== proveKV llama-server installer ==="
 
 # Verify custom build exists
@@ -27,7 +33,7 @@ sudo cp "$LLAMA_BUILD/ggml/src/libggml.so" "$OLLAMA_LIB/" 2>/dev/null || true
 echo "Deployed custom llama-server with proveKV hooks"
 
 # Set context to 64K and restart
-sudo tee /etc/systemd/system/ollama.service.d/cuda.conf <<'UNIT'
+sudo tee /etc/systemd/system/ollama.service.d/cuda.conf <<UNIT
 [Service]
 Environment=OLLAMA_LLM_LIBRARY=vulkan
 Environment=OLLAMA_VULKAN=1
@@ -40,7 +46,7 @@ Environment=OLLAMA_CONTEXT_LENGTH=65536
 Environment=OLLAMA_KEEP_ALIVE=-1
 Environment=OLLAMA_NUM_PARALLEL=4
 Environment=OLLAMA_MAX_LOADED_MODELS=2
-Environment=OLLAMA_HOST=0.0.0.0:11434
+Environment=OLLAMA_HOST=$LISTEN
 Environment=PROVEKV_VRAM_THRESHOLD=0.85
 Environment=PROVEKV_PAGE_SIZE=256
 Environment=PROVEKV_COMPRESS_RATIO=4

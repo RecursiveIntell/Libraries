@@ -33,21 +33,30 @@ pub fn open_forge_store(base_dir: &Path) -> ForgeStore {
 /// Install explicit non-blocking governance evidence for loop tests that need
 /// to exercise an action path beyond GOV-001's default fail-closed boundary.
 pub async fn install_permissive_governance(memory_store: &MemoryStore) {
-    for (predicate, content) in [
-        (
-            forge_pilot::governance_predicates::EFFECT_PREFLIGHT,
-            "commit_eligible",
-        ),
-        (forge_pilot::governance_predicates::ASSURANCE_READY, "true"),
-        (
-            forge_pilot::governance_predicates::AUTHORITY_DELEGATION_VALID,
-            "true",
-        ),
-        (
-            forge_pilot::governance_predicates::CONTINUITY_INCIDENT_ACTIVE,
-            "false",
-        ),
-    ] {
+    install_governance(
+        memory_store,
+        &[
+            (
+                forge_pilot::governance_predicates::EFFECT_PREFLIGHT,
+                "commit_eligible",
+            ),
+            (forge_pilot::governance_predicates::ASSURANCE_READY, "true"),
+            (
+                forge_pilot::governance_predicates::AUTHORITY_DELEGATION_VALID,
+                "true",
+            ),
+            (
+                forge_pilot::governance_predicates::CONTINUITY_INCIDENT_ACTIVE,
+                "false",
+            ),
+        ],
+    )
+    .await;
+}
+
+/// Install governance claims, as (predicate, content) pairs.
+pub async fn install_governance(memory_store: &MemoryStore, claims: &[(&str, &str)]) {
+    for (predicate, content) in claims {
         let id = uuid::Uuid::new_v4().to_string();
         let sql = format!(
             "INSERT INTO claim_versions (

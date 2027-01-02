@@ -1,3 +1,4 @@
+use super::provider::{masked_key, pick_api_key, ChatProviderConfig};
 use super::storage::{
     detect_project_root, managed_storage_root_for_workspace, normalize_user_path,
 };
@@ -74,4 +75,92 @@ fn prepare_runtime_layout_moves_managed_defaults_out_of_source_tree() {
     assert_eq!(state.forge_db, dir.path().join(".forge-pilot/forge.db"));
     assert!(state.memory_dir.is_dir());
     assert!(state.forge_db.parent().expect("forge db parent").is_dir());
+}
+
+fn open_ai(previous: Option<&ChatProviderConfig>, typed_key: &str) -> ChatProviderConfig {
+    ChatProviderConfig::open_ai(
+        previous,
+        "https://provider.example".into(),
+        "some-model".into(),
+        typed_key.into(),
+    )
+}
+
+#[test]
+fn a_typed_key_works_in_the_session_and_stays_out_of_the_settings_file() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("nested/tui-config.json");
+    let state = AppState {
+        provider: Some(open_ai(None, "typed-key-0123456789")),
+        ..AppState::default()
+    };
+    assert_eq!(state.openai_api_key(""), "typed-key-0123456789");
+
+    state.save_to(&path).unwrap();
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("typed-key"), "{text}");
+    let loaded = AppState::load_from(&path).unwrap();
+    assert_eq!(loaded.openai_api_key(""), "");
+    assert_eq!(
+        loaded.openai_api_key("from-the-environment"),
+        "from-the-environment"
+    );
+    assert_eq!(loaded.openai_base_url(), "https://provider.example");
+}
+
+#[test]
+fn a_key_saved_by_an_earlier_version_keeps_working_until_it_is_replaced() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("tui-config.json");
+    AppState::default().save_to(&path).unwrap();
+    let mut file: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    file["provider"] = serde_json::json!({
+        "provider": "open_ai",
+        "base_url": "https://provider.example",
+        "model": "some-model",
+        "api_key": "saved-key-0123456789"
+    });
+    fs::write(&path, file.to_string()).unwrap();
+
+    let mut state = AppState::load_from(&path).unwrap();
+    assert_eq!(state.openai_api_key(""), "saved-key-0123456789");
+    state.provider = Some(open_ai(state.provider.as_ref(), ""));
+    state.save_to(&path).unwrap();
+    let mut state = AppState::load_from(&path).unwrap();
+    assert_eq!(state.openai_api_key(""), "saved-key-0123456789");
+
+    state.provider = Some(open_ai(state.provider.as_ref(), "typed-key-0123456789"));
+    state.save_to(&path).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("-key-"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_settings_file_is_for_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let old = dir.path().join("old.json");
+    fs::write(&old, "{}").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+    for path in [old, dir.path().join("new.json")] {
+        AppState::default().save_to(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+    }
+}
+
+#[test]
+fn a_shown_key_gives_away_four_characters_at_most() {
+    assert_eq!(masked_key("abcdefghijklmnop"), "ends in mnop");
+    assert_eq!(masked_key("short-key"), "set");
+}
+
+#[test]
+fn the_most_recent_choice_of_key_wins() {
+    assert_eq!(pick_api_key("typed", "environment", "saved"), "typed");
+    assert_eq!(pick_api_key(" ", "environment", "saved"), "environment");
+    assert_eq!(pick_api_key("", "", "saved"), "saved");
+    assert_eq!(pick_api_key("", "", ""), "");
 }

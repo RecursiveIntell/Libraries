@@ -1,9 +1,9 @@
 mod common;
 
 use common::{
-    base_loop_config, import_v3_bundle, install_permissive_governance, open_forge_store,
-    open_memory_store, point_config_at_dir, resources, sample_bundle, tempdir, write_patch_fixture,
-    write_source_file,
+    base_loop_config, import_v3_bundle, install_governance, install_permissive_governance,
+    open_forge_store, open_memory_store, point_config_at_dir, resources, sample_bundle, tempdir,
+    write_patch_fixture, write_source_file,
 };
 use forge_pilot::{
     canonical_roundtrip, observe_scope, score_targets, ActionFamily, LoopRunner, PilotError,
@@ -218,6 +218,65 @@ async fn observation_only_mode_never_executes_the_oracle_family() {
         report.receipt.non_authoritative,
         "pilot output remains non-authoritative"
     );
+}
+
+#[tokio::test]
+async fn advisory_only_governance_observes_without_acting() {
+    // The same setup executes an oracle action when governance allows it. Both of these ask for
+    // observation only, so nothing may be executed, exported or imported.
+    for (predicate, content) in [
+        (
+            forge_pilot::governance_predicates::CONSTITUTIONAL_AMENDMENT_PENDING,
+            "true",
+        ),
+        (
+            forge_pilot::governance_predicates::EFFECT_PREFLIGHT,
+            "advisory_only",
+        ),
+    ] {
+        let dir = tempdir();
+        let memory = open_memory_store(dir.path());
+        let forge = open_forge_store(dir.path());
+        let scope = Scope::new("pilot-advisory-governance");
+        let mut config = base_loop_config(scope.clone());
+        point_config_at_dir(&mut config, dir.path());
+        write_source_file(
+            dir.path(),
+            "src/lib.rs",
+            "pub fn advisory_fixture() -> bool { true }\n",
+        );
+        import_v3_bundle(
+            &memory,
+            &forge,
+            &scope.namespace,
+            &sample_bundle("advisory"),
+        )
+        .await;
+        install_governance(
+            &memory,
+            &[
+                (
+                    forge_pilot::governance_predicates::AUTHORITY_DELEGATION_VALID,
+                    "true",
+                ),
+                (predicate, content),
+            ],
+        )
+        .await;
+
+        let resources = resources(memory, forge, &config);
+        let mut runner = LoopRunner::new(config, resources);
+        let report = runner.run().await.unwrap();
+
+        assert_eq!(report.actions_executed, 0, "{predicate}");
+        assert_eq!(report.exports_completed, 0, "{predicate}");
+        assert_eq!(report.imports_completed, 0, "{predicate}");
+        assert!(!report.iterations.is_empty(), "{predicate}");
+        for iteration in &report.iterations {
+            assert!(iteration.advisory_only, "{predicate}");
+            assert_eq!(iteration.action_family, Some(ActionFamily::AdvisoryOnly));
+        }
+    }
 }
 
 #[tokio::test]

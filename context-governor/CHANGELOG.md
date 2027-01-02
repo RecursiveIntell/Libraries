@@ -37,6 +37,11 @@
 - Hard-cascade budget enforcement now degrades to the protected minimum instead of failing when the requested target is below the minimum viable prompt.
 - Architecture, eval, Hermes integration, and complete implementation-plan docs.
 
+### Security
+
+- `scripts/live_eval.py` reads its provider's own `DEEPSEEK_API_KEY`. It used to
+  send the value of `OPENAI_API_KEY` to that provider.
+
 ### Changed
 
 - Recent messages win over old ones. What is left of the budget goes to the

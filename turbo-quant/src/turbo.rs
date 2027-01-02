@@ -93,6 +93,7 @@ impl TurboCode {
 /// quantizer state. Only these four values need to be persisted; all internal
 /// matrices are regenerated on demand.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "TurboQuantizerWire")]
 pub struct TurboQuantizer {
     dim: usize,
     /// Total bits per value: (bits-1) go to PolarQuant, 1 to QJL.
@@ -103,6 +104,54 @@ pub struct TurboQuantizer {
     mode: TurboMode,
     polar: PolarQuantizer,
     qjl: Option<QjlQuantizer>,
+}
+
+/// The stored form of [`TurboQuantizer`], not yet checked.
+#[derive(Deserialize)]
+struct TurboQuantizerWire {
+    dim: usize,
+    bits: u8,
+    projections: usize,
+    seed: u64,
+    mode: TurboMode,
+    polar: PolarQuantizer,
+    qjl: Option<QjlQuantizer>,
+}
+
+impl TryFrom<TurboQuantizerWire> for TurboQuantizer {
+    type Error = TurboQuantError;
+
+    /// The parts check themselves while they load. This makes sure that they belong together, as
+    /// the parts of a quantizer built by [`TurboQuantizer::new`] do.
+    fn try_from(wire: TurboQuantizerWire) -> Result<Self> {
+        let polar_bits = checked_polar_bits(wire.dim, wire.bits, wire.projections, wire.mode)?;
+        let polar_matches = wire.polar.dim() == wire.dim
+            && wire.polar.bits() == polar_bits
+            && wire.polar.seed() == wire.seed;
+        let qjl_matches = match (wire.mode, &wire.qjl) {
+            (TurboMode::PolarOnly, None) => true,
+            (TurboMode::PolarWithQjl, Some(qjl)) => {
+                qjl.dim() == wire.dim
+                    && qjl.projections() == wire.projections
+                    && qjl.seed() == qjl_seed(wire.seed)
+            }
+            _ => false,
+        };
+        if !polar_matches || !qjl_matches {
+            return Err(TurboQuantError::ProfileMismatch {
+                reason: "the stored parts do not belong to the stored quantizer settings".into(),
+            });
+        }
+        Ok(Self {
+            dim: wire.dim,
+            bits: wire.bits,
+            projections: wire.projections,
+            seed: wire.seed,
+            mode: wire.mode,
+            polar: wire.polar,
+            qjl: wire.qjl,
+        })
+    }
 }
 
 /// Query state prepared once for scoring multiple TurboQuant codes.
@@ -145,35 +194,11 @@ impl TurboQuantizer {
         mode: TurboMode,
         rotation_kind: RotationKind,
     ) -> Result<Self> {
-        if dim == 0 {
-            return Err(TurboQuantError::ZeroDimension);
-        }
-        if dim % 2 != 0 {
-            return Err(TurboQuantError::OddDimension { got: dim });
-        }
-        let valid_bits = match mode {
-            TurboMode::PolarOnly => (1..=16).contains(&bits),
-            TurboMode::PolarWithQjl => (2..=16).contains(&bits),
-        };
-        if !valid_bits {
-            return Err(TurboQuantError::InvalidBitWidth { got: bits });
-        }
-        if mode == TurboMode::PolarWithQjl && projections == 0 {
-            return Err(TurboQuantError::ZeroProjectionCount);
-        }
-
-        // Separate seeds for polar and QJL so they use independent random matrices.
-        let polar_seed = seed;
-        let qjl_seed = seed.wrapping_add(0xCAFE_BABE_0000_0001);
-
-        let polar_bits = match mode {
-            TurboMode::PolarOnly => bits,
-            TurboMode::PolarWithQjl => bits - 1,
-        };
-        let polar = PolarQuantizer::new_with_rotation(dim, polar_bits, polar_seed, rotation_kind)?;
+        let polar_bits = checked_polar_bits(dim, bits, projections, mode)?;
+        let polar = PolarQuantizer::new_with_rotation(dim, polar_bits, seed, rotation_kind)?;
         let qjl = match mode {
             TurboMode::PolarOnly => None,
-            TurboMode::PolarWithQjl => Some(QjlQuantizer::new(dim, projections, qjl_seed)?),
+            TurboMode::PolarWithQjl => Some(QjlQuantizer::new(dim, projections, qjl_seed(seed))?),
         };
 
         Ok(Self {
@@ -439,6 +464,35 @@ impl TurboQuantizer {
             },
         }
     }
+}
+
+/// Check the settings of a quantizer and return the bits that go to PolarQuant.
+fn checked_polar_bits(dim: usize, bits: u8, projections: usize, mode: TurboMode) -> Result<u8> {
+    if dim == 0 {
+        return Err(TurboQuantError::ZeroDimension);
+    }
+    if dim % 2 != 0 {
+        return Err(TurboQuantError::OddDimension { got: dim });
+    }
+    let valid_bits = match mode {
+        TurboMode::PolarOnly => (1..=16).contains(&bits),
+        TurboMode::PolarWithQjl => (2..=16).contains(&bits),
+    };
+    if !valid_bits {
+        return Err(TurboQuantError::InvalidBitWidth { got: bits });
+    }
+    if mode == TurboMode::PolarWithQjl && projections == 0 {
+        return Err(TurboQuantError::ZeroProjectionCount);
+    }
+    Ok(match mode {
+        TurboMode::PolarOnly => bits,
+        TurboMode::PolarWithQjl => bits - 1,
+    })
+}
+
+/// PolarQuant takes the seed itself and QJL this one, so they use independent random matrices.
+fn qjl_seed(seed: u64) -> u64 {
+    seed.wrapping_add(0xCAFE_BABE_0000_0001)
 }
 
 fn check_finite_vector(vector: &[f32]) -> Result<()> {

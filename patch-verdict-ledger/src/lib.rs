@@ -281,7 +281,9 @@ impl VerdictLedger {
             max_lines_changed_per_file,
         } = policy;
         let basis = serde_json::json!({
-            "schema": "patch-verdict-evaluation/v1",
+            // v2: the policy compares plain, case-folded paths. A v1 pass was judged by looser
+            // rules, so it is not reused.
+            "schema": "patch-verdict-evaluation/v2",
             "project_digest": project_digest(project)?,
             "policy": {
                 "forbidden_paths": forbidden_paths,

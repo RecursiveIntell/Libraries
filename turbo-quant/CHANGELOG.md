@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- A quantizer that is loaded from its stored form goes through the checks of its constructor. Until
+  now a stored `FastHadamardRotation` or `QjlQuantizer` with sizes that do not fit each other, also
+  inside a `TurboQuantizer`, `TurboSidecarIndex` or `KvCacheCompressor`, made the C kernels read or
+  write outside their buffers. Such a file is now an error. The stored form has not changed, and
+  files written by earlier versions load as before.
+- The signs and the QJL projection matrix are built again from the stored seed. The dense QR rotation
+  keeps its stored matrix, after a check of its shape.
+- Lengths are checked again right before every C call that takes a pointer.
+
 ## 0.2.4
 
 - Reconciles main with the published 0.2.3 C-kernel acceleration: FWHT, polar

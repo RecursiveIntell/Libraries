@@ -154,6 +154,11 @@ pub fn is_env_allowed(key: &str) -> bool {
     forge_policy::is_env_allowed(key)
 }
 
+/// Runs checks directly on this machine, as the current user.
+///
+/// This is not for code you don't trust. The environment is filtered, but a check can still read
+/// the user's files, such as Cargo's saved registry login, and use the network. Use the container
+/// backend for that.
 pub struct HostBackend {
     timeout_secs: u64,
     /// When set, child processes are spawned and reaped with `std::process`

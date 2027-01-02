@@ -434,6 +434,7 @@ pub struct ApprovalGrant {
     #[serde(default)]
     pub approver_lineage: Vec<String>,
     pub approved_at: String,
+    /// When the grant ends, as an RFC 3339 time. A value that can't be read counts as expired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     pub citation: ApprovalGrantCitation,

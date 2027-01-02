@@ -5,6 +5,7 @@ use forge_pilot::{
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -17,7 +18,7 @@ use super::explain::{
     explain_loop_report_detailed, explain_observation,
 };
 use super::prompt;
-use super::provider::{chat_loop, configure_provider, ChatProviderConfig};
+use super::provider::{chat_loop, configure_provider, pick_api_key, ChatProviderConfig};
 use super::storage::{
     build_loop_config, managed_storage_root_for_workspace, normalize_user_path, open_resources,
     uses_managed_or_legacy_storage_defaults,
@@ -409,11 +410,14 @@ impl AppState {
     }
 
     pub(super) fn load() -> Result<Self, String> {
-        let path = Self::config_path();
+        Self::load_from(&Self::config_path())
+    }
+
+    pub(super) fn load_from(path: &Path) -> Result<Self, String> {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        let contents = fs::read_to_string(path).map_err(|error| error.to_string())?;
         let mut state =
             serde_json::from_str::<Self>(&contents).map_err(|error| error.to_string())?;
         state.normalize_paths();
@@ -421,12 +425,15 @@ impl AppState {
     }
 
     pub(super) fn save(&self) -> Result<(), String> {
-        let path = Self::config_path();
+        self.save_to(&Self::config_path())
+    }
+
+    pub(super) fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
         let body = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
-        fs::write(path, body).map_err(|error| error.to_string())
+        write_owner_only(path, body.as_bytes()).map_err(|error| error.to_string())
     }
 
     pub(super) fn set_workspace_folder(&mut self, folder: PathBuf) {
@@ -539,10 +546,32 @@ impl AppState {
         }
     }
 
-    pub(super) fn openai_api_key(&self) -> Option<String> {
-        match &self.provider {
-            Some(ChatProviderConfig::OpenAi { api_key, .. }) => Some(api_key.clone()),
-            _ => None,
-        }
+    /// The key that a chat would use now, given the one from the environment.
+    pub(super) fn openai_api_key(&self, environment: &str) -> String {
+        let (typed, saved) = match &self.provider {
+            Some(ChatProviderConfig::OpenAi {
+                api_key,
+                session_key,
+                ..
+            }) => (session_key.as_str(), api_key.as_str()),
+            _ => ("", ""),
+        };
+        pick_api_key(typed, environment, saved).to_string()
     }
+}
+
+/// Write a file that only its owner can read. A file that is already there loses wider
+/// permissions before it gets its new content.
+fn write_owner_only(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = options.mode(0o600).open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(body)
+    }
+    #[cfg(not(unix))]
+    options.open(path)?.write_all(body)
 }

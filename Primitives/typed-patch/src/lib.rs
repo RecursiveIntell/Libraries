@@ -17,7 +17,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use forge_policy::{validate_forbidden_paths, validate_patch_caps, Violation, ViolationKind};
+use forge_policy::{
+    plain_relative_path, validate_forbidden_paths, validate_patch_caps, Violation, ViolationKind,
+};
 use sandbox_workspace::PatchFs;
 
 #[derive(Debug, thiserror::Error)]
@@ -237,6 +239,10 @@ impl StructuredPatch {
     }
 }
 
+/// Check a patch against `policy` and report every violation.
+///
+/// Each path must be written in its plain form (`src/lib.rs`, not `./src/lib.rs` or
+/// `src//lib.rs`), so the name that is checked is the name that is written.
 pub fn validate_patch(patch: &StructuredPatch, policy: &PatchPolicy) -> ValidationResult {
     let mut violations = Vec::new();
 
@@ -270,11 +276,19 @@ pub fn validate_patch(patch: &StructuredPatch, policy: &PatchPolicy) -> Validati
                 break;
             }
         }
+
+        if let Some(message) = odd_spelling(&edit.path) {
+            violations.push(Violation {
+                kind: ViolationKind::ForbiddenPath,
+                message,
+            });
+        }
     }
 
     let mut seen = BTreeSet::new();
     for edit in &patch.edits {
-        let key = edit.path.to_string_lossy().to_string();
+        let key = plain_relative_path(&edit.path)
+            .unwrap_or_else(|_| edit.path.to_string_lossy().to_string());
         if !seen.insert(key.clone()) {
             violations.push(Violation {
                 kind: ViolationKind::DuplicatePath,
@@ -284,9 +298,9 @@ pub fn validate_patch(patch: &StructuredPatch, policy: &PatchPolicy) -> Validati
     }
 
     let path_strings: Vec<String> = patch
-        .file_paths()
-        .into_iter()
-        .map(ToString::to_string)
+        .edits
+        .iter()
+        .map(|edit| edit.path.to_string_lossy().to_string())
         .collect();
     violations.extend(validate_forbidden_paths(
         &path_strings,
@@ -358,6 +372,24 @@ pub fn validate_patch(patch: &StructuredPatch, policy: &PatchPolicy) -> Validati
         ok: violations.is_empty(),
         violations,
     }
+}
+
+/// Why `path` is not in its plain form, or `None` when it is.
+///
+/// Absolute paths and `..` have violations of their own.
+fn odd_spelling(path: &Path) -> Option<String> {
+    if forge_policy::ensure_relative_path(path).is_err() {
+        return None;
+    }
+    let plain = match plain_relative_path(path) {
+        Ok(plain) => plain,
+        Err(error) => return Some(error.to_string()),
+    };
+    // Windows also separates names with a backslash, which is not an odd spelling there.
+    let written = path
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    (written != plain).then(|| format!("path '{written}' must be written as '{plain}'"))
 }
 
 pub fn apply_patch<F: PatchFs>(
@@ -806,6 +838,96 @@ mod tests {
             .violations
             .iter()
             .any(|violation| violation.kind == ViolationKind::InvalidOccurrence));
+    }
+
+    fn create_edit(path: &str) -> FileEdit {
+        FileEdit {
+            path: PathBuf::from(path),
+            mode: Some(FileMode::Create),
+            ops: vec![EditOp::Insert {
+                anchor: Anchor::BeforeLine {
+                    line: 1,
+                    context_before: vec![],
+                    context_after: vec![],
+                },
+                lines: vec!["text".into()],
+            }],
+        }
+    }
+
+    fn validate_paths(paths: &[&str], forbidden: &[&str]) -> ValidationResult {
+        let patch = StructuredPatch {
+            patch_id: uuid::Uuid::new_v4(),
+            summary: "paths".into(),
+            edits: paths.iter().map(|path| create_edit(path)).collect(),
+            notes: vec![],
+        };
+        let policy = PatchPolicy {
+            forbidden_paths: forbidden.iter().map(ToString::to_string).collect(),
+            ..permissive_policy()
+        };
+        validate_patch(&patch, &policy)
+    }
+
+    #[test]
+    fn validate_patch_blocks_forbidden_files_in_any_spelling() {
+        for path in [
+            "gate.sh",
+            "./gate.sh",
+            ".//gate.sh",
+            "././gate.sh",
+            "GATE.sh",
+        ] {
+            let validation = validate_paths(&[path], &["gate.sh"]);
+            assert!(!validation.ok, "{path}");
+            assert!(
+                validation
+                    .violations
+                    .iter()
+                    .any(|violation| violation.message.contains("forbidden pattern")),
+                "{path}: {:?}",
+                validation.violations
+            );
+        }
+    }
+
+    #[test]
+    fn validate_patch_asks_for_the_plain_spelling() {
+        assert!(validate_paths(&["src/a.rs", "src/b.rs"], &[]).ok);
+        for path in ["./src/a.rs", "src/./a.rs", "src//a.rs", "src/a.rs/"] {
+            let validation = validate_paths(&[path], &[]);
+            assert!(!validation.ok, "{path}");
+            assert!(
+                validation.violations[0].message.contains("'src/a.rs'"),
+                "{:?}",
+                validation.violations
+            );
+        }
+        assert!(!validate_paths(&["."], &[]).ok);
+    }
+
+    #[test]
+    fn validate_patch_sees_one_file_under_two_spellings() {
+        let validation = validate_paths(&["src/a.rs", "./src/a.rs"], &[]);
+        assert!(validation
+            .violations
+            .iter()
+            .any(|violation| violation.kind == ViolationKind::DuplicatePath));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_patch_refuses_names_it_cannot_read() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut edit = create_edit("x");
+        edit.path = PathBuf::from(std::ffi::OsStr::from_bytes(b"gate\xff.sh"));
+        let patch = StructuredPatch {
+            patch_id: uuid::Uuid::new_v4(),
+            summary: "bytes".into(),
+            edits: vec![edit],
+            notes: vec![],
+        };
+        assert!(!validate_patch(&patch, &permissive_policy()).ok);
     }
 
     #[test]

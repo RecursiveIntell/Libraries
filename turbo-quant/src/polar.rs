@@ -97,7 +97,9 @@ impl PolarCode {
     /// Reconstruct the dequantized angle for pair `i` in radians ∈ [−π, π).
     pub fn dequantize_angle(&self, i: usize) -> Result<f32> {
         let idx = self.angle_index(i)?;
-        // SAFETY: C function is pure computation on scalar values.
+        check_bits(self.bits)?;
+        // SAFETY: C function is pure computation on scalar values; bits is at most 16, so its
+        // shift stays inside 32 bits.
         Ok(unsafe { tq_polar_dequantize_angle(idx, self.bits) })
     }
 
@@ -166,10 +168,38 @@ impl PolarCode {
 /// encoding. The rotation is seeded deterministically, so the profile can
 /// record `(dim, seed, bits, rotation_kind)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "PolarQuantizerWire")]
 pub struct PolarQuantizer {
     dim: usize,
     bits: u8,
     rotation: RotationBackend,
+}
+
+/// The stored form of [`PolarQuantizer`], not yet checked.
+#[derive(Deserialize)]
+struct PolarQuantizerWire {
+    dim: usize,
+    bits: u8,
+    rotation: RotationBackend,
+}
+
+impl TryFrom<PolarQuantizerWire> for PolarQuantizer {
+    type Error = TurboQuantError;
+
+    fn try_from(wire: PolarQuantizerWire) -> Result<Self> {
+        check_shape(wire.dim, wire.bits)?;
+        if wire.rotation.dim() != wire.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: wire.dim,
+                got: wire.rotation.dim(),
+            });
+        }
+        Ok(Self {
+            dim: wire.dim,
+            bits: wire.bits,
+            rotation: wire.rotation,
+        })
+    }
 }
 
 /// Query state prepared once for scoring multiple PolarQuant codes.
@@ -186,15 +216,6 @@ impl PolarQuantizer {
     /// - `seed`: controls the random rotation. Identical `(dim, bits, seed)`
     ///   always produces an identical quantizer.
     pub fn new(dim: usize, bits: u8, seed: u64) -> Result<Self> {
-        if dim == 0 {
-            return Err(TurboQuantError::ZeroDimension);
-        }
-        if dim % 2 != 0 {
-            return Err(TurboQuantError::OddDimension { got: dim });
-        }
-        if bits == 0 || bits > 16 {
-            return Err(TurboQuantError::InvalidBitWidth { got: bits });
-        }
         Self::new_with_rotation(dim, bits, seed, RotationKind::Auto)
     }
 
@@ -205,15 +226,7 @@ impl PolarQuantizer {
         seed: u64,
         rotation_kind: RotationKind,
     ) -> Result<Self> {
-        if dim == 0 {
-            return Err(TurboQuantError::ZeroDimension);
-        }
-        if dim % 2 != 0 {
-            return Err(TurboQuantError::OddDimension { got: dim });
-        }
-        if bits == 0 || bits > 16 {
-            return Err(TurboQuantError::InvalidBitWidth { got: bits });
-        }
+        check_shape(dim, bits)?;
         let rotation = RotationBackend::new(dim, seed, rotation_kind)?;
         Ok(Self {
             dim,
@@ -237,6 +250,11 @@ impl PolarQuantizer {
         self.bits
     }
 
+    /// The seed of the rotation.
+    pub(crate) fn seed(&self) -> u64 {
+        self.rotation.seed()
+    }
+
     /// Resolved rotation backend.
     pub fn rotation_kind(&self) -> RotationKind {
         self.rotation.kind()
@@ -257,6 +275,7 @@ impl PolarQuantizer {
         let mut rotated = vec![0.0f32; self.dim];
         self.rotation.apply(vector, &mut rotated)?;
 
+        check_bits(self.bits)?;
         let pairs = self.dim / 2;
         let mut radii = Vec::with_capacity(pairs);
         let mut angle_indices = Vec::with_capacity(pairs);
@@ -389,6 +408,23 @@ impl PolarQuantizer {
     fn validate_code(&self, code: &PolarCode) -> Result<()> {
         code.validate_for(self.dim, self.bits)
     }
+}
+
+fn check_shape(dim: usize, bits: u8) -> Result<()> {
+    if dim == 0 {
+        return Err(TurboQuantError::ZeroDimension);
+    }
+    if dim % 2 != 0 {
+        return Err(TurboQuantError::OddDimension { got: dim });
+    }
+    check_bits(bits)
+}
+
+fn check_bits(bits: u8) -> Result<()> {
+    if bits == 0 || bits > 16 {
+        return Err(TurboQuantError::InvalidBitWidth { got: bits });
+    }
+    Ok(())
 }
 
 fn check_finite_vector(vector: &[f32]) -> Result<()> {

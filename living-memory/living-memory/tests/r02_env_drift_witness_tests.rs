@@ -12,9 +12,9 @@ use forge_engine::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// `CARGO` prefix is on the environment allow-list, so the baseline
-// environment fingerprint covers this variable.
-const DRIFT_VAR: &str = "CARGO_R02_WITNESS_DRIFT";
+// Names that start with `RUST_` are on the environment allow-list, so the
+// baseline environment fingerprint covers this variable.
+const DRIFT_VAR: &str = "RUST_R02_WITNESS_DRIFT";
 
 fn fixture() -> (tempfile::TempDir, StructuredPatch) {
     let dir = tempfile::tempdir().unwrap();

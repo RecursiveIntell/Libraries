@@ -6,7 +6,7 @@
 //! allowlisting, and database identity validation. It is intentionally policy
 //! infrastructure rather than an execution or storage layer.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
@@ -50,30 +50,110 @@ pub struct DbIdentitySpec<'a> {
     pub expected_schema_hash: &'a str,
 }
 
-const ALLOWED_ENV_PREFIXES: &[&str] = &[
+/// Variables a check needs, by exact name.
+const ALLOWED_ENV_NAMES: &[&str] = &[
     "PATH",
+    "PATHEXT",
     "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "USER",
+    "USERNAME",
+    "USERPROFILE",
     "LOGNAME",
     "LANG",
-    "LC_",
     "LANGUAGE",
     "TERM",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
     "COLORTERM",
     "SHELL",
-    "CARGO",
-    "RUSTUP",
-    "RUST",
-    "XDG_",
     "TMPDIR",
     "TMP",
     "TEMP",
+    "TEMPDIR",
+    "CARGO",
+    "CARGO_CACHE_RUSTC_INFO",
+    "CARGO_ENCODED_RUSTDOCFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_HOME",
+    "CARGO_HTTP_CAINFO",
+    "CARGO_HTTP_CHECK_REVOKE",
+    "CARGO_HTTP_MULTIPLEXING",
+    "CARGO_HTTP_TIMEOUT",
+    "CARGO_INCREMENTAL",
+    "CARGO_LOG",
+    "CARGO_REGISTRY_DEFAULT",
+    "RUSTC",
+    "RUSTC_BOOTSTRAP",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC_WRAPPER",
+    "RUSTDOC",
+    "RUSTDOCFLAGS",
+    "RUSTFLAGS",
+    "RUSTFMT",
     "CC",
+    "CC_ENABLE_DEBUG_OUTPUT",
+    "CC_SHELL_ESCAPED_FLAGS",
     "CXX",
-    "LD_",
+    "CXXFLAGS",
+    "CXXSTDLIB",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "LD_RUN_PATH",
     "PKG_CONFIG",
-    "SCCACHE",
-    "CCACHE",
+    "SCCACHE_CACHE_SIZE",
+    "SCCACHE_CONF",
+    "SCCACHE_DIR",
+    "SCCACHE_ERROR_LOG",
+    "SCCACHE_IDLE_TIMEOUT",
+    "SCCACHE_LOG",
+    "SCCACHE_NO_DAEMON",
+    "SCCACHE_SERVER_PORT",
+    "SCCACHE_SERVER_UDS",
+    "CCACHE_BASEDIR",
+    "CCACHE_COMPRESS",
+    "CCACHE_CONFIGPATH",
+    "CCACHE_CPP2",
+    "CCACHE_DIR",
+    "CCACHE_DISABLE",
+    "CCACHE_MAXSIZE",
+    "CCACHE_NOHASHDIR",
+    "CCACHE_SLOPPINESS",
+    "CCACHE_TEMPDIR",
+];
+
+/// Families of names in which every member is a build, locale or directory setting.
+const ALLOWED_ENV_PREFIXES: &[&str] = &[
+    "LC_",
+    "XDG_",
+    "RUST_",
+    "RUSTUP_",
+    "CARGO_BUILD_",
+    "CARGO_NET_",
+    "CARGO_PROFILE_",
+    "CARGO_RESOLVER_",
+    "CARGO_TARGET_",
+    "CARGO_TERM_",
+    "CARGO_UNSTABLE_",
+    "PKG_CONFIG_",
+];
+
+/// Compiler settings for one target, such as `CC_x86_64-unknown-linux-gnu`.
+const ALLOWED_ENV_TARGET_PREFIXES: &[&str] = &["CC_", "CXX_", "CXXFLAGS_"];
+
+/// Words that mark a name as holding a credential, whatever else allows it.
+const SECRET_ENV_WORDS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "KEY",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "CREDENTIAL",
+    "AUTH",
 ];
 
 pub fn verify_sqlite_db_identity(
@@ -198,6 +278,43 @@ pub fn ensure_relative_path(path: &Path) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// The one plain spelling of a workspace-relative path: its names joined by `/`.
+///
+/// The filesystem ignores `.` parts and doubled or trailing slashes, so several spellings reach
+/// the same file. Code that judges a path by its text must compare this spelling. Absolute paths,
+/// `..`, paths without a name and names that are not UTF-8 are errors.
+pub fn plain_relative_path(path: &Path) -> Result<String, PolicyError> {
+    ensure_relative_path(path)?;
+    let text = path.to_str().ok_or_else(|| {
+        PolicyError::InvalidPath(format!("path '{}' is not valid UTF-8", path.display()))
+    })?;
+    let plain = lexical_form(text);
+    if plain.is_empty() {
+        return Err(PolicyError::InvalidPath(format!(
+            "path '{text}' does not name a file"
+        )));
+    }
+    Ok(plain)
+}
+
+/// Resolve `.`, `..` and extra slashes in the text alone, without looking at the disk.
+fn lexical_form(path: &str) -> String {
+    let mut names: Vec<String> = Vec::new();
+    let mut prefix = String::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                names.pop();
+            }
+            Component::Normal(name) => names.push(name.to_string_lossy().into_owned()),
+            Component::RootDir => prefix.push('/'),
+            Component::Prefix(drive) => prefix.push_str(&drive.as_os_str().to_string_lossy()),
+        }
+    }
+    prefix + &names.join("/")
+}
+
 pub fn reject_symlinks(root: &Path, relative_path: &Path) -> Result<(), PolicyError> {
     ensure_relative_path(relative_path)?;
     let mut current = root.to_path_buf();
@@ -278,6 +395,10 @@ pub fn resolve_workspace_path(root: &Path, relative_path: &Path) -> Result<PathB
     Ok(current)
 }
 
+/// Report every path that a forbidden pattern covers.
+///
+/// Paths are compared in their plain spelling and without regard to upper or lower case, because
+/// on macOS and Windows `Cargo.toml` and `cargo.TOML` are the same file.
 pub fn validate_forbidden_paths(
     paths: &[String],
     forbidden_patterns: &[String],
@@ -381,13 +502,55 @@ pub fn validate_patch_caps(
     violations
 }
 
+/// Whether a check may inherit the environment variable `key`.
+///
+/// A check runs project code, so a variable that can carry a credential stays out. Names match
+/// exactly, apart from families that hold only settings. A caller that needs another variable
+/// passes it to the command itself.
 pub fn is_env_allowed(key: &str) -> bool {
-    ALLOWED_ENV_PREFIXES
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
+    let upper = key.to_ascii_uppercase();
+    if SECRET_ENV_WORDS.iter().any(|word| upper.contains(word)) {
+        return false;
+    }
+    ALLOWED_ENV_NAMES.contains(&key)
+        || ALLOWED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        || ALLOWED_ENV_TARGET_PREFIXES
+            .iter()
+            .filter_map(|prefix| key.strip_prefix(prefix))
+            .any(is_target_triple)
+        || is_registry_location(key)
 }
 
+/// Target names are lower case, unlike the names people give their own variables.
+fn is_target_triple(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_lowercase())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_.".contains(c))
+}
+
+/// `CARGO_REGISTRIES_<NAME>_INDEX` and `_PROTOCOL` say where a registry is, not how to sign in.
+fn is_registry_location(key: &str) -> bool {
+    key.strip_prefix("CARGO_REGISTRIES_")
+        .is_some_and(|rest| rest.ends_with("_INDEX") || rest.ends_with("_PROTOCOL"))
+}
+
+/// Whether a deny pattern covers `path` as written, in its plain spelling, or in another case.
 fn glob_matches(pattern: &str, path: &str) -> bool {
+    let plain = lexical_form(path);
+    pattern_matches(pattern, path)
+        || pattern_matches(pattern, &plain)
+        || pattern_matches(&fold_case(pattern), &fold_case(&plain))
+}
+
+/// Upper then lower case, so letters that only meet in upper case (such as the long s) fold too.
+fn fold_case(text: &str) -> String {
+    text.to_uppercase().to_lowercase()
+}
+
+fn pattern_matches(pattern: &str, path: &str) -> bool {
     match glob::Pattern::new(pattern) {
         Ok(glob) => glob.matches(path),
         Err(error) => {
@@ -450,11 +613,113 @@ mod tests {
         assert!(matches!(error, PolicyError::InvalidPath(_)));
     }
 
+    fn is_forbidden(path: &str, patterns: &[&str], allow_tests: bool) -> bool {
+        let patterns: Vec<String> = patterns.iter().map(ToString::to_string).collect();
+        !validate_forbidden_paths(&[path.to_string()], &patterns, allow_tests).is_empty()
+    }
+
     #[test]
-    fn env_allowlist_matches_expected_prefixes() {
-        assert!(is_env_allowed("CARGO_HOME"));
-        assert!(is_env_allowed("PATH"));
-        assert!(!is_env_allowed("AWS_SECRET_ACCESS_KEY"));
+    fn forbidden_patterns_cover_every_spelling_of_the_same_file() {
+        for path in [
+            "check.sh",
+            "./check.sh",
+            "././check.sh",
+            ".//check.sh",
+            "src/../check.sh",
+            "Check.SH",
+            "check.\u{17f}h",
+        ] {
+            assert!(is_forbidden(path, &["check.sh"], true), "{path}");
+        }
+        for path in [
+            "./.git/config",
+            ".git//config",
+            ".GIT/config",
+            "./tests/gate.rs",
+            "tests//gate.rs",
+            "./Cargo.lock",
+            "cargo.LOCK",
+            "./requirements-dev.txt",
+        ] {
+            assert!(is_forbidden(path, &[], false), "{path}");
+        }
+    }
+
+    #[test]
+    fn forbidden_patterns_leave_other_files_alone() {
+        for path in ["src/check.sh", "src/lib.rs", "docs/Cargo.lock.md"] {
+            assert!(!is_forbidden(path, &["check.sh"], false), "{path}");
+        }
+        assert!(!is_forbidden(
+            "./src/lib.rs",
+            &["README.md", ".github/**"],
+            true
+        ));
+    }
+
+    #[test]
+    fn plain_relative_path_gives_one_spelling_or_an_error() {
+        for path in ["src/a.rs", "./src/a.rs", "src/./a.rs", "src//a.rs"] {
+            assert_eq!(plain_relative_path(Path::new(path)).unwrap(), "src/a.rs");
+        }
+        for path in ["", ".", "./", "/etc/hosts", "../a.rs", "src/../a.rs"] {
+            assert!(plain_relative_path(Path::new(path)).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn env_allowlist_passes_what_a_build_needs() {
+        for key in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "CARGO_INCREMENTAL",
+            "CARGO_TARGET_DIR",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "CARGO_BUILD_JOBS",
+            "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_NET_OFFLINE",
+            "CARGO_REGISTRIES_INTERNAL_INDEX",
+            "RUSTFLAGS",
+            "RUSTC_WRAPPER",
+            "RUST_LOG",
+            "RUSTUP_TOOLCHAIN",
+            "CC",
+            "CC_x86_64-unknown-linux-gnu",
+            "CXX_aarch64_linux_android",
+            "PKG_CONFIG_PATH",
+            "LD_LIBRARY_PATH",
+            "LC_ALL",
+            "XDG_CACHE_HOME",
+            "SCCACHE_DIR",
+            "CCACHE_DIR",
+        ] {
+            assert!(is_env_allowed(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn env_allowlist_keeps_credentials_out() {
+        for key in [
+            "AWS_SECRET_ACCESS_KEY",
+            "CARGO_REGISTRY_TOKEN",
+            "CARGO_REGISTRIES_INTERNAL_TOKEN",
+            "CARGO_REGISTRIES_INTERNAL_SECRET_KEY",
+            "CARGO_HTTP_PROXY",
+            "HOMEBREW_GITHUB_API_TOKEN",
+            "USER_PASSWORD",
+            "TERMINAL_LOGIN",
+            "CC_REPORTER_ID",
+            "CCACHE_REMOTE_STORAGE",
+            "SCCACHE_REDIS",
+            "SCCACHE_AZURE_CONNECTION_STRING",
+            "LD_SDK_KEY",
+            "RUST_API_TOKEN",
+            "XDG_passwd",
+            "PATHS_FROM_ELSEWHERE",
+        ] {
+            assert!(!is_env_allowed(key), "{key}");
+        }
     }
 
     proptest! {

@@ -3,7 +3,8 @@
 //! Evaluates a typed [`WorkspaceGuardPolicy`] against a [`Subject`] and [`Action`]: path resources
 //! must resolve inside the initialized workspace root without traversing symlinks, sensitive host
 //! and repository paths (`.ssh`, `/etc/shadow`, `/etc/passwd`, `.git/hooks`, `.git/config`) are
-//! denied, and write/execute/network/process actions are gated by the policy.
+//! denied in any spelling and any case, and write/execute/network/process actions are gated by the
+//! policy.
 //!
 //! This is a **policy decision plane, not an OS sandbox**: it installs no Landlock, seccomp,
 //! cgroup, BPF-LSM or eBPF enforcement, and decisions record no such mechanism. Decisions are
@@ -51,7 +52,8 @@ pub struct WorkspaceGuardPolicy {
     pub allowed_binaries: BTreeSet<String>,
     /// Allow `ActionType::NetworkConnect` to loopback (`127.0.0.1` / `localhost`).
     pub allow_loopback_network: bool,
-    /// Additional forbidden path fragments.
+    /// Additional forbidden path fragments, compared like the built-in ones: with the resource as
+    /// it was given, and with the path it resolves to regardless of case.
     pub extra_forbidden_fragments: Vec<String>,
 }
 
@@ -121,33 +123,62 @@ impl WorkspacePolicyControlPlane {
         &self.audit_log
     }
 
+    fn forbidden_fragments(&self) -> impl Iterator<Item = &str> {
+        DEFAULT_FORBIDDEN_COMPONENTS
+            .iter()
+            .copied()
+            .chain(
+                self.policy
+                    .extra_forbidden_fragments
+                    .iter()
+                    .map(String::as_str),
+            )
+            .filter(|fragment| !fragment.is_empty())
+    }
+
+    /// The forbidden fragment that the resolved path runs into below the workspace root, if any.
+    ///
+    /// The path no longer holds the `.`, `..` and doubled slashes of the request. Case is folded
+    /// because some file systems ignore it. A root that itself lies in such a place was the
+    /// operator's choice, so the match has to reach past it.
+    fn forbidden_in_resolved(&self, resolved: &Path) -> Option<&str> {
+        let root_len = fold_case(&self.normalized_root.to_string_lossy()).len();
+        let path = fold_case(&resolved.to_string_lossy());
+        self.forbidden_fragments().find(|fragment| {
+            let fragment = fold_case(fragment);
+            path.rfind(&fragment)
+                .is_some_and(|start| start + fragment.len() > root_len)
+        })
+    }
+
+    /// Resolve a file resource, or say why it may not be touched.
+    fn admit_file(&self, resource: &str) -> std::result::Result<PathBuf, (String, String)> {
+        let resolved = self
+            .verify_within_workspace(resource)
+            .map_err(|reason| ("workspace_escape_denied".to_string(), reason))?;
+        match self.forbidden_in_resolved(&resolved) {
+            Some(rule) => Err(forbidden_resource(resource, rule)),
+            None => Ok(resolved),
+        }
+    }
+
     fn classify_action(&self, subject: &Subject, action: &Action) -> (bool, String, String) {
-        for forbidden in DEFAULT_FORBIDDEN_COMPONENTS.iter().copied().chain(
-            self.policy
-                .extra_forbidden_fragments
-                .iter()
-                .map(String::as_str),
-        ) {
-            if !forbidden.is_empty() && action.resource.contains(forbidden) {
-                return (
-                    false,
-                    "forbidden_sensitive_resource".to_string(),
-                    format!(
-                        "Resource '{}' matches forbidden rule '{}'",
-                        action.resource, forbidden
-                    ),
-                );
-            }
+        if let Some(rule) = self
+            .forbidden_fragments()
+            .find(|fragment| action.resource.contains(fragment))
+        {
+            let (class, reason) = forbidden_resource(&action.resource, rule);
+            return (false, class, reason);
         }
 
         match action.action_type {
-            ActionType::FileRead => match self.verify_within_workspace(&action.resource) {
+            ActionType::FileRead => match self.admit_file(&action.resource) {
                 Ok(resolved) => (
                     true,
                     "workspace_read_allowed".to_string(),
                     format!("Read confined within workspace: {}", resolved.display()),
                 ),
-                Err(reason) => (false, "workspace_escape_denied".to_string(), reason),
+                Err((class, reason)) => (false, class, reason),
             },
             ActionType::FileWrite => {
                 if !self.policy.allow_writes {
@@ -160,13 +191,13 @@ impl WorkspacePolicyControlPlane {
                         ),
                     );
                 }
-                match self.verify_within_workspace(&action.resource) {
+                match self.admit_file(&action.resource) {
                     Ok(resolved) => (
                         true,
                         "workspace_write_allowed".to_string(),
                         format!("Write confined within workspace: {}", resolved.display()),
                     ),
-                    Err(reason) => (false, "workspace_escape_denied".to_string(), reason),
+                    Err((class, reason)) => (false, class, reason),
                 }
             }
             ActionType::FileExecute | ActionType::ProcessSpawn => {
@@ -294,6 +325,21 @@ impl WorkspacePolicyControlPlane {
             ))
         }
     }
+}
+
+fn forbidden_resource(resource: &str, rule: &str) -> (String, String) {
+    (
+        "forbidden_sensitive_resource".to_string(),
+        format!("Resource '{resource}' matches forbidden rule '{rule}'"),
+    )
+}
+
+/// Upper then lower case, so letters that only meet in upper case (such as the long s) fold too.
+fn fold_case(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// Lexical normalization used before initialization (the root is canonicalized in `initialize`).
@@ -606,6 +652,82 @@ mod tests {
         assert!(!absolute.allowed);
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sensitive_paths_are_denied_in_every_spelling() {
+        let root = temp_dir("root-spelling");
+        let mut plane = plane_for(&root);
+        let absolute = format!("{}//.git//config", root.display());
+
+        for resource in [
+            ".git/hooks/pre-commit",
+            ".git//hooks/pre-commit",
+            ".git/./hooks/pre-commit",
+            ".git/x/../config",
+            "./.GIT/Config",
+            "vendor/lib/.git//config",
+            "home/.SSH/id",
+            &absolute,
+        ] {
+            for kind in [ActionType::FileRead, ActionType::FileWrite] {
+                let decision = plane.evaluate(&subject(), &action(kind, resource)).unwrap();
+                assert!(!decision.allowed, "{resource}");
+                assert!(
+                    decision.reason.contains("forbidden rule"),
+                    "{resource}: {}",
+                    decision.reason
+                );
+            }
+        }
+        for resource in ["src/lib.rs", ".github/workflows/ci.yml", ".gitignore"] {
+            let decision = plane
+                .evaluate(&subject(), &action(ActionType::FileWrite, resource))
+                .unwrap();
+            assert!(decision.allowed, "{resource}: {}", decision.reason);
+        }
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_policy_fragment_is_denied_in_every_spelling() {
+        let root = temp_dir("root-fragment");
+        let mut policy = WorkspaceGuardPolicy::bounded_coding(root.clone(), Vec::new());
+        policy.extra_forbidden_fragments = vec!["deploy/Keys".to_string()];
+        let mut plane = WorkspacePolicyControlPlane::new(policy);
+        plane.initialize().unwrap();
+
+        for resource in ["deploy/Keys/a", "deploy//keys/a", "deploy/b/../KEYS"] {
+            let decision = plane
+                .evaluate(&subject(), &action(ActionType::FileWrite, resource))
+                .unwrap();
+            assert!(!decision.allowed, "{resource}");
+        }
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_below_a_sensitive_name_stays_usable() {
+        let parent = temp_dir("root-below");
+        let root = parent.join(".ssh-tools");
+        fs::create_dir_all(&root).unwrap();
+        let mut plane = plane_for(&root);
+
+        let plain = plane
+            .evaluate(&subject(), &action(ActionType::FileWrite, "src/main.rs"))
+            .unwrap();
+        assert!(plain.allowed, "{}", plain.reason);
+        let nested = plane
+            .evaluate(&subject(), &action(ActionType::FileWrite, ".Ssh/key"))
+            .unwrap();
+        assert!(!nested.allowed);
+
+        fs::remove_dir_all(&parent).ok();
     }
 
     #[cfg(target_os = "linux")]
