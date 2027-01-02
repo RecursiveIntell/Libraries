@@ -385,6 +385,51 @@ fn newer_messages_are_kept_before_the_oldest_ones() {
 }
 
 #[test]
+fn a_long_job_keeps_the_recent_steps_that_there_is_room_for() {
+    // Short results and results that name a file are kept before ordinary text.
+    // The old ones must not use up the room and then go with their calls.
+    let mut chat = vec![message("user", "Go through every file in the list.")];
+    for n in 0..200 {
+        chat.push(call(
+            n,
+            "I look.",
+            "read_file",
+            json!({"path": format!("/w/{n}.py")}),
+        ));
+        chat.push(result(
+            n,
+            "read_file",
+            format!("/w/{n}.py: {}", "data ".repeat(60)),
+        ));
+    }
+    let policy = policy(65_536);
+    let target = policy.target_tokens;
+    let after = compact_context(CompactRequest {
+        session_id: "long-job".into(),
+        messages: chat.clone(),
+        policy,
+        focus: None,
+        hmac_key_path: None,
+    })
+    .unwrap()
+    .compacted_messages;
+    assert!(tokens(&after) <= target);
+    let kept = after
+        .iter()
+        .filter_map(|message| message.content.strip_prefix("/w/")?.split(".py").next())
+        .map(|n| n.parse().unwrap())
+        .collect::<Vec<usize>>();
+    // The beginning is protected. After it come the newest steps, without a gap.
+    assert!(
+        kept.len() > 100,
+        "only {} of 200 steps are left",
+        kept.len()
+    );
+    assert_eq!(kept[0], 0);
+    assert!(kept[1..].iter().copied().eq(201 - kept.len()..200));
+}
+
+#[test]
 fn answers_that_name_files_never_fill_the_whole_target() {
     let chat = shorten_again_and_again(40, |n| {
         format!(

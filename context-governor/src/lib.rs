@@ -1520,12 +1520,16 @@ fn allocate_items_v1(
     // What has to stay is counted first. What is left of the budget goes to
     // the newest messages: filled from the oldest on, it would keep the same
     // ones at every pass and forget everything that came after them.
+    // A tool result waits its turn with the step that it belongs to. Counted
+    // first, the old results used up the room for all steps and were then
+    // dropped with them.
     let mut order = items.iter().rev().collect::<Vec<_>>();
     order.sort_by_key(|item| {
         !(in_protected_head(item)
             || in_protected_tail(item)
             || matches!(item.item_type, ItemType::LatestUserMessage)
             || (!aggressive
+                && !item.role_set.iter().any(|role| role == "tool")
                 && matches!(item.preservation_policy, PreservationPolicy::KeepVerbatim)))
     });
     let mut room_for_ordinary = !aggressive;

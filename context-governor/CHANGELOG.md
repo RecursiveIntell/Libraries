@@ -43,6 +43,9 @@
   newest messages instead of the oldest, and `protect_last_n` is the most that
   stays: the protected messages take at most half of the target, except for the
   newest step, which the agent hasn't read yet.
+- A long job keeps as many of its recent steps as there is room for. Short tool
+  results, and those that name a file, were counted before any other message, so
+  the old ones used up the room and were then dropped together with their calls.
 - V2 receipts are always planned to fit their target, in every budget mode,
   because they can't be finalized over it. When a chat is over its target, kept
   messages are let go, oldest first, and listed in the summary. The protected
