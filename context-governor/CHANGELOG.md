@@ -75,8 +75,8 @@
 
 ### Fixed
 
-- The summary never has the same role as a message next to it. Some model
-  providers refuse two assistant messages in a row.
+- Next to an assistant message the summary is always a user message. Hosts merge
+  two assistant messages in a row, and the summary was lost in the merged one.
 - A chat can always be shortened again. Messages that name files, errors or
   rules were kept for ever, and so was every earlier summary, until they alone
   were over the target and each further pass was refused.
