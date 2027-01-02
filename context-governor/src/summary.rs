@@ -9,7 +9,7 @@ use crate::{
     lineage::is_compaction_projection, push_unique_indexed, Message, StructuredContextSummaryV1,
     SUMMARY_PREFIX,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const ANCHORS_HEADING: &str = "## Structured anchors";
 pub(crate) const SUMMARIZED_CONTEXT_HEADING: &str = "## Preserved / summarized context";
@@ -204,9 +204,11 @@ pub(crate) fn dropped_note(count: usize) -> String {
 /// Shortens a generated summary by dropping its oldest summarized items.
 ///
 /// Items are listed oldest first, so cutting the text at a length would drop
-/// the most recent ones, which the next turn is most likely to need. The
-/// anchors above the lists and any section below them stay. Returns `None` when
-/// the summary has no such list, or when dropping every item is not enough.
+/// the most recent ones, which the next turn is most likely to need. What the
+/// user and the agent said says more in one line than a tool's output does, so
+/// it counts as younger than it is. The anchors above the lists stay. Returns
+/// `None` when the summary has no such list, or when dropping every item is not
+/// enough.
 pub(crate) fn drop_oldest_summarized_lines(
     summary: &str,
     fits: impl Fn(&str) -> bool,
@@ -220,23 +222,26 @@ pub(crate) fn drop_oldest_summarized_lines(
         .iter()
         .find_map(|line| dropped_count(line))
         .unwrap_or_default();
-    let count = lines[start..]
+    let mut oldest_first = (start..lines.len())
+        .filter(|index| lines[*index].starts_with("- "))
+        .collect::<Vec<_>>();
+    let count = oldest_first.len();
+    let age = oldest_first
         .iter()
-        .filter(|line| line.starts_with("- "))
-        .count();
+        .enumerate()
+        .map(|(position, index)| (*index, (count - position) / worth_of(lines[*index])))
+        .collect::<BTreeMap<_, _>>();
+    oldest_first.sort_by_key(|index| std::cmp::Reverse(age[index]));
     let without_oldest = |dropped: usize| {
+        let gone = oldest_first[..dropped].iter().collect::<BTreeSet<_>>();
         let note = dropped_note(already_dropped + dropped);
         let mut kept = lines[..start].to_vec();
         kept.push(&note);
-        let mut seen = 0usize;
-        kept.extend(lines[start..].iter().filter(|line| {
-            if line.starts_with("- ") {
-                seen += 1;
-                seen > dropped
-            } else {
-                dropped_count(line).is_none()
-            }
-        }));
+        kept.extend(
+            (start..lines.len())
+                .filter(|index| !gone.contains(index) && dropped_count(lines[*index]).is_none())
+                .map(|index| lines[index]),
+        );
         kept.join("\n")
     };
     // Each extra item dropped makes the text shorter, so the smallest number
@@ -254,6 +259,16 @@ pub(crate) fn drop_oldest_summarized_lines(
         }
     }
     best
+}
+
+/// How many times longer a line may stay than one on a tool's output.
+fn worth_of(line: &str) -> usize {
+    let mut parts = line.splitn(4, ' ').skip(2);
+    match parts.next() {
+        Some("user:") => 8,
+        Some("assistant:") if !line.contains("[tool call] ") => 4,
+        _ => 1,
+    }
 }
 
 /// Take out the lines that would read like an instruction once they stand in a

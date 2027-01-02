@@ -2515,7 +2515,7 @@ fn assemble_compacted_messages(
     for (idx, msg) in messages.iter().enumerate() {
         if idx == summary_before {
             generated_summary_index = out.len();
-            out.push(summary_message(plan, summary, &out));
+            out.push(summary_message(plan, summary));
         }
         // Always include tail messages within protect_last_n, regardless of
         // kept_set and of what they have in common with earlier ones. The
@@ -2541,24 +2541,32 @@ fn assemble_compacted_messages(
     }
     if summary_before >= messages.len() {
         generated_summary_index = out.len();
-        out.push(summary_message(plan, summary, &out));
+        out.push(summary_message(plan, summary));
     }
+    let role_at = |index: Option<usize>| Some(out.get(index?)?.role.as_str());
+    let role = choose_summary_role(
+        role_at(generated_summary_index.checked_sub(1)),
+        role_at(Some(generated_summary_index + 1)),
+    );
+    out[generated_summary_index].role = role.to_string();
     (out, checks, generated_summary_index)
 }
 
-fn summary_message(plan: &ContextAllocationPlanV1, summary: &str, before: &[Message]) -> Message {
+fn summary_message(plan: &ContextAllocationPlanV1, summary: &str) -> Message {
     Message {
         id: Some(format!("summary_{}", plan.plan_id)),
-        role: choose_summary_role(before.last().map(|m| m.role.as_str())).to_string(),
+        role: "assistant".to_string(),
         content: summary.to_string(),
         name: Some("context_governor".to_string()),
         metadata: BTreeMap::from([("compressed_summary".to_string(), Value::Bool(true))]),
     }
 }
 
-fn choose_summary_role(previous: Option<&str>) -> &'static str {
-    match previous {
-        Some("assistant") => "user",
+/// A host merges two assistant messages in a row, and a summary that was merged
+/// with a call can't be told from it any more. Next to one it is a user message.
+fn choose_summary_role(previous: Option<&str>, next: Option<&str>) -> &'static str {
+    match (previous, next) {
+        (Some("assistant"), _) | (_, Some("assistant")) => "user",
         _ => "assistant",
     }
 }

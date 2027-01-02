@@ -186,6 +186,13 @@ impl Chat {
             assert!(listed.insert(hash), "pass {pass} lists {id} twice");
         }
         assert_eq!(after[0], before[0], "the instructions stay first");
+        let at = after.iter().position(is_summary).unwrap();
+        for neighbour in [after.get(at - 1), after.get(at + 1)].into_iter().flatten() {
+            assert!(
+                after[at].role != "assistant" || neighbour.role != "assistant",
+                "pass {pass}: a host would merge the summary into another message"
+            );
+        }
         let without_ids = |message: &Message| (message.role.clone(), message.content.clone());
         assert_eq!(
             without_ids(after.last().unwrap()),
@@ -483,6 +490,28 @@ fn work_for_the_current_request_is_listed_as_done() {
     let summary = summary_of(&chat.messages);
     assert!(!summary.contains("## Already done for the current request"));
     assert!(summary.contains("module_"));
+}
+
+#[test]
+fn what_the_user_asked_stays_in_the_summary_longer_than_tool_output() {
+    let mut chat = Chat::new(64_000, "gist");
+    work(&mut chat, 9, 40_000);
+    let asked_before = chat.turns - 1;
+    let text = chat
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for turn in 1..=asked_before {
+        assert!(
+            text.contains(&format!("Request {turn}: make")),
+            "request {turn} of {asked_before} is gone"
+        );
+    }
+    // They don't push out what the agent did last.
+    let summary = summary_of(&chat.messages);
+    assert!(summary.contains(" tool read_file: step "));
 }
 
 #[test]

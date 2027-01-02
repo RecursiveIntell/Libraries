@@ -59,7 +59,8 @@
   once instead of two or three times.
 - A summary that is over its character or token limit now drops its oldest
   summarized items and says how many, instead of cutting the text at the end,
-  which removed the most recent ones.
+  which removed the most recent ones. What the user wrote outlives the
+  assistant's text, and both outlive tool output.
 - Mixed receipt stores now discriminate on `receipt.schema`; V2 cannot be
   silently deserialized and rewritten as V1.
 - Existing V1 receipts remain unchanged and require an explicit parent locator
@@ -74,6 +75,8 @@
 
 ### Fixed
 
+- The summary never has the same role as a message next to it. Some model
+  providers refuse two assistant messages in a row.
 - A chat can always be shortened again. Messages that name files, errors or
   rules were kept for ever, and so was every earlier summary, until they alone
   were over the target and each further pass was refused.
