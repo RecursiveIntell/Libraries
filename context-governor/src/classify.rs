@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     compact_preview, contains_any, contains_path_signal, count_tokens_text, detect_content_kind,
-    hash_text, is_aggressive_allocator, CompactionPolicy, Message,
+    hash_text, is_aggressive_allocator, is_tool_step, latest_user_index,
+    lineage::is_compaction_projection, recoverable_text, CompactionPolicy, Message,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -577,17 +578,18 @@ pub(crate) fn classify_messages(
     messages: &[Message],
     policy: &CompactionPolicy,
 ) -> Vec<ContextItemV1> {
-    let latest_user = messages
-        .iter()
-        .rposition(|m| m.role == "user")
-        .unwrap_or(messages.len() - 1);
+    let latest_user = latest_user_index(messages).unwrap_or(messages.len() - 1);
     let mut seen_hashes = BTreeSet::new();
     messages
         .iter()
         .enumerate()
         .map(|(idx, msg)| {
-            let h = hash_text(&msg.content);
-            let duplicate = !seen_hashes.insert(h.clone());
+            let h = hash_text(&recoverable_text(msg));
+            // A repeated step is not a repeated statement: two tool calls with
+            // the same words did two things. Recent messages are never thinned.
+            let duplicate = !seen_hashes.insert(h.clone())
+                && !is_tool_step(msg)
+                && idx < messages.len().saturating_sub(policy.protect_last_n);
             classify_message(session_id, idx, latest_user, msg, h, duplicate, policy)
         })
         .collect()
@@ -604,7 +606,9 @@ fn classify_message(
 ) -> ContextItemV1 {
     let content_l = msg.content.to_lowercase();
     let aggressive = is_aggressive_allocator(policy);
-    let counted_tokens = count_tokens_text(&msg.content, policy);
+    // Keeping a message keeps its tool-call arguments too, so they count
+    // towards what it costs to keep.
+    let counted_tokens = count_tokens_text(&recoverable_text(msg), policy);
     let msg_chars = msg.content.chars().count();
     let long_message = msg_chars > 600;
     let mut item_type = ItemType::LowRiskNarrative;
@@ -615,7 +619,12 @@ fn classify_message(
     // Plan detection: structured plans survive compaction cycles.
     let has_plan = detect_plan_content(&msg.content);
 
-    if msg.role == "system" || msg.role == "developer" {
+    let earlier_summary = is_compaction_projection(msg);
+    if earlier_summary {
+        // The new summary takes over what this one lists. It talks about
+        // receipts, files and errors, which must not keep it for ever.
+        reasons.push("earlier-summary".to_string());
+    } else if msg.role == "system" || msg.role == "developer" {
         item_type = ItemType::ActiveInstruction;
         authority = AuthorityClass::MustPreserveExact;
         policy = PreservationPolicy::KeepVerbatim;
@@ -727,16 +736,18 @@ fn classify_message(
         reasons.push("duplicate-content".to_string());
     }
 
-    if contains_any(
-        &content_l,
-        &[
-            "likely",
-            "potentially",
-            "would likely",
-            "may indicate",
-            "logically connect",
-        ],
-    ) {
+    if !earlier_summary
+        && contains_any(
+            &content_l,
+            &[
+                "likely",
+                "potentially",
+                "would likely",
+                "may indicate",
+                "logically connect",
+            ],
+        )
+    {
         if matches!(
             authority,
             AuthorityClass::SummaryOk | AuthorityClass::ArchiveOk
