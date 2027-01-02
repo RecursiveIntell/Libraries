@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -42,6 +43,12 @@ pub use v3::*;
 pub mod failure;
 pub use failure::*;
 mod file_store;
+mod retention;
+mod summary;
+use summary::{
+    carried_over, drop_oldest_summarized_lines, dropped_note, source_of, withhold_instructions,
+    CarriedOver, ANCHORS_HEADING, CURRENT_REQUEST_HEADING, SUMMARIZED_CONTEXT_HEADING,
+};
 
 #[cfg(feature = "sqlite-store")]
 pub mod sqlite_store;
@@ -50,7 +57,6 @@ pub use sqlite_store::*;
 
 const CHARS_PER_TOKEN: usize = 4;
 const SUMMARY_PREFIX: &str = "[CONTEXT COMPACTION — RECEIPT-BACKED REFERENCE ONLY]";
-const SUMMARIZED_CONTEXT_HEADING: &str = "## Preserved / summarized context";
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
@@ -683,6 +689,21 @@ pub fn compact_context_with_memory_sink(
     request: CompactRequest,
     memory_sink: Option<&mut dyn MemorySink>,
 ) -> Result<CompactResponse, ContextGovernorError> {
+    compact_in_lineage(request, None, memory_sink)
+}
+
+/// Where a compaction stands among the receipts of its chat.
+pub(crate) struct LineagePosition<'a> {
+    pub parent_receipt_id: Option<&'a str>,
+}
+
+/// Compact a chat. Receipts with a lineage can't be finalized over their
+/// target, so for them the target binds in every budget mode.
+pub(crate) fn compact_in_lineage(
+    request: CompactRequest,
+    lineage: Option<LineagePosition<'_>>,
+    memory_sink: Option<&mut dyn MemorySink>,
+) -> Result<CompactResponse, ContextGovernorError> {
     if request.messages.is_empty() {
         return Err(ContextGovernorError::EmptyMessages);
     }
@@ -702,6 +723,13 @@ pub fn compact_context_with_memory_sink(
     }
     let mut compaction_policy = request.policy.clone();
     compaction_policy.target_tokens = admitted_target - post_finalize_reserve;
+    let target_binds = lineage.is_some()
+        || post_finalize_reserve > 0
+        || !matches!(request.policy.budget_mode, BudgetMode::SoftWarn);
+    if target_binds {
+        compaction_policy.protect_last_n =
+            retention::recent_messages_that_fit(&request.messages, &compaction_policy);
+    }
 
     let original_tokens = count_tokens_messages(&request.messages, &request.policy);
     let original_hash = hash_messages(&request.messages)?;
@@ -787,11 +815,20 @@ pub fn compact_context_with_memory_sink(
         );
     }
 
+    retention::let_oldest_go(
+        &request.messages,
+        &mut plan,
+        &compaction_policy,
+        target_binds,
+    );
+    keep_tool_pairs_together(&request.messages, &mut plan, &compaction_policy);
     let (exact_store, exact_store_checks) = build_exact_store(&request.messages, &plan);
     plan.hot_path_operation_counts.disposition_membership_checks = exact_store_checks;
     let receipt_id = format!("ctxr_{}", Uuid::new_v4().simple());
+    let parent_receipt_id = lineage.and_then(|position| position.parent_receipt_id);
+    let carried = carried_over(&request.messages, parent_receipt_id);
     let (structured_summary, unique_value_checks) =
-        build_structured_summary(&request.messages, &plan);
+        build_structured_summary(&request.messages, &plan, &carried);
     plan.hot_path_operation_counts
         .unique_value_membership_checks = unique_value_checks;
     let (mut summary, summary_membership_checks) = build_summary(
@@ -799,6 +836,7 @@ pub fn compact_context_with_memory_sink(
         &plan,
         &compaction_policy,
         &structured_summary,
+        &carried,
         &receipt_id,
     );
     plan.hot_path_operation_counts.summary_membership_checks = summary_membership_checks;
@@ -807,6 +845,13 @@ pub fn compact_context_with_memory_sink(
         .iter()
         .map(|message| message.content.clone())
         .collect::<Vec<_>>();
+    let (checked, withheld) = withhold_instructions(&summary);
+    if withheld > 0 {
+        summary = checked;
+        warnings.push(format!(
+            "boundary audit withheld {withheld} summary lines that read like instructions; the exact text is in the receipt"
+        ));
+    }
     let boundary_audit = audit_compression_boundary(&boundary_sources, &summary);
     if !boundary_audit.safe_to_reinject {
         summary = safe_recovery_summary(&receipt_id);
@@ -829,18 +874,25 @@ pub fn compact_context_with_memory_sink(
                 .to_string(),
         );
     }
-    if matches!(
-        request.policy.budget_mode,
-        BudgetMode::HardCascade | BudgetMode::FailClosed
-    ) || (post_finalize_reserve > 0
-        && matches!(request.policy.budget_mode, BudgetMode::SoftWarn))
-    {
-        compacted_messages = enforce_budget(
-            compacted_messages,
+    if target_binds && !matches!(request.policy.budget_mode, BudgetMode::HardLimit) {
+        let warnings_before = warnings.len();
+        match enforce_budget(
+            compacted_messages.clone(),
             &compaction_policy,
             generated_summary_index,
             &mut warnings,
-        )?;
+        ) {
+            Ok(within_budget) => compacted_messages = within_budget,
+            // A soft budget still shows what it came to. The caller decides:
+            // finalizing it over the target is refused.
+            Err(ContextGovernorError::CannotMeetTarget { .. })
+                if post_finalize_reserve == 0
+                    && matches!(request.policy.budget_mode, BudgetMode::SoftWarn) =>
+            {
+                warnings.truncate(warnings_before);
+            }
+            Err(error) => return Err(error),
+        }
     }
 
     let compacted_tokens = count_tokens_messages(&compacted_messages, &request.policy);
@@ -1105,11 +1157,14 @@ fn count_tokens_cl100k(text: &str) -> usize {
 fn count_tokens_messages(messages: &[Message], policy: &CompactionPolicy) -> usize {
     messages
         .iter()
-        .map(|m| {
-            count_tokens_text(&m.content, policy)
-                + message_overhead_tokens(policy, &m.role, m.name.as_deref())
-        })
+        .map(|message| message_tokens(message, policy))
         .sum()
+}
+
+/// What a message costs to send. Its tool calls are sent along with its text.
+pub(crate) fn message_tokens(message: &Message, policy: &CompactionPolicy) -> usize {
+    count_tokens_text(&recoverable_text(message), policy)
+        + message_overhead_tokens(policy, &message.role, message.name.as_deref())
 }
 
 fn message_overhead_tokens(policy: &CompactionPolicy, role: &str, name: Option<&str>) -> usize {
@@ -1452,14 +1507,35 @@ fn allocate_items_v1(
     let len = items.len();
     let aggressive = is_aggressive_allocator_mode(&allocator);
     let head_limit = head_keep_max_tokens(policy);
-    for item in &items {
-        let in_head = item.start_index < policy.protect_first_n;
-        let in_tail = item.start_index + policy.protect_last_n >= len;
-        let protected_head = in_head && (!aggressive || item.approx_tokens <= head_limit);
-        let protected_tail = in_tail
+    let in_protected_head = |item: &ContextItemV1| {
+        item.start_index < policy.protect_first_n
+            && (!aggressive || item.approx_tokens <= head_limit)
+    };
+    let in_protected_tail = |item: &ContextItemV1| {
+        item.start_index + policy.protect_last_n >= len
             && (!aggressive
                 || item.approx_tokens <= 300
-                || matches!(item.item_type, ItemType::LatestUserMessage));
+                || matches!(item.item_type, ItemType::LatestUserMessage))
+    };
+    // What has to stay is counted first. What is left of the budget goes to
+    // the newest messages: filled from the oldest on, it would keep the same
+    // ones at every pass and forget everything that came after them.
+    // A tool result waits its turn with the step that it belongs to. Counted
+    // first, the old results used up the room for all steps and were then
+    // dropped with them.
+    let mut order = items.iter().rev().collect::<Vec<_>>();
+    order.sort_by_key(|item| {
+        !(in_protected_head(item)
+            || in_protected_tail(item)
+            || matches!(item.item_type, ItemType::LatestUserMessage)
+            || (!aggressive
+                && !item.role_set.iter().any(|role| role == "tool")
+                && matches!(item.preservation_policy, PreservationPolicy::KeepVerbatim)))
+    });
+    let mut room_for_ordinary = !aggressive;
+    for item in order {
+        let protected_head = in_protected_head(item);
+        let protected_tail = in_protected_tail(item);
         match item.preservation_policy {
             PreservationPolicy::Quarantine => quarantined.push(item.item_id.clone()),
             PreservationPolicy::OmitDuplicate => omitted.push(item.item_id.clone()),
@@ -1499,9 +1575,13 @@ fn allocate_items_v1(
                 let must_keep = matches!(item.item_type, ItemType::LatestUserMessage)
                     || protected_head
                     || protected_tail;
-                if must_keep
-                    || (!aggressive && used_tokens + item.approx_tokens <= policy.target_tokens / 2)
-                {
+                // Ordinary messages are kept without a gap: once one doesn't
+                // fit, the older ones are summarized too.
+                if !must_keep {
+                    room_for_ordinary &=
+                        used_tokens + item.approx_tokens <= policy.target_tokens / 2;
+                }
+                if must_keep || room_for_ordinary {
                     kept.push(item.item_id.clone());
                     used_tokens = used_tokens.saturating_add(item.approx_tokens);
                 } else {
@@ -1742,6 +1822,177 @@ Use context_expand(receipt_id=..., item_id=...) to recover omitted text."
         .saturating_add(12)
 }
 
+/// The user's latest message. A summary can have the same role, because roles
+/// have to alternate, but it isn't a request.
+pub(crate) fn latest_user_index(messages: &[Message]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|message| message.role == "user" && !lineage::is_compaction_projection(message))
+}
+
+/// The tool calls an assistant message makes, in the host's wire format.
+fn tool_calls(message: &Message) -> &[Value] {
+    message
+        .metadata
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn is_tool_result(message: &Message) -> bool {
+    matches!(message.role.as_str(), "tool" | "function")
+}
+
+/// Whether a message is one side of a tool call. Such a message is never a
+/// duplicate: its text is often empty, and what it did is in its metadata.
+pub(crate) fn is_tool_step(message: &Message) -> bool {
+    is_tool_result(message)
+        || !tool_calls(message).is_empty()
+        || message.metadata.contains_key("tool_call_id")
+}
+
+fn tool_call_name_and_arguments(call: &Value) -> (&str, Cow<'_, str>) {
+    let function = call.get("function").unwrap_or(call);
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let arguments = match function.get("arguments").or_else(|| function.get("input")) {
+        Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
+        Some(value) => Cow::Owned(value.to_string()),
+        None => Cow::Borrowed(""),
+    };
+    (name, arguments)
+}
+
+/// Everything a dropped message said and did, as the text that is stored,
+/// searched and handed back. Without tool calls this is the message's content,
+/// byte for byte.
+pub(crate) fn recoverable_text(message: &Message) -> Cow<'_, str> {
+    let calls = tool_calls(message);
+    if calls.is_empty() {
+        return Cow::Borrowed(&message.content);
+    }
+    let mut text = message.content.clone();
+    for call in calls {
+        let (name, arguments) = tool_call_name_and_arguments(call);
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("[tool call] {name} {arguments}"));
+    }
+    Cow::Owned(text)
+}
+
+/// One short line per tool call for the summary: the tool, and the file,
+/// command or query it was given.
+fn tool_call_preview(message: &Message, max_chars: usize) -> String {
+    const TELLING_ARGUMENTS: [&str; 8] = [
+        "path",
+        "file_path",
+        "filename",
+        "command",
+        "cmd",
+        "query",
+        "pattern",
+        "url",
+    ];
+    let mut parts = Vec::new();
+    if !message.content.trim().is_empty() {
+        parts.push(compact_preview(&message.content, max_chars / 2));
+    }
+    for call in tool_calls(message) {
+        let (name, arguments) = tool_call_name_and_arguments(call);
+        let parsed = serde_json::from_str::<Value>(&arguments).ok();
+        let told = TELLING_ARGUMENTS
+            .iter()
+            .find_map(|key| parsed.as_ref()?.get(key)?.as_str())
+            .unwrap_or(&arguments);
+        parts.push(format!("[tool call] {name} {}", compact_preview(told, 120)));
+    }
+    compact_preview(&parts.join(" "), max_chars)
+}
+
+/// Index of the assistant message whose call the tool result at `index` answers.
+///
+/// Results follow their call directly, so the search ends at the first message
+/// that is not a result.
+fn call_answered_by(messages: &[Message], index: usize) -> Option<usize> {
+    if !is_tool_result(messages.get(index)?) {
+        return None;
+    }
+    let call = messages[..index]
+        .iter()
+        .rposition(|message| !is_tool_result(message))?;
+    (!tool_calls(&messages[call]).is_empty()).then_some(call)
+}
+
+/// Keep each tool call together with its results.
+///
+/// Hosts delete a result whose call is gone and fill in for a result that is
+/// missing, because providers refuse either half alone. A lone result used to
+/// be planned as kept, so it vanished without being listed anywhere. Now an old
+/// step is kept whole or summarized, and the call answered by the first
+/// protected recent message is kept as well.
+///
+/// What is summarized is listed in the summary and stored with its exact text.
+fn keep_tool_pairs_together(
+    messages: &[Message],
+    plan: &mut ContextAllocationPlanV1,
+    policy: &CompactionPolicy,
+) {
+    let tail_start = messages.len().saturating_sub(policy.protect_last_n);
+    let tail_call = call_answered_by(messages, tail_start);
+    let item_ids = plan
+        .items
+        .iter()
+        .map(|item| (item.start_index, item.item_id.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let kept_ids = plan.kept_item_ids.iter().collect::<BTreeSet<_>>();
+    let mut kept = item_ids
+        .iter()
+        .filter(|(_, id)| kept_ids.contains(id))
+        .map(|(index, _)| *index)
+        .collect::<BTreeSet<_>>();
+
+    let mut demoted = BTreeSet::new();
+    for (index, message) in messages.iter().enumerate().take(tail_start) {
+        if tool_calls(message).is_empty() || Some(index) == tail_call {
+            continue;
+        }
+        let results = (index + 1..messages.len())
+            .take_while(|result| is_tool_result(&messages[*result]))
+            .collect::<Vec<_>>();
+        if kept.contains(&index) && results.iter().all(|result| kept.contains(result)) {
+            continue;
+        }
+        demoted.extend(
+            std::iter::once(index)
+                .chain(results)
+                .filter(|part| kept.remove(part)),
+        );
+    }
+    if let Some(call) = tail_call {
+        kept.insert(call);
+    }
+
+    let id_at = |index: &usize| item_ids.get(index).cloned();
+    let demoted = demoted.iter().filter_map(id_at).collect::<BTreeSet<_>>();
+    let tail_call = tail_call.as_ref().and_then(id_at);
+    plan.kept_item_ids
+        .retain(|id| !demoted.contains(id) && Some(id) != tail_call.as_ref());
+    plan.summarized_item_ids
+        .retain(|id| !demoted.contains(id) && Some(id) != tail_call.as_ref());
+    if let Some(call) = tail_call {
+        plan.omitted_item_ids.retain(|id| *id != call);
+        plan.archived_item_ids.retain(|id| *id != call);
+        plan.kept_item_ids.push(call);
+    }
+    plan.summarized_item_ids.extend(demoted);
+    retention::sort_by_message(plan);
+}
+
 fn lexical_terms(text: &str) -> BTreeSet<String> {
     text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
         .filter(|term| term.chars().count() >= 2)
@@ -1837,7 +2088,7 @@ fn build_exact_store(
             messages.get(item.start_index).map(|m| ExactStoredItemV1 {
                 item_id: item.item_id.clone(),
                 source_indices: vec![item.start_index],
-                content: m.content.clone(),
+                content: recoverable_text(m).into_owned(),
                 content_blake3: item.content_blake3.clone(),
             })
         })
@@ -1886,15 +2137,13 @@ impl<'a> PlanDispositionIndex<'a> {
 fn build_structured_summary(
     messages: &[Message],
     plan: &ContextAllocationPlanV1,
+    carried: &CarriedOver,
 ) -> (StructuredContextSummaryV1, usize) {
     let mut unique_values = BTreeSet::new();
     let mut checks = 0usize;
     let mut out = StructuredContextSummaryV1 {
-        active_task: messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .map(|m| compact_preview(&m.content, 240)),
+        active_task: latest_user_index(messages)
+            .map(|index| compact_preview(&messages[index].content, 240)),
         fallback_item_ids: plan
             .summarized_item_ids
             .iter()
@@ -1904,35 +2153,80 @@ fn build_structured_summary(
             .collect(),
         ..Default::default()
     };
+    for (list, category, earlier) in [
+        (
+            &mut out.acceptance_gates,
+            "acceptance_gates",
+            &carried.anchors.acceptance_gates,
+        ),
+        (&mut out.decisions, "decisions", &carried.anchors.decisions),
+        (
+            &mut out.unresolved_questions,
+            "unresolved_questions",
+            &carried.anchors.unresolved_questions,
+        ),
+        (&mut out.errors, "errors", &carried.anchors.errors),
+        (&mut out.files, "files", &carried.anchors.files),
+        (&mut out.commands, "commands", &carried.anchors.commands),
+    ] {
+        for value in earlier {
+            push_unique_indexed(
+                list,
+                &mut unique_values,
+                category,
+                value.clone(),
+                &mut checks,
+            );
+        }
+    }
 
     for msg in messages {
+        if lineage::is_compaction_projection(msg) {
+            continue;
+        }
         let content_l = msg.content.to_lowercase();
-        if content_l.contains("acceptance gate") || content_l.contains("must pass") {
-            push_unique_indexed(
-                &mut out.acceptance_gates,
-                &mut unique_values,
-                "acceptance_gates",
-                compact_preview(&msg.content, 240),
-                &mut checks,
-            );
-        }
-        if content_l.contains("decision:") || content_l.contains("decided") {
-            push_unique_indexed(
-                &mut out.decisions,
-                &mut unique_values,
-                "decisions",
-                compact_preview(&msg.content, 240),
-                &mut checks,
-            );
-        }
-        if content_l.contains("unresolved question") || content_l.contains('?') {
-            push_unique_indexed(
-                &mut out.unresolved_questions,
-                &mut unique_values,
-                "unresolved_questions",
-                compact_preview(&msg.content, 240),
-                &mut checks,
-            );
+        // A web page or a file can say "decision:" or "must pass" too. Only
+        // the user's own words stand among these without a source, and what a
+        // tool returned doesn't get in at all.
+        let source = match msg.role.as_str() {
+            "user" | "system" | "developer" => String::new(),
+            _ => format!("({}) ", source_of(msg)),
+        };
+        let quoted = |text: String| {
+            if text.is_empty() {
+                text
+            } else {
+                format!("{source}{text}")
+            }
+        };
+        if !is_tool_result(msg) {
+            if content_l.contains("acceptance gate") || content_l.contains("must pass") {
+                push_unique_indexed(
+                    &mut out.acceptance_gates,
+                    &mut unique_values,
+                    "acceptance_gates",
+                    quoted(compact_preview(&msg.content, 240)),
+                    &mut checks,
+                );
+            }
+            if content_l.contains("decision:") || content_l.contains("decided") {
+                push_unique_indexed(
+                    &mut out.decisions,
+                    &mut unique_values,
+                    "decisions",
+                    quoted(compact_preview(&msg.content, 240)),
+                    &mut checks,
+                );
+            }
+            if content_l.contains("unresolved question") || content_l.contains('?') {
+                push_unique_indexed(
+                    &mut out.unresolved_questions,
+                    &mut unique_values,
+                    "unresolved_questions",
+                    quoted(compact_preview(&msg.content, 240)),
+                    &mut checks,
+                );
+            }
         }
         if content_l.contains("error")
             || content_l.contains("traceback")
@@ -1942,7 +2236,11 @@ fn build_structured_summary(
                 &mut out.errors,
                 &mut unique_values,
                 "errors",
-                important_lines(&msg.content, &["error", "failed", "traceback"], 240),
+                quoted(important_lines(
+                    &msg.content,
+                    &["error", "failed", "traceback"],
+                    240,
+                )),
                 &mut checks,
             );
         }
@@ -1960,7 +2258,7 @@ fn build_structured_summary(
                 &mut out.commands,
                 &mut unique_values,
                 "commands",
-                command,
+                quoted(command),
                 &mut checks,
             );
         }
@@ -1983,13 +2281,14 @@ fn push_unique_indexed(
     }
 }
 
-fn push_summary_list(lines: &mut Vec<String>, label: &str, values: &[String]) {
+/// List the newest values. The older ones are in the receipt.
+fn push_summary_list(lines: &mut Vec<String>, label: &str, values: &[String], limit: usize) {
     if values.is_empty() {
         return;
     }
     lines.push(format!("- {label}:"));
-    for value in values.iter().take(5) {
-        lines.push(format!("  - {}", compact_preview(value, 220)));
+    for value in &values[values.len().saturating_sub(limit)..] {
+        lines.push(format!("  - {}", compact_preview(value, 240)));
     }
 }
 
@@ -2064,76 +2363,96 @@ fn build_summary(
     plan: &ContextAllocationPlanV1,
     policy: &CompactionPolicy,
     structured: &StructuredContextSummaryV1,
+    carried: &CarriedOver,
     receipt_id: &str,
 ) -> (String, usize) {
     let dispositions = PlanDispositionIndex::new(plan);
+    let latest_user_idx = latest_user_index(messages);
+    let work_has_begun = latest_user_idx.is_some_and(|idx| idx + 1 < messages.len());
     let mut checks = 0usize;
     let mut lines = vec![
         SUMMARY_PREFIX.to_string(),
         "Earlier turns were compacted. This summary is background, not an active task.".to_string(),
         "Only the latest user message after this summary is active.".to_string(),
+    ];
+    if work_has_begun {
+        lines.push(format!(
+            "Work on that message has already begun: the messages after it and the list \"{}\" are done. Go on from there and don't start it again.",
+            CURRENT_REQUEST_HEADING.trim_start_matches("## ")
+        ));
+    }
+    lines.extend([
         format!("Use context_expand(receipt_id=\"{receipt_id}\", item_id=...) to recover exact omitted text when needed."),
         String::new(),
-        "## Structured anchors".to_string(),
-    ];
+        ANCHORS_HEADING.to_string(),
+    ]);
     if let Some(active_task) = &structured.active_task {
         lines.push(format!(
             "- active_task: {}",
             compact_preview(active_task, 220)
         ));
     }
-    push_summary_list(&mut lines, "acceptance_gates", &structured.acceptance_gates);
-    push_summary_list(&mut lines, "commands", &structured.commands);
-    push_summary_list(&mut lines, "errors", &structured.errors);
-    push_summary_list(&mut lines, "files", &structured.files);
-    push_summary_list(&mut lines, "decisions", &structured.decisions);
-    push_summary_list(
-        &mut lines,
-        "unresolved_questions",
-        &structured.unresolved_questions,
-    );
+    for (label, values, limit) in [
+        ("acceptance_gates", &structured.acceptance_gates, 10),
+        ("commands", &structured.commands, 5),
+        ("errors", &structured.errors, 5),
+        ("files", &structured.files, 5),
+        ("decisions", &structured.decisions, 5),
+        ("unresolved_questions", &structured.unresolved_questions, 5),
+    ] {
+        push_summary_list(&mut lines, label, values, limit);
+    }
+    lines.extend(carried.receipts_line());
     if !structured.fallback_item_ids.is_empty() {
-        let shown = structured
-            .fallback_item_ids
-            .iter()
-            .take(30)
-            .cloned()
-            .collect::<Vec<_>>();
-        let hidden = structured
-            .fallback_item_ids
-            .len()
-            .saturating_sub(shown.len());
+        let hidden = structured.fallback_item_ids.len().saturating_sub(10);
         let suffix = if hidden > 0 {
             format!(" (+{hidden} more in receipt)")
         } else {
             String::new()
         };
         lines.push(format!(
-            "- fallback_item_ids: {}{}",
-            shown.join(", "),
-            suffix
+            "- fallback_item_ids: {}{suffix}",
+            structured.fallback_item_ids[hidden..].join(", ")
         ));
     }
-
     lines.push(String::new());
-    lines.push(SUMMARIZED_CONTEXT_HEADING.to_string());
+    lines.extend(carried.written_lines(policy.summary_max_chars / 2));
+
+    let mut earlier = carried.lines.clone();
+    let mut current = carried.current_request_lines.clone();
     for item in &plan.items {
         checks += 1;
         if dispositions.is_summarized_or_archived(item)
             || matches!(item.preservation_policy, PreservationPolicy::ReceiptOnly)
         {
-            if let Some(msg) = messages.get(item.start_index) {
-                let preview = content_aware_preview(&item.content_kind, &msg.content, 220);
-                lines.push(format!(
-                    "- {} {:?}/{:?}/{:?}: {}",
-                    item.item_id,
-                    item.item_type,
-                    item.content_kind,
-                    item.preservation_policy,
-                    preview
-                ));
+            let Some(msg) = messages.get(item.start_index) else {
+                continue;
+            };
+            if lineage::is_compaction_projection(msg) || dispositions.is_kept(item) {
+                continue;
+            }
+            let preview = if tool_calls(msg).is_empty() {
+                content_aware_preview(&item.content_kind, &msg.content, 220)
+            } else {
+                tool_call_preview(msg, 220)
+            };
+            let line = format!("- {} {}: {preview}", item.item_id, source_of(msg));
+            if work_has_begun && latest_user_idx.is_some_and(|idx| item.start_index > idx) {
+                current.push(line);
+            } else {
+                earlier.push(line);
             }
         }
+    }
+    lines.push(SUMMARIZED_CONTEXT_HEADING.to_string());
+    if carried.dropped > 0 {
+        lines.push(dropped_note(carried.dropped));
+    }
+    lines.extend(earlier);
+    if !current.is_empty() {
+        lines.push(String::new());
+        lines.push(CURRENT_REQUEST_HEADING.to_string());
+        lines.extend(current);
     }
     if !plan.quarantined_item_ids.is_empty() {
         lines.push(String::new());
@@ -2157,6 +2476,17 @@ fn build_summary(
     (summary, checks)
 }
 
+/// Every field of a message, for telling a repeated message from a similar one.
+fn message_identity(message: &Message) -> (&str, &str, Option<&str>, Option<&str>, Option<String>) {
+    (
+        &message.role,
+        &message.content,
+        message.id.as_deref(),
+        message.name.as_deref(),
+        (!message.metadata.is_empty()).then(|| format!("{:?}", message.metadata)),
+    )
+}
+
 fn assemble_compacted_messages(
     messages: &[Message],
     plan: &ContextAllocationPlanV1,
@@ -2165,10 +2495,10 @@ fn assemble_compacted_messages(
 ) -> (Vec<Message>, usize, usize) {
     let mut out = Vec::new();
     let dispositions = PlanDispositionIndex::new(plan);
+    // Only messages that are the same in every field repeat one another. A
+    // tool step never does, whatever it has in common with another.
     let mut emitted = BTreeSet::new();
     let mut checks = 0usize;
-    let aggressive = is_aggressive_allocator(policy);
-    let head_limit = head_keep_max_tokens(policy);
     let item_by_index = plan
         .items
         .iter()
@@ -2176,79 +2506,88 @@ fn assemble_compacted_messages(
         .collect::<BTreeMap<_, _>>();
 
     let tail_start = messages.len().saturating_sub(policy.protect_last_n);
-    let latest_user_idx = messages.iter().rposition(|message| message.role == "user");
+    let latest_user_idx = latest_user_index(messages);
+    let tail_call = call_answered_by(messages, tail_start);
+    // The summary stands right before the latest request, or before the recent
+    // messages when the request is one of them. Everything else stays in its
+    // place: a request that is put behind the work done for it reads like a
+    // new one, and the agent does that work again.
+    let recent_start = tail_call.unwrap_or(tail_start);
+    let summary_before = latest_user_idx.unwrap_or(recent_start).min(recent_start);
+    let mut generated_summary_index = 0usize;
 
     for (idx, msg) in messages.iter().enumerate() {
-        if Some(idx) == latest_user_idx {
-            continue;
+        if idx == summary_before {
+            generated_summary_index = out.len();
+            out.push(summary_message(plan, summary));
         }
-        if idx >= tail_start {
-            continue;
-        }
-        if idx < policy.protect_first_n {
-            let Some(item) = item_by_index.get(&idx) else {
-                out.push(msg.clone());
-                emitted.insert((msg.role.clone(), msg.content.clone()));
-                continue;
-            };
-            let keep_head = matches!(item.item_type, ItemType::LatestUserMessage)
-                || (dispositions.is_kept(item)
-                    && (!aggressive || item.approx_tokens <= head_limit))
-                || (matches!(
-                    item.authority_class,
-                    AuthorityClass::MustPreserveExact | AuthorityClass::ActiveTask
-                ) && (!aggressive || item.approx_tokens <= head_limit));
-            if keep_head {
-                out.push(msg.clone());
-                emitted.insert((msg.role.clone(), msg.content.clone()));
-            }
-        } else if let Some(item) = item_by_index.get(&idx) {
-            checks += 1;
-            if dispositions.is_kept(item) && emitted.insert((msg.role.clone(), msg.content.clone()))
-            {
-                out.push(msg.clone());
-            }
-        }
-    }
-
-    let summary_msg = Message {
-        id: Some(format!("summary_{}", plan.plan_id)),
-        role: choose_summary_role(out.last().map(|m| m.role.as_str())).to_string(),
-        content: summary.to_string(),
-        name: Some("context_governor".to_string()),
-        metadata: BTreeMap::from([("compressed_summary".to_string(), Value::Bool(true))]),
-    };
-    emitted.insert((summary_msg.role.clone(), summary_msg.content.clone()));
-    let generated_summary_index = out.len();
-    out.push(summary_msg);
-
-    for (offset, msg) in messages[tail_start..].iter().enumerate() {
-        let idx = tail_start + offset;
-        if Some(idx) == latest_user_idx {
-            continue;
-        }
-        let _ = item_by_index.get(&idx); // item exists but we always keep tail
-                                         // Always include tail messages within protect_last_n, regardless of
-                                         // kept_set. The built-in compressor always includes the last N messages;
-                                         // excluding them because the allocator summarized them causes data loss
-                                         // of recent context the model needs.
+        // Always include tail messages within protect_last_n, regardless of
+        // kept_set and of what they have in common with earlier ones. The
+        // built-in compressor always includes the last N messages; excluding
+        // them causes data loss of recent context the model needs. When the
+        // tail starts with a tool result, the call it answers comes along. The
+        // latest user message is an identity-bearing active instruction, not a
+        // role/content equivalence class.
+        let recent = idx >= tail_start || Some(idx) == tail_call;
         checks += 1;
-        if emitted.insert((msg.role.clone(), msg.content.clone())) {
+        if lineage::is_compaction_projection(msg) {
+            continue;
+        }
+        if recent
+            || Some(idx) == latest_user_idx
+            || (item_by_index
+                .get(&idx)
+                .is_some_and(|item| dispositions.is_kept(item))
+                && (is_tool_step(msg) || emitted.insert(message_identity(msg))))
+        {
             out.push(msg.clone());
         }
     }
-    // The latest user message is an identity-bearing active instruction, not a
-    // role/content equivalence class. Emit it exactly once and last.
-    if let Some(idx) = latest_user_idx {
-        out.push(messages[idx].clone());
+    if summary_before >= messages.len() {
+        generated_summary_index = out.len();
+        out.push(summary_message(plan, summary));
     }
+    let generated_summary_index = settle_summary(&mut out, generated_summary_index);
     (out, checks, generated_summary_index)
 }
 
-fn choose_summary_role(previous: Option<&str>) -> &'static str {
-    match previous {
-        Some("assistant") => "user",
-        _ => "assistant",
+/// Give the summary a place and a role in which it stays a message of its own.
+///
+/// A host merges a message into the one before it when both have the same role,
+/// and a summary that became part of another message can't be told from it any
+/// more: the next pass would keep it and add one. Between a question and its
+/// answer no role is free, so the summary goes before the question then. Next
+/// to an assistant message it is a user message. Returns its index.
+fn settle_summary(messages: &mut [Message], mut index: usize) -> usize {
+    let roles = messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>();
+    let role_at = |index: Option<usize>| roles.get(index?).copied();
+    let mut previous = role_at(index.checked_sub(1));
+    let mut next = role_at(Some(index + 1));
+    let between_question_and_answer = (previous, next) == (Some("user"), Some("assistant"));
+    if between_question_and_answer {
+        previous = role_at(index.checked_sub(2));
+        next = Some("user");
+    }
+    let role = if [previous, next].contains(&Some("assistant")) {
+        "user"
+    } else {
+        "assistant"
+    };
+    messages[index].role = role.to_string();
+    if between_question_and_answer {
+        messages.swap(index - 1, index);
+        index -= 1;
+    }
+    index
+}
+
+fn summary_message(plan: &ContextAllocationPlanV1, summary: &str) -> Message {
+    Message {
+        id: Some(format!("summary_{}", plan.plan_id)),
+        role: "assistant".to_string(),
+        content: summary.to_string(),
+        name: Some("context_governor".to_string()),
+        metadata: BTreeMap::from([("compressed_summary".to_string(), Value::Bool(true))]),
     }
 }
 
@@ -2460,48 +2799,6 @@ fn summary_fits(
     let mut candidate = messages.to_vec();
     candidate[summary_idx].content = content.to_string();
     count_tokens_messages(&candidate, policy) <= target
-}
-
-/// Shortens a generated summary by dropping its oldest summarized items.
-///
-/// Items are listed oldest first, so cutting the text at a length would drop
-/// the most recent ones, which the next turn is most likely to need. The
-/// anchors above the list and any section below it stay. Returns `None` when
-/// the summary has no such list, or when dropping every item is not enough.
-fn drop_oldest_summarized_lines(summary: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
-    let lines = summary.lines().collect::<Vec<_>>();
-    let start = lines
-        .iter()
-        .position(|line| *line == SUMMARIZED_CONTEXT_HEADING)?
-        + 1;
-    let count = lines[start..]
-        .iter()
-        .take_while(|line| line.starts_with("- "))
-        .count();
-    let without_oldest = |dropped: usize| {
-        let note = format!(
-            "[{dropped} older items dropped to fit the budget; exact fallback remains available]"
-        );
-        let mut kept = lines[..start].to_vec();
-        kept.push(&note);
-        kept.extend_from_slice(&lines[start + dropped..]);
-        kept.join("\n")
-    };
-    // Each extra item dropped makes the text shorter, so the smallest number
-    // that fits can be found by halving.
-    let (mut low, mut high) = (1usize, count);
-    let mut best = None;
-    while low <= high {
-        let middle = low + (high - low) / 2;
-        let candidate = without_oldest(middle);
-        if fits(&candidate) {
-            best = Some(candidate);
-            high = middle - 1;
-        } else {
-            low = middle + 1;
-        }
-    }
-    best
 }
 
 fn truncate_summary_to_fit(

@@ -6,16 +6,18 @@
 //! adapter or derived index.
 
 use crate::{
-    compact_context, context_expand, finalize_compacted_response, hash_text, hash_text_sha256,
-    receipt_index, verified_exact_fallback_item, verify_exact_fallback_integrity,
+    compact_in_lineage, context_expand, finalize_compacted_response, hash_text, hash_text_sha256,
+    receipt_index, recoverable_text, verified_exact_fallback_item, verify_exact_fallback_integrity,
     verify_response_integrity, CheckpointStrategy, CompactRequest, CompactResponse,
     ContextAllocationPlanV1, ContextCompactionReceiptV1, ContextExpandResult, ContextGovernorError,
     ContextStepV1, ExactRecoveryStateV1, ExactStoredItemV1, FileContextStore,
-    FileContextStoreSaveResultV1, Message, PlanStateV1, RecoveryDurabilityV1, StructuralFloorV1,
+    FileContextStoreSaveResultV1, LineagePosition, Message, PlanStateV1, RecoveryDurabilityV1,
+    StructuralFloorV1,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
@@ -498,7 +500,7 @@ fn message_hashes(message: &Message) -> Result<(String, String), ContextGovernor
     canonical_hashes(message)
 }
 
-fn is_compaction_projection(message: &Message) -> bool {
+pub(crate) fn is_compaction_projection(message: &Message) -> bool {
     message
         .metadata
         .get("compressed_summary")
@@ -1274,7 +1276,10 @@ fn compact_context_v2_with_parent(
     // A V2 request is caller data.  It cannot choose a key even when this
     // internal compatibility struct was constructed by a legacy embedding.
     request.hmac_key_path = None;
-    let v1 = compact_context(request)?;
+    let position = LineagePosition {
+        parent_receipt_id: parent_ref.as_ref().map(|parent| parent.receipt_id.as_str()),
+    };
+    let v1 = compact_in_lineage(request, Some(position), None)?;
     let mut receipt = ContextCompactionReceiptV2::from_v1(&v1.receipt);
     receipt.generation = generation;
     receipt.lineage_epoch = lineage_epoch;
