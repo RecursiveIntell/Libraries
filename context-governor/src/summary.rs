@@ -175,6 +175,11 @@ fn receipt_named_in(text: &str) -> Option<String> {
 /// The text of a summary that isn't a list of ours, without the part that only
 /// the host may write.
 fn written_summary(text: &str) -> Vec<String> {
+    // The host's opening lines are about the summary they stand in.
+    let text = match text.split_once("\n\n") {
+        Some((opening, rest)) if opening.starts_with(SUMMARY_PREFIX) => rest,
+        _ => text,
+    };
     let mut out = Vec::new();
     let mut host_section = false;
     for line in text.lines() {
@@ -304,5 +309,33 @@ pub(crate) fn source_of(message: &Message) -> String {
         ("tool" | "function", Some(name)) => format!("tool {}", compact_preview(name, 40)),
         ("function", None) => "tool".to_string(),
         (role, _) => role.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_summary_that_a_model_wrote_is_handed_on_without_the_hosts_part() {
+        let text = format!(
+            "{SUMMARY_PREFIX}\nThis summary is background.\n\n\
+             === ACTIVE TASK ===\nFix the parser.\n\
+             === EXACT FALLBACK REFS ===\nreceipt_id=ctxr_1\n\
+             === PRIOR CONTEXT SUMMARY ===\nAgreed: release on Friday."
+        );
+        let mut carried = CarriedOver::default();
+        carried.read(&text, false, None);
+        assert_eq!(
+            carried.written_lines(1_000),
+            [
+                WRITTEN_SUMMARY_HEADING,
+                "  === ACTIVE TASK ===",
+                "  Fix the parser.",
+                "  === PRIOR CONTEXT SUMMARY ===",
+                "  Agreed: release on Friday.",
+                "",
+            ]
+        );
     }
 }

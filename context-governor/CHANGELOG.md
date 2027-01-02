@@ -78,6 +78,8 @@
 - The summary always stays a message of its own. Hosts merge a message into the
   one before it when both have the same role. The next pass then no longer knew
   the summary, kept it with the message it was in, and added another one.
+- The prompt for a model-written summary contains the earlier summary in full.
+  It was cut after 500 characters, so each new one forgot the one before.
 - A chat can always be shortened again. Messages that name files, errors or
   rules were kept for ever, and so was every earlier summary, until they alone
   were over the target and each further pass was refused.

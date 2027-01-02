@@ -452,6 +452,12 @@ fn format_compacted_messages(messages: &[Message]) -> String {
     let lines: Vec<String> = messages
         .iter()
         .map(|m| {
+            // The summary stays whole. It has its own limit, and the one that
+            // the model writes now takes its place, so what it can't read here
+            // is gone.
+            if crate::lineage::is_compaction_projection(m) {
+                return format!("[earlier summary] {}", m.content);
+            }
             let truncated = truncate_content(&m.content, 500);
             format!("[{}] {}", m.role, truncated)
         })
@@ -695,6 +701,29 @@ mod tests {
         let user = render_user_prompt(&response, &new_messages, &config);
         assert!(user.contains("=== NEW MESSAGES (after compaction) ==="));
         assert!(user.contains("Did you fix the bug?"));
+    }
+
+    #[test]
+    fn includes_the_earlier_summary_in_full() {
+        let mut response = make_test_response();
+        let long = format!("{} Agreed: release on Friday.", "older ".repeat(200));
+        let mut message = Message {
+            id: None,
+            role: "assistant".to_string(),
+            content: long,
+            name: None,
+            metadata: std::collections::BTreeMap::new(),
+        };
+        response.compacted_messages.push(message.clone());
+        let render = |response: &_| render_user_prompt(response, &[], &PromptConfigV1::default());
+        assert!(!render(&response).contains("release on Friday"));
+        message.metadata.insert(
+            "compressed_summary".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        response.compacted_messages.pop();
+        response.compacted_messages.push(message);
+        assert!(render(&response).contains("release on Friday"));
     }
 
     #[test]
