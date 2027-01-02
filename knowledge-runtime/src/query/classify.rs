@@ -209,10 +209,20 @@ fn extract_temporal_expr(query: &str) -> Option<String> {
         "earlier",
     ];
 
+    // Whole words only: "recent" must not be found in "recentering", or "since"
+    // in "sincerely".
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
     let mut markers = temporal_markers.to_vec();
     markers.sort_by_key(|marker| std::cmp::Reverse(marker.len()));
     for marker in markers {
-        if lower.contains(marker) {
+        let marker_words: Vec<&str> = marker.split(' ').collect();
+        if words
+            .windows(marker_words.len())
+            .any(|window| window == marker_words)
+        {
             return Some(marker.to_string());
         }
     }
@@ -279,6 +289,20 @@ mod tests {
                 assert_eq!(mentions, vec!["MemoryStore", "alice", "bob"]);
             }
             other => unreachable!("QueryMode::Mixed expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn time_words_inside_other_words_are_not_time_words() {
+        for query in [
+            "who wrote the aftermath report",
+            "recentering the login box",
+            "sincerely signed letters",
+        ] {
+            assert_eq!(classify(query).mode, QueryMode::SemanticLookup, "{query}");
+        }
+        for query in ["today's build", "what changed recently?", "(last week)"] {
+            assert_eq!(classify(query).mode.kind(), "temporal", "{query}");
         }
     }
 

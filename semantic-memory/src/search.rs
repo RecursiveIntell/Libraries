@@ -3,6 +3,7 @@
 use crate::config::{DerivedVectorBackendPolicy, SearchConfig};
 use crate::episodes;
 use crate::error::MemoryError;
+use crate::knowledge::{fact_is_visible_with_view, FactVisibility, StateView};
 use crate::types::{
     ExplainedResult, ScoreBreakdown, SearchContext, SearchResult, SearchSource, SearchSourceType,
     VectorSearchReceiptV1,
@@ -11,6 +12,7 @@ use crate::types::{
 use crate::types::{
     ProveKvPoolArtifactBuildReceiptV1, ProveKvPoolGenerationV1, ProveKvPoolItemMapEntryV1,
 };
+use crate::word_ranking::{merge_by_matched_words, TableHits};
 #[cfg(feature = "fib-quant-codec")]
 use chrono::Utc;
 #[cfg(feature = "fib-quant-codec")]
@@ -488,7 +490,46 @@ fn scan_vector_rows(
     Ok((hits, row_count))
 }
 
-fn rank_vector_hits(mut hits: Vec<VectorHit>, pool_size: usize) -> Vec<VectorHit> {
+/// SQL for "nothing has invalidated this artifact since it was stored".
+fn not_invalidated_clause(surface_kind: &str, id_column: &str) -> String {
+    format!(
+        " AND NOT EXISTS (SELECT 1 FROM forgetting_artifact_invalidations
+                          WHERE surface_kind = '{surface_kind}' AND artifact_id = {id_column})"
+    )
+}
+
+/// Whether a stored item may be returned in this view. Replaced, withdrawn and
+/// forgotten items stay in their tables, so every result list has to ask.
+pub(crate) fn source_is_visible(
+    conn: &Connection,
+    source: &SearchSource,
+    view: &StateView,
+) -> Result<bool, MemoryError> {
+    let (surface_kind, id) = match source {
+        SearchSource::Fact { fact_id, .. } => {
+            return fact_is_visible_with_view(conn, fact_id, view);
+        }
+        SearchSource::Episode { episode_id, .. } => ("episode", episode_id),
+        SearchSource::Projection { projection_id, .. } => ("projection", projection_id),
+        SearchSource::Chunk { .. } | SearchSource::Message { .. } => return Ok(true),
+    };
+    let invalidated: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM forgetting_artifact_invalidations
+             WHERE surface_kind = ?1 AND artifact_id = ?2)",
+        )?
+        .query_row(rusqlite::params![surface_kind, id], |row| row.get(0))?;
+    Ok(!invalidated)
+}
+
+/// Sort by similarity and keep the best `pool_size` that may be shown. A hidden
+/// item must not use up a place, so it goes before the list is cut.
+fn rank_vector_hits(
+    conn: &Connection,
+    mut hits: Vec<VectorHit>,
+    pool_size: usize,
+    view: &StateView,
+) -> Result<Vec<VectorHit>, MemoryError> {
     hits.sort_by(|a, b| {
         b.similarity.partial_cmp(&a.similarity).unwrap_or_else(|| {
             if a.similarity.is_nan() {
@@ -499,13 +540,19 @@ fn rank_vector_hits(mut hits: Vec<VectorHit>, pool_size: usize) -> Vec<VectorHit
         })
     });
 
-    for (idx, hit) in hits.iter_mut().enumerate() {
-        hit.source_rank = Some(idx + 1);
+    let mut ranked = Vec::with_capacity(pool_size.min(hits.len()));
+    for mut hit in hits {
+        if ranked.len() == pool_size {
+            break;
+        }
+        if !source_is_visible(conn, &hit.source, view)? {
+            continue;
+        }
+        hit.source_rank = Some(ranked.len() + 1);
         hit.source_similarity = Some(hit.similarity);
+        ranked.push(hit);
     }
-
-    hits.truncate(pool_size);
-    hits
+    Ok(ranked)
 }
 
 /// Run BM25 search over facts_fts, chunks_fts, episodes_fts, and optionally messages_fts.
@@ -516,8 +563,9 @@ pub(crate) fn bm25_search(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<Vec<Bm25Hit>, MemoryError> {
-    let mut hits = Vec::new();
+    let mut tables = Vec::new();
 
     let search_facts = source_types
         .map(|st| st.contains(&SearchSourceType::Facts))
@@ -534,15 +582,19 @@ pub(crate) fn bm25_search(
 
     if search_facts {
         let (ns_clause, ns_params) = build_filter_clause("f.namespace", namespaces, 3);
+        // Replaced versions have nearly the same words as the current one. Left
+        // in, they'd use up the places and the current one would be cut off.
+        let (visible_clause, visible_params) =
+            FactVisibility::new(view)?.clause("f", 3 + ns_params.len());
         let sql = format!(
-            "SELECT fm.fact_id, f.content, f.namespace, bm25(facts_fts) AS score, f.updated_at, f.temporal_weight
+            "SELECT fm.fact_id, f.content, f.namespace, bm25(facts_fts) AS score, f.updated_at, f.temporal_weight,
+                    facts_fts.rowid
              FROM facts_fts
              JOIN facts_rowid_map fm ON facts_fts.rowid = fm.rowid
              JOIN facts f ON f.id = fm.fact_id
-             WHERE facts_fts MATCH ?1 {}
+             WHERE facts_fts MATCH ?1 {ns_clause} {visible_clause}
              ORDER BY score ASC
-             LIMIT ?2",
-            ns_clause
+             LIMIT ?2"
         );
 
         let mut params = vec![
@@ -550,6 +602,7 @@ pub(crate) fn bm25_search(
             SqlValue::Integer(pool_size as i64),
         ];
         params.extend(ns_params);
+        params.extend(visible_params);
 
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(&params), |row| {
@@ -559,7 +612,7 @@ pub(crate) fn bm25_search(
             let raw_score: f64 = row.get(3)?;
             let updated_at: Option<String> = row.get(4)?;
             let temporal_weight: Option<f64> = row.get(5)?;
-            Ok(Bm25Hit {
+            let hit = Bm25Hit {
                 id: format!("fact:{fact_id}"),
                 content,
                 source: SearchSource::Fact { fact_id, namespace },
@@ -567,19 +620,22 @@ pub(crate) fn bm25_search(
                 updated_at,
                 temporal_weight,
                 provenance_confidence: None,
-            })
+            };
+            Ok((row.get(6)?, hit))
         })?;
 
-        for row in rows {
-            hits.push(row?);
-        }
+        tables.push(TableHits {
+            fts_table: "facts_fts",
+            rowid_map: "facts_rowid_map",
+            hits: rows.collect::<Result<_, _>>()?,
+        });
     }
 
     if search_chunks {
         let (ns_clause, ns_params) = build_filter_clause("d.namespace", namespaces, 3);
         let sql = format!(
             "SELECT cm.chunk_id, c.content, c.document_id, d.title, c.chunk_index,
-                    bm25(chunks_fts) AS score, c.created_at
+                    bm25(chunks_fts) AS score, c.created_at, chunks_fts.rowid
              FROM chunks_fts
              JOIN chunks_rowid_map cm ON chunks_fts.rowid = cm.rowid
              JOIN chunks c ON c.id = cm.chunk_id
@@ -605,7 +661,7 @@ pub(crate) fn bm25_search(
             let chunk_index: i64 = row.get(4)?;
             let raw_score: f64 = row.get(5)?;
             let updated_at: Option<String> = row.get(6)?;
-            Ok(Bm25Hit {
+            let hit = Bm25Hit {
                 id: format!("chunk:{chunk_id}"),
                 content,
                 source: SearchSource::Chunk {
@@ -618,19 +674,22 @@ pub(crate) fn bm25_search(
                 updated_at,
                 temporal_weight: None,
                 provenance_confidence: None,
-            })
+            };
+            Ok((row.get(7)?, hit))
         })?;
 
-        for row in rows {
-            hits.push(row?);
-        }
+        tables.push(TableHits {
+            fts_table: "chunks_fts",
+            rowid_map: "chunks_rowid_map",
+            hits: rows.collect::<Result<_, _>>()?,
+        });
     }
 
     if search_messages {
         let (sid_clause, sid_params) = build_filter_clause("m.session_id", session_ids, 3);
         let sql = format!(
             "SELECT mm.message_id, m.content, m.session_id, m.role,
-                    bm25(messages_fts) AS score, m.created_at
+                    bm25(messages_fts) AS score, m.created_at, messages_fts.rowid
              FROM messages_fts
              JOIN messages_rowid_map mm ON messages_fts.rowid = mm.rowid
              JOIN messages m ON m.id = mm.message_id
@@ -654,7 +713,7 @@ pub(crate) fn bm25_search(
             let role: String = row.get(3)?;
             let raw_score: f64 = row.get(4)?;
             let updated_at: Option<String> = row.get(5)?;
-            Ok(Bm25Hit {
+            let hit = Bm25Hit {
                 id: format!("msg:{message_id}"),
                 content,
                 source: SearchSource::Message {
@@ -666,27 +725,31 @@ pub(crate) fn bm25_search(
                 updated_at,
                 temporal_weight: None,
                 provenance_confidence: None,
-            })
+            };
+            Ok((row.get(6)?, hit))
         })?;
 
-        for row in rows {
-            hits.push(row?);
-        }
+        tables.push(TableHits {
+            fts_table: "messages_fts",
+            rowid_map: "messages_rowid_map",
+            hits: rows.collect::<Result<_, _>>()?,
+        });
     }
 
     if search_episodes {
         let (ns_clause, ns_params) = build_filter_clause("d.namespace", namespaces, 3);
         let sql = format!(
             "SELECT e.episode_id, e.document_id, e.search_text, e.effect_type, e.outcome,
-                    bm25(episodes_fts) AS score, e.updated_at
+                    bm25(episodes_fts) AS score, e.updated_at, episodes_fts.rowid
              FROM episodes_fts
              JOIN episodes_rowid_map rm ON episodes_fts.rowid = rm.rowid
              JOIN episodes e ON e.episode_id = rm.episode_id
              JOIN documents d ON d.id = e.document_id
-             WHERE episodes_fts MATCH ?1 {}
+             WHERE episodes_fts MATCH ?1 {} {}
              ORDER BY score ASC
              LIMIT ?2",
-            ns_clause
+            ns_clause,
+            not_invalidated_clause("episode", "e.episode_id"),
         );
 
         let mut params = vec![
@@ -704,7 +767,7 @@ pub(crate) fn bm25_search(
             let outcome: String = row.get(4)?;
             let raw_score: f64 = row.get(5)?;
             let updated_at: Option<String> = row.get(6)?;
-            Ok(Bm25Hit {
+            let hit = Bm25Hit {
                 id: episodes::episode_item_key(&episode_id),
                 content,
                 source: SearchSource::Episode {
@@ -717,15 +780,18 @@ pub(crate) fn bm25_search(
                 updated_at,
                 temporal_weight: None,
                 provenance_confidence: None,
-            })
+            };
+            Ok((row.get(7)?, hit))
         })?;
 
-        for row in rows {
-            hits.push(row?);
-        }
+        tables.push(TableHits {
+            fts_table: "episodes_fts",
+            rowid_map: "episodes_rowid_map",
+            hits: rows.collect::<Result<_, _>>()?,
+        });
     }
 
-    Ok(hits)
+    merge_by_matched_words(conn, sanitized_query, tables)
 }
 
 struct ExactVectorScan {
@@ -742,6 +808,7 @@ fn scan_exact_vectors(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<ExactVectorScan, MemoryError> {
     let mut hits = Vec::new();
     let mut rows_loaded = 0;
@@ -954,7 +1021,7 @@ fn scan_exact_vectors(
     }
 
     Ok(ExactVectorScan {
-        hits: rank_vector_hits(hits, pool_size),
+        hits: rank_vector_hits(conn, hits, pool_size, view)?,
         rows_loaded,
     })
 }
@@ -968,6 +1035,7 @@ fn vector_search(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<Vec<VectorHit>, MemoryError> {
     Ok(scan_exact_vectors(
         conn,
@@ -977,6 +1045,7 @@ fn vector_search(
         namespaces,
         source_types,
         session_ids,
+        view,
     )?
     .hits)
 }
@@ -989,6 +1058,7 @@ fn brute_force_vector_outcome(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<VectorSearchOutcome, MemoryError> {
     let ExactVectorScan { hits, rows_loaded } = scan_exact_vectors(
         conn,
@@ -998,6 +1068,7 @@ fn brute_force_vector_outcome(
         namespaces,
         source_types,
         session_ids,
+        view,
     )?;
     Ok(VectorSearchOutcome {
         requested_candidates: pool_size,
@@ -1026,6 +1097,7 @@ fn vector_search_with_backend(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<VectorSearchOutcome, MemoryError> {
     if context.exactness_profile == crate::types::ExactnessProfile::PreferExact {
         return brute_force_vector_outcome(
@@ -1036,6 +1108,7 @@ fn vector_search_with_backend(
             namespaces,
             source_types,
             session_ids,
+            view,
         );
     }
 
@@ -1048,6 +1121,7 @@ fn vector_search_with_backend(
             namespaces,
             source_types,
             session_ids,
+            view,
         ),
         DerivedVectorBackendPolicy::TurboQuantCandidateOnly => turbo_quant_vector_outcome(
             conn,
@@ -1058,6 +1132,7 @@ fn vector_search_with_backend(
             namespaces,
             source_types,
             session_ids,
+            view,
         ),
         DerivedVectorBackendPolicy::ProveKvPoolCandidateOnly => provekv_pool_vector_outcome(
             conn,
@@ -1068,6 +1143,7 @@ fn vector_search_with_backend(
             namespaces,
             source_types,
             session_ids,
+            view,
         ),
         DerivedVectorBackendPolicy::FibQuantCandidateOnly => fibquant_vector_outcome(
             conn,
@@ -1078,6 +1154,7 @@ fn vector_search_with_backend(
             namespaces,
             source_types,
             session_ids,
+            view,
         ),
         DerivedVectorBackendPolicy::PerDimCandidateOnly => Err(MemoryError::NotImplemented(
             "per-dimension candidate generation is not implemented in this build".to_string(),
@@ -1093,6 +1170,7 @@ fn compressed_vector_fallback(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
     backend: &str,
     reason: &str,
     mut metadata: VectorReceiptMetadata,
@@ -1106,6 +1184,7 @@ fn compressed_vector_fallback(
         namespaces,
         source_types,
         session_ids,
+        view,
     )?;
     outcome.candidate_backend = backend.to_string();
     outcome.fallback = Some(reason.to_string());
@@ -1127,6 +1206,7 @@ fn fibquant_vector_outcome(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<VectorSearchOutcome, MemoryError> {
     compressed_vector_fallback(
         conn,
@@ -1136,6 +1216,7 @@ fn fibquant_vector_outcome(
         namespaces,
         source_types,
         session_ids,
+        view,
         "exact_f32_fallback",
         "fibquant_feature_disabled",
         VectorReceiptMetadata {
@@ -1402,6 +1483,7 @@ fn fibquant_vector_outcome(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<VectorSearchOutcome, MemoryError> {
     if !config.turbo_quant_require_exact_rerank {
         return Err(MemoryError::InvalidConfig {
@@ -1426,6 +1508,7 @@ fn fibquant_vector_outcome(
             namespaces,
             source_types,
             session_ids,
+            view,
             "exact_f32_fallback",
             "fibquant_shape_unsupported",
             metadata,
@@ -1447,6 +1530,7 @@ fn fibquant_vector_outcome(
                 namespaces,
                 source_types,
                 session_ids,
+                view,
                 "exact_f32_fallback",
                 rejection.code,
                 metadata,
@@ -1487,6 +1571,7 @@ fn fibquant_vector_outcome(
                 namespaces,
                 source_types,
                 session_ids,
+                view,
                 "exact_f32_fallback",
                 "fibquant_generation_scoring_failed",
                 metadata,
@@ -1497,6 +1582,13 @@ fn fibquant_vector_outcome(
         }
     };
 
+    let visible = |row: &VectorRow| match source_is_visible(conn, &row.source, view) {
+        Ok(visible) => visible,
+        Err(error) => {
+            tracing::warn!(error = %error, item = %row.id, "item left out: its state can't be read");
+            false
+        }
+    };
     let collect_hits = |candidates: &[poly_kv::FibEmbeddingCandidate]| {
         candidates
             .iter()
@@ -1504,7 +1596,9 @@ fn fibquant_vector_outcome(
             .filter_map(|(approximate_rank, candidate)| {
                 let entry = admitted.item_map.get(candidate.token_index)?;
                 let row = admitted.rows_by_id.get(&entry.item_id)?;
-                if !vector_row_matches_filters(row, namespaces, source_types, session_ids) {
+                if !vector_row_matches_filters(row, namespaces, source_types, session_ids)
+                    || !visible(row)
+                {
                     return None;
                 }
                 let embedding = crate::db::decode_f32_le(&row.blob, dim).ok()?;
@@ -1539,6 +1633,7 @@ fn fibquant_vector_outcome(
                     namespaces,
                     source_types,
                     session_ids,
+                    view,
                     "exact_f32_fallback",
                     "fibquant_generation_filtered_retry_failed",
                     metadata,
@@ -1590,6 +1685,7 @@ fn provekv_pool_vector_outcome(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<VectorSearchOutcome, MemoryError> {
     if !config.turbo_quant_require_exact_rerank {
         return Err(MemoryError::InvalidConfig {
@@ -1606,6 +1702,7 @@ fn provekv_pool_vector_outcome(
         namespaces,
         source_types,
         session_ids,
+        view,
     )?;
     outcome.candidate_backend = "exact_f32_fallback".to_string();
     outcome.receipt_metadata.codec_family = Some("provekv_generation_provenance_only".to_string());
@@ -1646,6 +1743,7 @@ fn turbo_quant_vector_outcome(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<VectorSearchOutcome, MemoryError> {
     let mut outcome = brute_force_vector_outcome(
         conn,
@@ -1655,6 +1753,7 @@ fn turbo_quant_vector_outcome(
         namespaces,
         source_types,
         session_ids,
+        view,
     )?;
     outcome.candidate_backend = "turbo_quant_candidate_then_exact_f32".to_string();
     outcome.fallback = Some("turbo_quant_feature_disabled".to_string());
@@ -1675,6 +1774,7 @@ fn turbo_quant_vector_outcome(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<VectorSearchOutcome, MemoryError> {
     use crate::vector_codec::{TurboQuantCodec, VectorArtifactV1, VectorCodec};
 
@@ -1725,6 +1825,7 @@ fn turbo_quant_vector_outcome(
             namespaces,
             source_types,
             session_ids,
+            view,
         )?;
         outcome.candidate_backend = "turbo_quant_candidate_then_exact_f32".to_string();
         outcome.fallback = Some("turbo_quant_generation_missing_or_invalidated".to_string());
@@ -1760,6 +1861,7 @@ fn turbo_quant_vector_outcome(
             namespaces,
             source_types,
             session_ids,
+            view,
         )?;
         outcome.candidate_backend = "turbo_quant_candidate_then_exact_f32".to_string();
         outcome.fallback = Some("turbo_quant_generation_incomplete_or_stale".to_string());
@@ -1850,6 +1952,7 @@ fn turbo_quant_vector_outcome(
             namespaces,
             source_types,
             session_ids,
+            view,
         )?;
         outcome.candidate_backend = "turbo_quant_candidate_then_exact_f32".to_string();
         outcome.fallback = Some("turbo_quant_artifact_validation_failed".to_string());
@@ -1874,6 +1977,7 @@ fn turbo_quant_vector_outcome(
     let mut exact_hits = Vec::new();
     let mut raw_rows_loaded_count = 0usize;
     let mut missing_count = 0usize;
+    let mut hidden_dropped = false;
     for (approx_rank_0, candidate) in scored.into_iter().enumerate() {
         let Some(row) = load_vector_row_by_item_key(conn, &candidate.item_key)? else {
             missing_count += 1;
@@ -1881,6 +1985,10 @@ fn turbo_quant_vector_outcome(
         };
         raw_rows_loaded_count += 1;
         if !vector_row_matches_filters(&row, namespaces, source_types, session_ids) {
+            continue;
+        }
+        if !source_is_visible(conn, &row.source, view)? {
+            hidden_dropped = true;
             continue;
         }
         let stored_embedding = crate::db::decode_f32_le(&row.blob, dim)?;
@@ -1900,6 +2008,26 @@ fn turbo_quant_vector_outcome(
             });
         }
     }
+    if hidden_dropped && exact_hits.len() < pool_size && candidate_cap < scanned_count {
+        let mut outcome = brute_force_vector_outcome(
+            conn,
+            query_embedding,
+            pool_size,
+            min_similarity,
+            namespaces,
+            source_types,
+            session_ids,
+            view,
+        )?;
+        outcome.candidate_backend = "turbo_quant_candidate_then_exact_f32".to_string();
+        outcome.fallback = Some("turbo_quant_hidden_items_underreturn".to_string());
+        outcome.degradations.push(
+            "Replaced or withdrawn items took up TurboQuant candidate places; authoritative raw f32 search was used"
+                .to_string(),
+        );
+        outcome.receipt_metadata = metadata;
+        return Ok(outcome);
+    }
     let post_filter_candidates = exact_hits.len();
     metadata.artifact_missing_count = Some(missing_count);
     metadata.vector_artifact_missing_count = Some(missing_count);
@@ -1917,7 +2045,7 @@ fn turbo_quant_vector_outcome(
             "TurboQuant exact rerank skipped {missing_count} candidates whose authoritative rows were missing"
         ));
     }
-    let hits = rank_vector_hits(exact_hits, pool_size);
+    let hits = rank_vector_hits(conn, exact_hits, pool_size, view)?;
     Ok(VectorSearchOutcome {
         hits,
         candidate_backend: "turbo_quant_candidate_then_exact_f32".to_string(),
@@ -2473,6 +2601,7 @@ fn sparse_search(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<Vec<SparseHit>, MemoryError> {
     if config.sparse_weight == 0.0 || query.is_empty() {
         return Ok(Vec::new());
@@ -2489,7 +2618,9 @@ fn sparse_search(
         let Some(source_row) = load_vector_row_by_item_key(conn, &sparse_row.item_key)? else {
             continue;
         };
-        if !vector_row_matches_filters(&source_row, namespaces, source_types, session_ids) {
+        if !vector_row_matches_filters(&source_row, namespaces, source_types, session_ids)
+            || !source_is_visible(conn, &source_row.source, view)?
+        {
             continue;
         }
         let score = f64::from(sparse_row.weights.dot(query));
@@ -3129,6 +3260,7 @@ pub(crate) fn hybrid_search_detailed_with_context(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<SearchExecution, MemoryError> {
     let bm25_hits = match sanitize_fts_query(query) {
         Some(sanitized) => bm25_search(
@@ -3138,6 +3270,7 @@ pub(crate) fn hybrid_search_detailed_with_context(
             namespaces,
             source_types,
             session_ids,
+            view,
         )?,
         None => Vec::new(),
     };
@@ -3153,6 +3286,7 @@ pub(crate) fn hybrid_search_detailed_with_context(
         namespaces,
         source_types,
         session_ids,
+        view,
     )?;
 
     // Task 3: Matryoshka 2-stage search — truncate query embedding to candidate_dims
@@ -3177,6 +3311,7 @@ pub(crate) fn hybrid_search_detailed_with_context(
                     namespaces,
                     source_types,
                     session_ids,
+                    view,
                 ) {
                     Ok(coarse_outcome) => {
                         // Rerank coarse candidates with full-dimension embedding.
@@ -3240,6 +3375,7 @@ pub(crate) fn hybrid_search_detailed_with_context(
                 namespaces,
                 source_types,
                 session_ids,
+                view,
             )?
         } else {
             Vec::new()
@@ -3340,6 +3476,7 @@ pub(crate) fn hybrid_search_detailed(
         namespaces,
         source_types,
         session_ids,
+        &StateView::Current,
     )?
     .results)
 }
@@ -3425,6 +3562,13 @@ struct HnswCandidateSeed {
 }
 
 #[cfg(feature = "hnsw")]
+struct ResolvedHnswHits {
+    hits: Vec<VectorHit>,
+    /// The index also returned replaced, withdrawn or forgotten items.
+    hidden_dropped: bool,
+}
+
+#[cfg(feature = "hnsw")]
 #[allow(clippy::type_complexity)]
 fn resolve_hnsw_hits_batched(
     conn: &Connection,
@@ -3433,8 +3577,9 @@ fn resolve_hnsw_hits_batched(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
     hnsw_hits: &[crate::hnsw::HnswHit],
-) -> Result<Vec<VectorHit>, MemoryError> {
+) -> Result<ResolvedHnswHits, MemoryError> {
     let search_facts = source_types
         .map(|st| st.contains(&SearchSourceType::Facts))
         .unwrap_or(true);
@@ -3532,8 +3677,19 @@ fn resolve_hnsw_hits_batched(
                     .cmp(&b.source_rank.unwrap_or(usize::MAX))
             })
     });
-    hits.truncate(config.candidate_pool_size);
-    Ok(hits)
+    let found = hits.len();
+    let mut visible = Vec::with_capacity(found);
+    for hit in hits {
+        if source_is_visible(conn, &hit.source, view)? {
+            visible.push(hit);
+        }
+    }
+    let hidden_dropped = visible.len() < found;
+    visible.truncate(config.candidate_pool_size);
+    Ok(ResolvedHnswHits {
+        hits: visible,
+        hidden_dropped,
+    })
 }
 
 #[cfg(feature = "hnsw")]
@@ -3928,6 +4084,7 @@ pub(crate) fn hybrid_search_with_hnsw_detailed_with_context(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
     hnsw_hits: &[crate::hnsw::HnswHit],
 ) -> Result<SearchExecution, MemoryError> {
     let bm25_hits = match sanitize_fts_query(query) {
@@ -3938,17 +4095,22 @@ pub(crate) fn hybrid_search_with_hnsw_detailed_with_context(
             namespaces,
             source_types,
             session_ids,
+            view,
         )?,
         None => Vec::new(),
     };
 
-    let mut vector_hits = resolve_hnsw_hits_batched(
+    let ResolvedHnswHits {
+        hits: mut vector_hits,
+        hidden_dropped,
+    } = resolve_hnsw_hits_batched(
         conn,
         query_embedding,
         config,
         namespaces,
         source_types,
         session_ids,
+        view,
         hnsw_hits,
     )?;
     let mut fallback = None;
@@ -3958,7 +4120,7 @@ pub(crate) fn hybrid_search_with_hnsw_detailed_with_context(
 
     if !hnsw_hits.is_empty()
         && vector_hits.len() < top_k
-        && filters_are_active(namespaces, source_types, session_ids)
+        && (hidden_dropped || filters_are_active(namespaces, source_types, session_ids))
     {
         fallback = Some("hnsw_filtered_underreturn_fallback".to_string());
         degradations.push(format!(
@@ -3974,6 +4136,7 @@ pub(crate) fn hybrid_search_with_hnsw_detailed_with_context(
             namespaces,
             source_types,
             session_ids,
+            view,
         )?;
         backend = "hnsw_then_brute_force_f32";
         exact_rerank = true;
@@ -3988,6 +4151,7 @@ pub(crate) fn hybrid_search_with_hnsw_detailed_with_context(
                 namespaces,
                 source_types,
                 session_ids,
+                view,
             )?
         } else {
             Vec::new()
@@ -4066,6 +4230,7 @@ pub(crate) fn hybrid_search_with_hnsw_detailed(
         namespaces,
         source_types,
         session_ids,
+        &StateView::Current,
         hnsw_hits,
     )?
     .results)
@@ -4106,6 +4271,7 @@ pub(crate) fn fts_only_search_detailed(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<Vec<ExplainedResult>, MemoryError> {
     let sanitized = match sanitize_fts_query(query) {
         Some(value) => value,
@@ -4118,6 +4284,7 @@ pub(crate) fn fts_only_search_detailed(
         namespaces,
         source_types,
         session_ids,
+        view,
     )?;
     Ok(rrf_fuse_detailed(&bm25_hits, &[], config, top_k))
 }
@@ -4132,6 +4299,7 @@ pub(crate) fn fts_only_search_detailed_with_context(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<SearchExecution, MemoryError> {
     let results = fts_only_search_detailed(
         conn,
@@ -4141,6 +4309,7 @@ pub(crate) fn fts_only_search_detailed_with_context(
         namespaces,
         source_types,
         session_ids,
+        view,
     )?;
     let count = results.len();
     let mut receipt = build_receipt(
@@ -4180,6 +4349,7 @@ pub fn fts_only_search(
         namespaces,
         source_types,
         session_ids,
+        &StateView::Current,
     )?
     .into_iter()
     .map(|result| result.result)
@@ -4196,6 +4366,7 @@ pub(crate) fn vector_only_search_detailed_with_context(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
 ) -> Result<SearchExecution, MemoryError> {
     let vector_outcome = vector_search_with_backend(
         conn,
@@ -4207,6 +4378,7 @@ pub(crate) fn vector_only_search_detailed_with_context(
         namespaces,
         source_types,
         session_ids,
+        view,
     )?;
     let results = rrf_fuse_detailed_with_context(&[], &vector_outcome.hits, config, context, top_k);
     let receipt = build_receipt_with_metadata(
@@ -4245,6 +4417,7 @@ pub(crate) fn vector_only_search_detailed(
         namespaces,
         source_types,
         session_ids,
+        &StateView::Current,
     )?
     .results)
 }
@@ -4330,15 +4503,20 @@ pub(crate) fn vector_only_search_with_hnsw_detailed_with_context(
     namespaces: Option<&[&str]>,
     source_types: Option<&[SearchSourceType]>,
     session_ids: Option<&[&str]>,
+    view: &StateView,
     hnsw_hits: &[crate::hnsw::HnswHit],
 ) -> Result<SearchExecution, MemoryError> {
-    let mut vector_hits = resolve_hnsw_hits_batched(
+    let ResolvedHnswHits {
+        hits: mut vector_hits,
+        hidden_dropped,
+    } = resolve_hnsw_hits_batched(
         conn,
         query_embedding,
         config,
         namespaces,
         source_types,
         session_ids,
+        view,
         hnsw_hits,
     )?;
     let mut fallback = None;
@@ -4348,7 +4526,7 @@ pub(crate) fn vector_only_search_with_hnsw_detailed_with_context(
 
     if !hnsw_hits.is_empty()
         && vector_hits.len() < top_k
-        && filters_are_active(namespaces, source_types, session_ids)
+        && (hidden_dropped || filters_are_active(namespaces, source_types, session_ids))
     {
         fallback = Some("hnsw_filtered_underreturn_fallback".to_string());
         degradations.push(format!(
@@ -4364,6 +4542,7 @@ pub(crate) fn vector_only_search_with_hnsw_detailed_with_context(
             namespaces,
             source_types,
             session_ids,
+            view,
         )?;
         backend = "hnsw_then_brute_force_f32";
         exact_rerank = true;
@@ -4408,6 +4587,7 @@ pub(crate) fn vector_only_search_with_hnsw_detailed(
         namespaces,
         source_types,
         session_ids,
+        &StateView::Current,
         hnsw_hits,
     )?
     .results)
@@ -4479,9 +4659,18 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
         crate::db::run_migrations(&conn).expect("schema migrations");
 
-        let outcome =
-            provekv_pool_vector_outcome(&conn, &[1.0, 0.0], 2, -1.0, &config, None, None, None)
-                .expect("exact fallback should remain available");
+        let outcome = provekv_pool_vector_outcome(
+            &conn,
+            &[1.0, 0.0],
+            2,
+            -1.0,
+            &config,
+            None,
+            None,
+            None,
+            &StateView::Current,
+        )
+        .expect("exact fallback should remain available");
 
         assert_eq!(outcome.candidate_backend, "exact_f32_fallback");
         assert_eq!(
@@ -4518,6 +4707,7 @@ mod tests {
             Some(&["keep"]),
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
             "exact_f32_fallback",
             "fixture_fallback",
             VectorReceiptMetadata::default(),
@@ -4597,6 +4787,7 @@ mod tests {
             Some(&["keep"]),
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
         )
         .expect("persisted generation search");
 
@@ -4675,6 +4866,7 @@ mod tests {
             Some(&["keep"]),
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
         )
         .expect("fresh-process equivalent search");
 
@@ -4716,6 +4908,7 @@ mod tests {
             None,
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
         )
         .expect("exact fallback search");
         assert_eq!(outcome.candidate_backend, "exact_f32_fallback");
@@ -4750,6 +4943,7 @@ mod tests {
             None,
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
         )
         .expect("exact fallback search");
         assert_eq!(outcome.candidate_backend, "exact_f32_fallback");
@@ -4783,6 +4977,7 @@ mod tests {
             None,
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
         )
         .expect("exact fallback search");
         assert_eq!(outcome.candidate_backend, "exact_f32_fallback");
@@ -4882,11 +5077,29 @@ mod tests {
         let query = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let namespaces = Some(&["keep"][..]);
         let sources = Some(&[SearchSourceType::Facts][..]);
-        let fallback =
-            fibquant_vector_outcome(&conn, &query, 1, -1.0, &config, namespaces, sources, None)
-                .unwrap();
-        let exact =
-            brute_force_vector_outcome(&conn, &query, 1, -1.0, namespaces, sources, None).unwrap();
+        let fallback = fibquant_vector_outcome(
+            &conn,
+            &query,
+            1,
+            -1.0,
+            &config,
+            namespaces,
+            sources,
+            None,
+            &StateView::Current,
+        )
+        .unwrap();
+        let exact = brute_force_vector_outcome(
+            &conn,
+            &query,
+            1,
+            -1.0,
+            namespaces,
+            sources,
+            None,
+            &StateView::Current,
+        )
+        .unwrap();
         assert_eq!(fallback.candidate_backend, "exact_f32_fallback");
         assert_eq!(fallback.fallback.as_deref(), Some(rejection.code));
         assert_eq!(fallback.exact_rerank, exact.exact_rerank);
@@ -4920,6 +5133,7 @@ mod tests {
             Some(&["keep"]),
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
         )
         .expect("filtered persisted search");
         assert_eq!(
@@ -4973,6 +5187,7 @@ mod tests {
             None,
             Some(&[SearchSourceType::Messages]),
             Some(&["target"]),
+            &StateView::Current,
         )
         .expect("source and session filtered search");
         assert_eq!(
@@ -5031,6 +5246,7 @@ mod tests {
             Some(&["vectors"]),
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
         )
         .expect("persisted exact rerank search");
         assert_eq!(outcome.hits[0].id, format!("fact:v{index:02}"));
@@ -5064,6 +5280,7 @@ mod tests {
             None,
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
         )
         .expect("exact fallback search");
         assert_eq!(outcome.candidate_backend, "exact_f32_fallback");
@@ -5096,6 +5313,7 @@ mod tests {
             None,
             Some(&[SearchSourceType::Facts]),
             None,
+            &StateView::Current,
         )
         .expect("exact fallback search");
         assert_eq!(outcome.candidate_backend, "exact_f32_fallback");

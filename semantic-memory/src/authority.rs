@@ -491,11 +491,6 @@ impl MemoryAuthority {
             .await
     }
 
-    /// Read-only compatibility shim for callers that only need the retrieval epoch.
-    pub(crate) async fn current_retrieval_epoch(&self) -> Result<RetrievalEpoch, MemoryError> {
-        Ok(self.current_state().await?.retrieval_epoch)
-    }
-
     /// Governed current or historical search. The candidate source is intentionally irrelevant:
     /// every returned row is passed through the same canonical evaluator used by direct access.
     pub async fn search_governed_with_view(

@@ -3,22 +3,168 @@ use crate::types::{
     ProjectionClaimVersion, ProjectionEntityAlias, ProjectionEpisode, ProjectionEvidenceRef,
     ProjectionQuery, ProjectionRelationVersion,
 };
+use chrono::{DateTime, Utc};
 use stack_ids::{
     ClaimId, ClaimVersionId, EntityId, EnvelopeId, EpisodeId, RelationVersionId, ScopeKey,
 };
 
-fn projection_scan_limit(query: &ProjectionQuery) -> usize {
-    let base = query.limit.max(1);
-    base.saturating_mul(8).min(256).max(base)
+/// Words that are in nearly every sentence. A row that shares only these with a
+/// question doesn't answer it.
+const COMMON_WORDS: &[&str] = &[
+    "a", "about", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did", "do", "does",
+    "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "its", "me", "my", "of",
+    "on", "or", "our", "should", "that", "the", "their", "there", "these", "they", "this", "to",
+    "was", "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "would",
+    "you", "your",
+];
+
+/// The words to look for: lower case, without the punctuation around them, each
+/// once. Common words only count when there is nothing else.
+fn query_terms(text_query: Option<&str>) -> Vec<String> {
+    let punctuation = |c: char| "?!.,;:\"'()[]{}".contains(c);
+    let mut terms: Vec<String> = Vec::new();
+    for word in text_query.unwrap_or("").split_whitespace() {
+        let word = word.trim_matches(punctuation).to_lowercase();
+        if !word.is_empty() && !terms.contains(&word) {
+            terms.push(word);
+        }
+    }
+    let is_common = |term: &String| COMMON_WORDS.contains(&term.as_str());
+    if !terms.iter().all(is_common) {
+        terms.retain(|term| !is_common(term));
+    }
+    terms
 }
 
-fn query_terms(text_query: Option<&str>) -> Vec<String> {
-    text_query
-        .unwrap_or("")
-        .split_whitespace()
-        .map(|term| term.trim().to_lowercase())
-        .filter(|term| !term.is_empty())
-        .collect()
+/// A time filter. Stored times keep the offset they arrived with, so they are
+/// compared as moments. Text that is no RFC 3339 time is compared as text.
+struct TimeFilter<'a> {
+    text: &'a str,
+    moment: Option<DateTime<Utc>>,
+}
+
+impl<'a> TimeFilter<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            moment: parse_moment(text),
+        }
+    }
+
+    fn is_before(&self, stored: &str) -> bool {
+        match (self.moment, parse_moment(stored)) {
+            (Some(filter), Some(stored)) => filter < stored,
+            _ => self.text < stored,
+        }
+    }
+}
+
+fn parse_moment(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+/// What decides the order of two rows: how many words match, then whether the
+/// row is the preferred one, then the newer one.
+type Rank = (usize, bool, String);
+
+/// The best rows seen so far. Every row of the scope is looked at, so an old
+/// one that matches is found however many newer ones there are, but only
+/// `limit` of them are kept in memory.
+struct BestRows<T> {
+    limit: usize,
+    rows: Vec<(Rank, T)>,
+}
+
+impl<T> BestRows<T> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            rows: Vec::new(),
+        }
+    }
+
+    /// The place for a row of this rank, or `None` when it isn't good enough.
+    /// Rows of the same rank stay in the order they were read.
+    fn place(&self, rank: &Rank) -> Option<usize> {
+        let place = self.rows.partition_point(|(kept, _)| kept >= rank);
+        (place < self.limit).then_some(place)
+    }
+
+    fn insert(&mut self, place: usize, rank: Rank, row: T) {
+        self.rows.insert(place, (rank, row));
+        self.rows.truncate(self.limit);
+    }
+
+    fn into_rows(self) -> Vec<T> {
+        self.rows.into_iter().map(|(_, row)| row).collect()
+    }
+}
+
+/// The part of a [`ProjectionQuery`] that is checked row by row.
+struct RowFilter<'a> {
+    terms: Vec<String>,
+    recorded_at_or_before: Option<TimeFilter<'a>>,
+    valid_at: Option<TimeFilter<'a>>,
+}
+
+impl<'a> RowFilter<'a> {
+    fn new(query: &'a ProjectionQuery) -> Self {
+        Self {
+            terms: query_terms(query.text_query.as_deref()),
+            recorded_at_or_before: query.recorded_at_or_before.as_deref().map(TimeFilter::new),
+            valid_at: query.valid_at.as_deref().map(TimeFilter::new),
+        }
+    }
+
+    /// How many of the words are in the text, or `None` when the row is out.
+    fn score(&self, searchable: &str, recorded_at: &str) -> Option<usize> {
+        if self.recorded_later(recorded_at) {
+            return None;
+        }
+        let score = text_score(&self.terms, searchable);
+        (score > 0).then_some(score)
+    }
+
+    fn recorded_later(&self, recorded_at: &str) -> bool {
+        self.recorded_at_or_before
+            .as_ref()
+            .is_some_and(|cutoff| cutoff.is_before(recorded_at))
+    }
+
+    fn is_valid(&self, valid_from: Option<&str>, valid_to: Option<&str>) -> bool {
+        let Some(at) = &self.valid_at else {
+            return true;
+        };
+        !valid_from.is_some_and(|from| at.is_before(from))
+            && !valid_to.is_some_and(|to| !at.is_before(to))
+    }
+
+    /// A newer version closes the one it replaces. Seen from before the newer
+    /// one was recorded, that had not happened yet.
+    fn as_known_then(
+        &self,
+        stored: VersionState,
+        closed_by_recorded_at: Option<&str>,
+    ) -> VersionState {
+        if closed_by_recorded_at.is_some_and(|recorded_at| self.recorded_later(recorded_at)) {
+            VersionState {
+                valid_to: None,
+                preferred_open: true,
+                freshness: "current".to_string(),
+            }
+        } else {
+            stored
+        }
+    }
+}
+
+/// The columns of a version that change when a newer one replaces it.
+struct VersionState {
+    valid_to: Option<String>,
+    preferred_open: bool,
+    freshness: String,
 }
 
 fn optional_search_token(value: Option<&str>) -> &str {
@@ -95,8 +241,7 @@ pub(crate) fn query_claim_versions(
         return Ok(Vec::new());
     }
 
-    let scan_limit = projection_scan_limit(query);
-    let terms = query_terms(query.text_query.as_deref());
+    let filter = RowFilter::new(query);
     let mut stmt = conn.prepare(
         "SELECT cv.claim_version_id, cv.claim_id, cv.claim_state, cv.projection_family,
                 cv.subject_entity_id, cv.predicate, cv.object_anchor,
@@ -105,7 +250,12 @@ pub(crate) fn query_claim_versions(
                 cv.source_envelope_id, cv.source_authority, cv.trace_id,
                 cv.freshness, cv.contradiction_status, cv.supersedes_claim_version_id,
                 cv.content, cv.confidence, cv.metadata,
-                pil.source_exported_at, pil.transformed_at
+                pil.source_exported_at, pil.transformed_at,
+                (SELECT newer.recorded_at FROM claim_versions newer
+                 WHERE newer.claim_id = cv.claim_id
+                   AND cv.freshness = 'superseded' AND cv.preferred_open = 0
+                   AND newer.supersedes_claim_version_id = cv.claim_version_id
+                   AND newer.valid_from = cv.valid_to)
          FROM claim_versions cv
          LEFT JOIN projection_import_log pil
            ON pil.source_envelope_id = cv.source_envelope_id
@@ -122,12 +272,7 @@ pub(crate) fn query_claim_versions(
            AND (?5 IS NULL OR cv.subject_entity_id = ?5)
            AND (?6 IS NULL OR cv.claim_state = ?6)
            AND (?7 IS NULL OR cv.claim_id = ?7)
-           AND (?8 IS NULL OR cv.claim_version_id = ?8)
-           AND (?9 IS NULL OR cv.recorded_at <= ?9)
-           AND (?10 IS NULL OR ((cv.valid_from IS NULL OR cv.valid_from <= ?10)
-                            AND (cv.valid_to IS NULL OR cv.valid_to > ?10)))
-         ORDER BY cv.preferred_open DESC, cv.recorded_at DESC
-         LIMIT ?11",
+           AND (?8 IS NULL OR cv.claim_version_id = ?8)",
     )?;
     let mut rows = stmt.query(rusqlite::params![
         query.scope.namespace.as_str(),
@@ -138,12 +283,9 @@ pub(crate) fn query_claim_versions(
         query.claim_state.as_deref(),
         query.claim_id.as_ref().map(|id| id.as_str()),
         query.claim_version_id.as_ref().map(|id| id.as_str()),
-        query.recorded_at_or_before.as_deref(),
-        query.valid_at.as_deref(),
-        scan_limit as i64,
     ])?;
 
-    let mut results = Vec::new();
+    let mut best = BestRows::new(query.limit);
     while let Some(row) = rows.next()? {
         let claim_version_id = row.get::<_, String>(0)?;
         let claim_id = row.get::<_, String>(1)?;
@@ -157,13 +299,30 @@ pub(crate) fn query_claim_versions(
             object_anchor_raw,
             claim_id
         );
-        let score = text_score(&terms, &searchable);
-        if !terms.is_empty() && score == 0 {
+        let recorded_at = row.get::<_, String>(13)?;
+        let Some(score) = filter.score(&searchable, &recorded_at) else {
+            continue;
+        };
+        let valid_from = row.get::<_, Option<String>>(11)?;
+        let state = filter.as_known_then(
+            VersionState {
+                valid_to: row.get(12)?,
+                preferred_open: row.get::<_, i32>(14)? != 0,
+                freshness: row.get(18)?,
+            },
+            row.get::<_, Option<String>>(26)?.as_deref(),
+        );
+        if !filter.is_valid(valid_from.as_deref(), state.valid_to.as_deref()) {
             continue;
         }
+        let rank = (score, state.preferred_open, recorded_at.clone());
+        let Some(place) = best.place(&rank) else {
+            continue;
+        };
 
-        results.push((
-            score,
+        best.insert(
+            place,
+            rank,
             ProjectionClaimVersion {
                 claim_version_id: ClaimVersionId::new(claim_version_id.clone()),
                 claim_id: ClaimId::new(claim_id.clone()),
@@ -178,14 +337,14 @@ pub(crate) fn query_claim_versions(
                     &object_anchor_raw,
                 )?,
                 scope_key: decode_scope_key(row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?),
-                valid_from: row.get(11)?,
-                valid_to: row.get(12)?,
-                recorded_at: row.get(13)?,
-                preferred_open: row.get::<_, i32>(14)? != 0,
+                valid_from,
+                valid_to: state.valid_to,
+                recorded_at,
+                preferred_open: state.preferred_open,
                 source_envelope_id: EnvelopeId::new(row.get::<_, String>(15)?),
                 source_authority: row.get(16)?,
                 trace_id: row.get(17)?,
-                freshness: row.get(18)?,
+                freshness: state.freshness,
                 contradiction_status: row.get(19)?,
                 supersedes_claim_version_id: row
                     .get::<_, Option<String>>(20)?
@@ -201,22 +360,10 @@ pub(crate) fn query_claim_versions(
                 source_exported_at: row.get(24)?,
                 transformed_at: row.get(25)?,
             },
-        ));
+        );
     }
 
-    if !terms.is_empty() {
-        results.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.preferred_open.cmp(&a.1.preferred_open))
-                .then_with(|| b.1.recorded_at.cmp(&a.1.recorded_at))
-        });
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|(_, item)| item)
-        .take(query.limit)
-        .collect())
+    Ok(best.into_rows())
 }
 
 /// Query imported relation versions with full scope and temporal filters.
@@ -228,8 +375,7 @@ pub(crate) fn query_relation_versions(
         return Ok(Vec::new());
     }
 
-    let scan_limit = projection_scan_limit(query);
-    let terms = query_terms(query.text_query.as_deref());
+    let filter = RowFilter::new(query);
     let mut stmt = conn.prepare(
         "SELECT rv.relation_version_id, rv.subject_entity_id, rv.predicate, rv.object_anchor,
                 rv.scope_namespace, rv.scope_domain, rv.scope_workspace_id, rv.scope_repo_id,
@@ -238,7 +384,12 @@ pub(crate) fn query_relation_versions(
                 rv.contradiction_status, rv.source_confidence, rv.projection_family,
                 rv.source_envelope_id, rv.source_authority, rv.trace_id,
                 rv.freshness, rv.metadata,
-                pil.source_exported_at, pil.transformed_at
+                pil.source_exported_at, pil.transformed_at,
+                (SELECT newer.recorded_at FROM relation_versions newer
+                 WHERE newer.subject_entity_id = rv.subject_entity_id
+                   AND rv.freshness = 'superseded' AND rv.preferred_open = 0
+                   AND newer.supersedes_relation_version_id = rv.relation_version_id
+                   AND newer.valid_from = rv.valid_to)
          FROM relation_versions rv
          LEFT JOIN projection_import_log pil
            ON pil.source_envelope_id = rv.source_envelope_id
@@ -252,12 +403,7 @@ pub(crate) fn query_relation_versions(
            AND ((?2 IS NULL AND rv.scope_domain IS NULL) OR rv.scope_domain = ?2)
            AND ((?3 IS NULL AND rv.scope_workspace_id IS NULL) OR rv.scope_workspace_id = ?3)
            AND ((?4 IS NULL AND rv.scope_repo_id IS NULL) OR rv.scope_repo_id = ?4)
-           AND (?5 IS NULL OR rv.subject_entity_id = ?5)
-           AND (?6 IS NULL OR rv.recorded_at <= ?6)
-           AND (?7 IS NULL OR ((rv.valid_from IS NULL OR rv.valid_from <= ?7)
-                           AND (rv.valid_to IS NULL OR rv.valid_to > ?7)))
-         ORDER BY rv.preferred_open DESC, rv.recorded_at DESC
-         LIMIT ?8",
+           AND (?5 IS NULL OR rv.subject_entity_id = ?5)",
     )?;
     let mut rows = stmt.query(rusqlite::params![
         query.scope.namespace.as_str(),
@@ -265,12 +411,9 @@ pub(crate) fn query_relation_versions(
         query.scope.workspace_id.as_deref(),
         query.scope.repo_id.as_deref(),
         query.subject_entity_id.as_ref().map(|id| id.as_str()),
-        query.recorded_at_or_before.as_deref(),
-        query.valid_at.as_deref(),
-        scan_limit as i64,
     ])?;
 
-    let mut results = Vec::new();
+    let mut best = BestRows::new(query.limit);
     while let Some(row) = rows.next()? {
         let relation_version_id = row.get::<_, String>(0)?;
         let subject_entity_id = row.get::<_, String>(1)?;
@@ -285,13 +428,30 @@ pub(crate) fn query_relation_versions(
             optional_search_token(claim_id.as_deref()),
             optional_search_token(source_episode_id.as_deref())
         );
-        let score = text_score(&terms, &searchable);
-        if !terms.is_empty() && score == 0 {
+        let recorded_at = row.get::<_, String>(12)?;
+        let Some(score) = filter.score(&searchable, &recorded_at) else {
+            continue;
+        };
+        let valid_from = row.get::<_, Option<String>>(10)?;
+        let state = filter.as_known_then(
+            VersionState {
+                valid_to: row.get(11)?,
+                preferred_open: row.get::<_, i32>(13)? != 0,
+                freshness: row.get(21)?,
+            },
+            row.get::<_, Option<String>>(25)?.as_deref(),
+        );
+        if !filter.is_valid(valid_from.as_deref(), state.valid_to.as_deref()) {
             continue;
         }
+        let rank = (score, state.preferred_open, recorded_at.clone());
+        let Some(place) = best.place(&rank) else {
+            continue;
+        };
 
-        results.push((
-            score,
+        best.insert(
+            place,
+            rank,
             ProjectionRelationVersion {
                 relation_version_id: RelationVersionId::new(relation_version_id.clone()),
                 subject_entity_id: EntityId::new(subject_entity_id),
@@ -305,10 +465,10 @@ pub(crate) fn query_relation_versions(
                 scope_key: decode_scope_key(row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?),
                 claim_id: claim_id.map(ClaimId::new),
                 source_episode_id: source_episode_id.map(EpisodeId::new),
-                valid_from: row.get(10)?,
-                valid_to: row.get(11)?,
-                recorded_at: row.get(12)?,
-                preferred_open: row.get::<_, i32>(13)? != 0,
+                valid_from,
+                valid_to: state.valid_to,
+                recorded_at,
+                preferred_open: state.preferred_open,
                 supersedes_relation_version_id: row
                     .get::<_, Option<String>>(14)?
                     .map(RelationVersionId::new),
@@ -318,7 +478,7 @@ pub(crate) fn query_relation_versions(
                 source_envelope_id: EnvelopeId::new(row.get::<_, String>(18)?),
                 source_authority: row.get(19)?,
                 trace_id: row.get(20)?,
-                freshness: row.get(21)?,
+                freshness: state.freshness,
                 metadata: decode_optional_json_value(
                     "relation_versions",
                     &relation_version_id,
@@ -328,22 +488,10 @@ pub(crate) fn query_relation_versions(
                 source_exported_at: row.get(23)?,
                 transformed_at: row.get(24)?,
             },
-        ));
+        );
     }
 
-    if !terms.is_empty() {
-        results.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.preferred_open.cmp(&a.1.preferred_open))
-                .then_with(|| b.1.recorded_at.cmp(&a.1.recorded_at))
-        });
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|(_, item)| item)
-        .take(query.limit)
-        .collect())
+    Ok(best.into_rows())
 }
 
 /// Query imported episode rows with full scope and recorded-time filters.
@@ -355,8 +503,7 @@ pub(crate) fn query_episode_rows(
         return Ok(Vec::new());
     }
 
-    let scan_limit = projection_scan_limit(query);
-    let terms = query_terms(query.text_query.as_deref());
+    let filter = RowFilter::new(query);
     let mut stmt = conn.prepare(
         "SELECT el.episode_id, el.document_id, el.cause_ids, el.effect_type, el.outcome,
                 el.confidence, el.experiment_id, el.source_envelope_id, el.source_authority,
@@ -374,21 +521,16 @@ pub(crate) fn query_episode_rows(
            )
            AND ((?2 IS NULL AND pil.scope_domain IS NULL) OR pil.scope_domain = ?2)
            AND ((?3 IS NULL AND pil.scope_workspace_id IS NULL) OR pil.scope_workspace_id = ?3)
-           AND ((?4 IS NULL AND pil.scope_repo_id IS NULL) OR pil.scope_repo_id = ?4)
-           AND (?5 IS NULL OR el.recorded_at <= ?5)
-         ORDER BY el.recorded_at DESC
-         LIMIT ?6",
+           AND ((?4 IS NULL AND pil.scope_repo_id IS NULL) OR pil.scope_repo_id = ?4)",
     )?;
     let mut rows = stmt.query(rusqlite::params![
         query.scope.namespace.as_str(),
         query.scope.domain.as_deref(),
         query.scope.workspace_id.as_deref(),
         query.scope.repo_id.as_deref(),
-        query.recorded_at_or_before.as_deref(),
-        scan_limit as i64,
     ])?;
 
-    let mut results = Vec::new();
+    let mut best = BestRows::new(query.limit);
     while let Some(row) = rows.next()? {
         let episode_id = row.get::<_, String>(0)?;
         let cause_ids_raw = row.get::<_, String>(2)?;
@@ -399,13 +541,18 @@ pub(crate) fn query_episode_rows(
             row.get::<_, String>(4)?,
             cause_ids_raw
         );
-        let score = text_score(&terms, &searchable);
-        if !terms.is_empty() && score == 0 {
+        let recorded_at = row.get::<_, String>(10)?;
+        let Some(score) = filter.score(&searchable, &recorded_at) else {
             continue;
-        }
+        };
+        let rank = (score, false, recorded_at.clone());
+        let Some(place) = best.place(&rank) else {
+            continue;
+        };
 
-        results.push((
-            score,
+        best.insert(
+            place,
+            rank,
             ProjectionEpisode {
                 episode_id: EpisodeId::new(episode_id.clone()),
                 document_id: row.get(1)?,
@@ -423,7 +570,7 @@ pub(crate) fn query_episode_rows(
                 source_envelope_id: EnvelopeId::new(row.get::<_, String>(7)?),
                 source_authority: row.get(8)?,
                 trace_id: row.get(9)?,
-                recorded_at: row.get(10)?,
+                recorded_at,
                 metadata: decode_optional_json_value(
                     "episode_links",
                     &episode_id,
@@ -433,21 +580,10 @@ pub(crate) fn query_episode_rows(
                 source_exported_at: row.get(16)?,
                 transformed_at: row.get(17)?,
             },
-        ));
+        );
     }
 
-    if !terms.is_empty() {
-        results.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.recorded_at.cmp(&a.1.recorded_at))
-        });
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|(_, item)| item)
-        .take(query.limit)
-        .collect())
+    Ok(best.into_rows())
 }
 
 /// Query imported alias rows with full scope and recorded-time filters.
@@ -459,8 +595,7 @@ pub(crate) fn query_entity_aliases(
         return Ok(Vec::new());
     }
 
-    let scan_limit = projection_scan_limit(query);
-    let terms = query_terms(query.text_query.as_deref());
+    let filter = RowFilter::new(query);
     let mut stmt = conn.prepare(
         "SELECT ea.canonical_entity_id, ea.alias_text, ea.alias_source, ea.match_evidence,
                 ea.confidence, ea.merge_decision, ea.scope_namespace, ea.scope_domain,
@@ -482,10 +617,7 @@ pub(crate) fn query_entity_aliases(
            AND ((?2 IS NULL AND ea.scope_domain IS NULL) OR ea.scope_domain = ?2)
            AND ((?3 IS NULL AND ea.scope_workspace_id IS NULL) OR ea.scope_workspace_id = ?3)
            AND ((?4 IS NULL AND ea.scope_repo_id IS NULL) OR ea.scope_repo_id = ?4)
-           AND (?5 IS NULL OR ea.canonical_entity_id = ?5)
-           AND (?6 IS NULL OR ea.recorded_at <= ?6)
-         ORDER BY ea.is_human_confirmed_final DESC, ea.recorded_at DESC
-         LIMIT ?7",
+           AND (?5 IS NULL OR ea.canonical_entity_id = ?5)",
     )?;
     let mut rows = stmt.query(rusqlite::params![
         query.scope.namespace.as_str(),
@@ -493,11 +625,9 @@ pub(crate) fn query_entity_aliases(
         query.scope.workspace_id.as_deref(),
         query.scope.repo_id.as_deref(),
         query.canonical_entity_id.as_ref().map(|id| id.as_str()),
-        query.recorded_at_or_before.as_deref(),
-        scan_limit as i64,
     ])?;
 
-    let mut results = Vec::new();
+    let mut best = BestRows::new(query.limit);
     while let Some(row) = rows.next()? {
         let canonical_entity_id = row.get::<_, String>(0)?;
         let searchable = format!(
@@ -506,13 +636,18 @@ pub(crate) fn query_entity_aliases(
             canonical_entity_id,
             row.get::<_, String>(2)?
         );
-        let score = text_score(&terms, &searchable);
-        if !terms.is_empty() && score == 0 {
+        let recorded_at = row.get::<_, String>(16)?;
+        let Some(score) = filter.score(&searchable, &recorded_at) else {
             continue;
-        }
+        };
+        let rank = (score, row.get::<_, i32>(12)? != 0, recorded_at.clone());
+        let Some(place) = best.place(&rank) else {
+            continue;
+        };
 
-        results.push((
-            score,
+        best.insert(
+            place,
+            rank,
             ProjectionEntityAlias {
                 canonical_entity_id: EntityId::new(canonical_entity_id.clone()),
                 alias_text: row.get(1)?,
@@ -532,29 +667,14 @@ pub(crate) fn query_entity_aliases(
                 superseded_by_entity_id: row.get::<_, Option<String>>(13)?.map(EntityId::new),
                 split_from_entity_id: row.get::<_, Option<String>>(14)?.map(EntityId::new),
                 source_envelope_id: EnvelopeId::new(row.get::<_, String>(15)?),
-                recorded_at: row.get(16)?,
+                recorded_at,
                 source_exported_at: row.get(17)?,
                 transformed_at: row.get(18)?,
             },
-        ));
+        );
     }
 
-    if !terms.is_empty() {
-        results.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| {
-                    b.1.is_human_confirmed_final
-                        .cmp(&a.1.is_human_confirmed_final)
-                })
-                .then_with(|| b.1.recorded_at.cmp(&a.1.recorded_at))
-        });
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|(_, item)| item)
-        .take(query.limit)
-        .collect())
+    Ok(best.into_rows())
 }
 
 /// Query imported evidence-reference rows with full scope and recorded-time filters.
@@ -566,8 +686,7 @@ pub(crate) fn query_evidence_refs(
         return Ok(Vec::new());
     }
 
-    let scan_limit = projection_scan_limit(query);
-    let terms = query_terms(query.text_query.as_deref());
+    let filter = RowFilter::new(query);
     let mut stmt = conn.prepare(
         "SELECT er.claim_id, er.claim_version_id, er.fetch_handle, er.source_authority,
                 er.source_envelope_id, er.recorded_at, er.metadata,
@@ -587,10 +706,7 @@ pub(crate) fn query_evidence_refs(
            AND ((?3 IS NULL AND pil.scope_workspace_id IS NULL) OR pil.scope_workspace_id = ?3)
            AND ((?4 IS NULL AND pil.scope_repo_id IS NULL) OR pil.scope_repo_id = ?4)
            AND (?5 IS NULL OR er.claim_id = ?5)
-           AND (?6 IS NULL OR er.claim_version_id = ?6)
-           AND (?7 IS NULL OR er.recorded_at <= ?7)
-         ORDER BY er.recorded_at DESC
-         LIMIT ?8",
+           AND (?6 IS NULL OR er.claim_version_id = ?6)",
     )?;
     let mut rows = stmt.query(rusqlite::params![
         query.scope.namespace.as_str(),
@@ -599,11 +715,9 @@ pub(crate) fn query_evidence_refs(
         query.scope.repo_id.as_deref(),
         query.claim_id.as_ref().map(|id| id.as_str()),
         query.claim_version_id.as_ref().map(|id| id.as_str()),
-        query.recorded_at_or_before.as_deref(),
-        scan_limit as i64,
     ])?;
 
-    let mut results = Vec::new();
+    let mut best = BestRows::new(query.limit);
     while let Some(row) = rows.next()? {
         let claim_id = row.get::<_, String>(0)?;
         let claim_version_id = row.get::<_, Option<String>>(1)?;
@@ -614,13 +728,18 @@ pub(crate) fn query_evidence_refs(
             optional_search_token(claim_version_id.as_deref()),
             fetch_handle
         );
-        let score = text_score(&terms, &searchable);
-        if !terms.is_empty() && score == 0 {
+        let recorded_at = row.get::<_, String>(5)?;
+        let Some(score) = filter.score(&searchable, &recorded_at) else {
             continue;
-        }
+        };
+        let rank = (score, false, recorded_at.clone());
+        let Some(place) = best.place(&rank) else {
+            continue;
+        };
 
-        results.push((
-            score,
+        best.insert(
+            place,
+            rank,
             ProjectionEvidenceRef {
                 claim_id: ClaimId::new(claim_id),
                 claim_version_id: claim_version_id.map(ClaimVersionId::new),
@@ -628,7 +747,7 @@ pub(crate) fn query_evidence_refs(
                 source_authority: row.get(3)?,
                 source_envelope_id: EnvelopeId::new(row.get::<_, String>(4)?),
                 scope_key: decode_scope_key(row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?),
-                recorded_at: row.get(5)?,
+                recorded_at,
                 metadata: decode_optional_json_value(
                     "evidence_refs",
                     &row.get::<_, String>(4)?,
@@ -638,21 +757,10 @@ pub(crate) fn query_evidence_refs(
                 source_exported_at: row.get(11)?,
                 transformed_at: row.get(12)?,
             },
-        ));
+        );
     }
 
-    if !terms.is_empty() {
-        results.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.recorded_at.cmp(&a.1.recorded_at))
-        });
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|(_, item)| item)
-        .take(query.limit)
-        .collect())
+    Ok(best.into_rows())
 }
 
 /// Query projection import log entries.

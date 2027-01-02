@@ -12,6 +12,7 @@ use crate::projection::lifecycle::{
 use crate::query::classify::{self, ClassifyResult, QueryMode};
 use crate::query::merge::{self, LegResult, MergePolicy};
 use crate::query::route::{self, RetrievalStrategy, RoutePlan};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveTime, Utc};
 use semantic_memory::{ProjectionClaimVersion, ProjectionEvidenceRef, SearchResult};
 use serde::{Deserialize, Serialize};
 use stack_ids::TraceCtx;
@@ -734,23 +735,10 @@ impl KnowledgeRuntime {
                                 )
                                 .await?
                         } else {
-                            let projection_results = self
-                                .adapter
-                                .search_projection_text(&plan.query, &plan.scope, leg.limit)
-                                .await?;
-                            // LIB-CRIT-001: Always merge with hybrid (FTS5 + HNSW + RRF)
-                            // unless scope requires pushdown and projection alone is sufficient.
-                            // Projection only has substring matching — hybrid search provides
-                            // semantic retrieval via embeddings.
-                            if scope_requires_pushdown && projection_results.len() >= leg.limit {
-                                projection_results
-                            } else {
-                                let fallback = self
-                                    .adapter
-                                    .search(&plan.query, &plan.scope, Some(leg.limit), None)
-                                    .await?;
-                                merge_leg_results(projection_results, fallback, leg.limit)
-                            }
+                            // LIB-CRIT-001: the claims only have word matching, the
+                            // memories have semantic retrieval, so both are always searched.
+                            self.search_claims_and_memories(&plan.query, &plan.scope, leg.limit)
+                                .await?
                         }
                     } else {
                         if explicit_temporal.is_some() {
@@ -891,19 +879,45 @@ impl KnowledgeRuntime {
                                     leg.limit,
                                 )
                                 .await?
-                        } else if let Some(valid_at) = resolve_temporal_as_of(temporal_expr) {
-                            self.adapter
-                                .search_projection_temporal(
-                                    &plan.query,
-                                    &plan.scope,
-                                    &valid_at,
-                                    leg.limit,
-                                )
-                                .await?
+                        } else if let Some(time) = resolve_time_words(temporal_expr, Utc::now()) {
+                            let claims = match time {
+                                TimeWords::AsOf(at) => {
+                                    self.adapter
+                                        .search_projection_temporal(
+                                            &plan.query,
+                                            &plan.scope,
+                                            &at.to_rfc3339(),
+                                            leg.limit,
+                                        )
+                                        .await?
+                                }
+                                TimeWords::Period { from, to } => {
+                                    self.adapter
+                                        .search_projection_period(
+                                            &plan.query,
+                                            &plan.scope,
+                                            from,
+                                            to,
+                                            leg.limit,
+                                        )
+                                        .await?
+                                }
+                            };
+                            // A time word picks the claims, it doesn't replace the search:
+                            // the answer may be a fact, a document or a chat. Those carry no
+                            // valid time, so strict mode leaves them out.
+                            if self.config.strict_temporal {
+                                claims
+                            } else {
+                                let memories = self
+                                    .adapter
+                                    .search(&plan.query, &plan.scope, Some(leg.limit), None)
+                                    .await?;
+                                merge_leg_results(claims, memories, leg.limit)
+                            }
                         } else {
                             self.handle_temporal_fallback(temporal_expr, &plan.scope, warnings)?;
-                            self.adapter
-                                .search(&plan.query, &plan.scope, Some(leg.limit), None)
+                            self.search_claims_and_memories(&plan.query, &plan.scope, leg.limit)
                                 .await?
                         }
                     } else {
@@ -928,6 +942,20 @@ impl KnowledgeRuntime {
         }
 
         Ok((all_legs, timings))
+    }
+
+    async fn search_claims_and_memories(
+        &self,
+        query: &str,
+        scope: &Scope,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, RuntimeError> {
+        let claims = self
+            .adapter
+            .search_projection_text(query, scope, limit)
+            .await?;
+        let memories = self.adapter.search(query, scope, Some(limit), None).await?;
+        Ok(merge_leg_results(claims, memories, limit))
     }
 
     fn handle_temporal_fallback(
@@ -1085,44 +1113,132 @@ fn normalize_contradiction_status(status: &str) -> String {
     }
 }
 
+/// Reciprocal-rank constant `semantic-memory` uses by default.
+const RANK_OFFSET: f64 = 60.0;
+
+/// Merge imported claims with memories by their place in each list.
+///
+/// The scores can't be compared: a claim's is its place in its own list, from
+/// 1.0 downwards, a memory's is a search score of about 0.02. Sorted by score,
+/// every claim came before the best memory. So a claim takes the score of the
+/// memory at the same place, and the lists alternate.
 fn merge_leg_results(
-    mut primary: Vec<SearchResult>,
-    fallback: Vec<SearchResult>,
+    mut claims: Vec<SearchResult>,
+    memories: Vec<SearchResult>,
     limit: usize,
 ) -> Vec<SearchResult> {
-    primary.extend(fallback);
-    primary.sort_by(|left, right| {
+    let last_score = memories
+        .last()
+        .map_or(1.0 / RANK_OFFSET, |memory| memory.score);
+    for (place, claim) in claims.iter_mut().enumerate() {
+        claim.score = match memories.get(place) {
+            Some(memory) => memory.score,
+            None => {
+                let places_after = (place - memories.len() + 1) as f64;
+                last_score * RANK_OFFSET / (RANK_OFFSET + places_after)
+            }
+        };
+    }
+    let mut merged = memories;
+    merged.extend(claims);
+    // Stable, so at the same score the memory stays before the claim.
+    merged.sort_by(|left, right| {
         right
             .score
             .partial_cmp(&left.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    primary.truncate(limit);
-    primary
+    merged.truncate(limit);
+    merged
 }
 
-fn resolve_temporal_as_of(temporal_expr: &str) -> Option<String> {
-    use chrono::{Datelike, Duration, NaiveDate, Utc};
+/// What a time word in a question asks for.
+#[derive(Debug, PartialEq)]
+enum TimeWords {
+    /// The state at one moment.
+    AsOf(DateTime<Utc>),
+    /// What was recorded or held during a period, both ends included.
+    Period {
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    },
+}
 
-    let now = Utc::now();
-    let resolved = match temporal_expr.to_lowercase().as_str() {
-        "today" | "recent" | "recently" | "latest" => now,
-        "yesterday" => now - Duration::days(1),
-        "last week" => now - Duration::weeks(1),
-        "last month" => now - Duration::days(30),
-        "last year" => now - Duration::days(365),
-        "this week" => {
-            let days_from_monday = now.weekday().num_days_from_monday() as i64;
-            let date = now.date_naive() - Duration::days(days_from_monday);
-            chrono::DateTime::<Utc>::from_naive_utc_and_offset(date.and_hms_opt(0, 0, 0)?, Utc)
-        }
-        "this month" => {
-            let date = NaiveDate::from_ymd_opt(now.year(), now.month(), 1)?;
-            chrono::DateTime::<Utc>::from_naive_utc_and_offset(date.and_hms_opt(0, 0, 0)?, Utc)
-        }
-        _ => return None,
+/// Turn a time word into the moment or the period it means. Days start at 00:00 UTC.
+fn resolve_time_words(temporal_expr: &str, now: DateTime<Utc>) -> Option<TimeWords> {
+    let today = now.date_naive();
+    let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+    let month = today.with_day(1)?;
+    let year = today.with_ordinal(1)?;
+    let start_of = |day: NaiveDate| day.and_time(NaiveTime::MIN).and_utc();
+    let until_now = |from: NaiveDate| TimeWords::Period {
+        from: start_of(from),
+        to: now,
     };
-    Some(resolved.to_rfc3339())
+    let whole = |from: NaiveDate, next: NaiveDate| TimeWords::Period {
+        from: start_of(from),
+        to: start_of(next) - Duration::nanoseconds(1),
+    };
+    Some(match temporal_expr.to_lowercase().as_str() {
+        "today" | "recent" | "recently" | "latest" => TimeWords::AsOf(now),
+        "this week" => until_now(monday),
+        "this month" => until_now(month),
+        "yesterday" => whole(today - Duration::days(1), today),
+        "last week" => whole(monday - Duration::weeks(1), monday),
+        "last month" => whole(month - Months::new(1), month),
+        "last year" => whole(year - Months::new(12), year),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod time_word_tests {
+    use super::*;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn periods_cover_what_the_words_say() {
+        // A Wednesday in the first days of a year.
+        let now = at("2026-01-07T10:30:00Z");
+        for (words, from, to) in [
+            ("this week", "2026-01-05T00:00:00Z", "2026-01-07T10:30:00Z"),
+            ("this month", "2026-01-01T00:00:00Z", "2026-01-07T10:30:00Z"),
+            (
+                "yesterday",
+                "2026-01-06T00:00:00Z",
+                "2026-01-06T23:59:59.999999999Z",
+            ),
+            (
+                "last week",
+                "2025-12-29T00:00:00Z",
+                "2026-01-04T23:59:59.999999999Z",
+            ),
+            (
+                "last month",
+                "2025-12-01T00:00:00Z",
+                "2025-12-31T23:59:59.999999999Z",
+            ),
+            (
+                "last year",
+                "2025-01-01T00:00:00Z",
+                "2025-12-31T23:59:59.999999999Z",
+            ),
+        ] {
+            let period = TimeWords::Period {
+                from: at(from),
+                to: at(to),
+            };
+            assert_eq!(resolve_time_words(words, now), Some(period), "{words}");
+        }
+        assert_eq!(
+            resolve_time_words("latest", now),
+            Some(TimeWords::AsOf(now))
+        );
+        assert_eq!(resolve_time_words("since", now), None);
+    }
 }
 
 /// Handle for refreshing the entity cache from upstream canonical state.

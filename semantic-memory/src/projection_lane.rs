@@ -1,7 +1,9 @@
 use crate::{
     db, json_compat_import,
     projection_batch::{encode_merge_decision, encode_review_state, ProjectionImportBatchLike},
-    projection_storage, MemoryError, MemoryStore,
+    projection_storage,
+    projection_versions::{close_replaced_in_batch, close_replaced_in_store, open_version_ids},
+    MemoryError, MemoryStore,
 };
 use forge_memory_bridge::{
     ImportProjectionRecord, ProjectionImportBatchV2, ProjectionImportBatchV3,
@@ -928,6 +930,13 @@ impl MemoryStore {
             }
         }
 
+        let claim_replacements = close_replaced_in_batch(&mut claim_rows);
+        let open_claims = open_version_ids(&claim_rows);
+        preferred_claim_intervals.retain(|(_, id, _, _)| open_claims.contains(id.as_str()));
+        let relation_replacements = close_replaced_in_batch(&mut relation_rows);
+        let open_relations = open_version_ids(&relation_rows);
+        preferred_relation_intervals.retain(|(.., id, _, _)| open_relations.contains(id.as_str()));
+
         for i in 0..preferred_claim_intervals.len() {
             let (left_claim_id, left_version_id, left_from, left_to) =
                 &preferred_claim_intervals[i];
@@ -1105,6 +1114,15 @@ impl MemoryStore {
                     }
 
                     log_row.imported_at = imported_at.clone();
+
+                    close_replaced_in_store::<projection_storage::ClaimVersionRow>(
+                        tx,
+                        &claim_replacements,
+                    )?;
+                    close_replaced_in_store::<projection_storage::RelationVersionRow>(
+                        tx,
+                        &relation_replacements,
+                    )?;
 
                     for (claim_id, claim_version_id, interval_from, interval_to) in
                         preferred_claim_intervals.iter()

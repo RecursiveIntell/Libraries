@@ -21,6 +21,9 @@ const DEFAULT_READER_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct SqlitePool {
     writer: Mutex<Connection>,
     readers: Vec<Mutex<Connection>>,
+    /// Never writes, so its `data_version` moves with every commit, by this
+    /// pool's writer or by another process.
+    change_watcher: Mutex<Connection>,
     available_readers: Mutex<Vec<usize>>,
     available_cv: Condvar,
     reader_count: usize,
@@ -201,6 +204,7 @@ impl SqlitePool {
                 path, pool, limits, true,
             )?));
         }
+        let change_watcher = db::open_pool_member_connection(path, pool, limits, true)?;
 
         let reader_count = pool.max_read_connections;
         let reader_timeout = if pool.reader_timeout_secs > 0 {
@@ -211,6 +215,7 @@ impl SqlitePool {
         Ok(Self {
             writer: Mutex::new(writer),
             readers,
+            change_watcher: Mutex::new(change_watcher),
             available_readers: Mutex::new((0..reader_count).rev().collect()),
             available_cv: Condvar::new(),
             reader_count,
@@ -232,6 +237,7 @@ impl SqlitePool {
                 path, pool, limits,
             )?));
         }
+        let change_watcher = db::open_read_only_connection(path, pool, limits)?;
         let reader_count = pool.max_read_connections;
         let reader_timeout = if pool.reader_timeout_secs > 0 {
             Duration::from_secs(pool.reader_timeout_secs)
@@ -241,12 +247,22 @@ impl SqlitePool {
         Ok(Self {
             writer: Mutex::new(writer),
             readers,
+            change_watcher: Mutex::new(change_watcher),
             available_readers: Mutex::new((0..reader_count).rev().collect()),
             available_cv: Condvar::new(),
             reader_count,
             reader_timeout,
             health: PoolHealth::default(),
         })
+    }
+
+    /// A number that changes with every commit to the database file.
+    pub(crate) fn data_version(&self) -> Result<i64, MemoryError> {
+        let conn = self
+            .change_watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
     #[allow(dead_code)]

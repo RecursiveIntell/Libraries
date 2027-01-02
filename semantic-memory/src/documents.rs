@@ -26,31 +26,6 @@ pub type ChunkRow = (
     Option<String>,
 );
 
-pub fn insert_document_with_chunks(
-    conn: &Connection,
-    doc_id: &str,
-    title: &str,
-    namespace: &str,
-    source_path: Option<&str>,
-    metadata: Option<&serde_json::Value>,
-    chunks: &[ChunkRow],
-) -> Result<Vec<String>, MemoryError> {
-    let chunk_ids: Vec<String> = (0..chunks.len())
-        .map(|_| uuid::Uuid::new_v4().to_string())
-        .collect();
-    insert_document_with_chunks_and_ids(
-        conn,
-        doc_id,
-        title,
-        namespace,
-        source_path,
-        metadata,
-        chunks,
-        &chunk_ids,
-    )?;
-    Ok(chunk_ids)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn insert_document_with_chunks_and_ids(
     conn: &Connection,
@@ -76,55 +51,64 @@ pub fn insert_document_with_chunks_and_ids(
             params![doc_id, title, source_path, namespace, metadata_str],
         )?;
 
-        for (
-            chunk_index,
-            (
-                (content, embedding_bytes, q8_bytes, token_count, sparse, sparse_representation),
-                chunk_id,
-            ),
-        ) in chunks.iter().zip(chunk_ids.iter()).enumerate()
-        {
-            tx.execute(
-                "INSERT INTO chunks (id, document_id, chunk_index, content, token_count, embedding, embedding_q8)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    chunk_id,
-                    doc_id,
-                    chunk_index as i64,
-                    content,
-                    *token_count as i64,
-                    embedding_bytes,
-                    q8_bytes.as_deref()
-                ],
-            )?;
-
-            tx.execute(
-                "INSERT INTO chunks_rowid_map (chunk_id) VALUES (?1)",
-                params![chunk_id],
-            )?;
-            let fts_rowid = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO chunks_fts (rowid, content) VALUES (?1, ?2)",
-                params![fts_rowid, content],
-            )?;
-
-            #[cfg(feature = "hnsw")]
-            db::queue_pending_index_op(
-                tx,
-                &format!("chunk:{}", chunk_id),
-                "chunk",
-                IndexOpKind::Upsert,
-            )?;
-            db::invalidate_derived_vector_artifact(tx, &format!("chunk:{chunk_id}"))?;
-            if let Some((weights, representation)) =
-                sparse.as_ref().zip(sparse_representation.as_deref())
-            {
-                db::store_sparse_vector(tx, &format!("chunk:{chunk_id}"), weights, representation)?;
-            }
-        }
-
-        Ok(())
+        store_chunks(tx, doc_id, chunks, chunk_ids)
     })
+}
+
+/// Add a document's parts and everything the searches need to find them.
+fn store_chunks(
+    tx: &rusqlite::Transaction<'_>,
+    doc_id: &str,
+    chunks: &[ChunkRow],
+    chunk_ids: &[String],
+) -> Result<(), MemoryError> {
+    for (
+        chunk_index,
+        (
+            (content, embedding_bytes, q8_bytes, token_count, sparse, sparse_representation),
+            chunk_id,
+        ),
+    ) in chunks.iter().zip(chunk_ids.iter()).enumerate()
+    {
+        tx.execute(
+            "INSERT INTO chunks (id, document_id, chunk_index, content, token_count, embedding, embedding_q8)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                chunk_id,
+                doc_id,
+                chunk_index as i64,
+                content,
+                *token_count as i64,
+                embedding_bytes,
+                q8_bytes.as_deref()
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO chunks_rowid_map (chunk_id) VALUES (?1)",
+            params![chunk_id],
+        )?;
+        let fts_rowid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO chunks_fts (rowid, content) VALUES (?1, ?2)",
+            params![fts_rowid, content],
+        )?;
+
+        #[cfg(feature = "hnsw")]
+        db::queue_pending_index_op(
+            tx,
+            &format!("chunk:{}", chunk_id),
+            "chunk",
+            IndexOpKind::Upsert,
+        )?;
+        db::invalidate_derived_vector_artifact(tx, &format!("chunk:{chunk_id}"))?;
+        if let Some((weights, representation)) =
+            sparse.as_ref().zip(sparse_representation.as_deref())
+        {
+            db::store_sparse_vector(tx, &format!("chunk:{chunk_id}"), weights, representation)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn delete_document_with_chunks(
@@ -175,43 +159,7 @@ pub fn delete_document_with_chunks(
             params![document_id],
         )?;
 
-        let mut stmt = tx.prepare(
-            "SELECT c.id, c.content, cm.rowid
-             FROM chunks c
-             JOIN chunks_rowid_map cm ON cm.chunk_id = c.id
-             WHERE c.document_id = ?1",
-        )?;
-        let chunk_rows: Vec<(String, String, i64)> = stmt
-            .query_map(params![document_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let chunk_ids: Vec<String> = chunk_rows.iter().map(|(id, _, _)| id.clone()).collect();
-
-        for (chunk_id, content, fts_rowid) in &chunk_rows {
-            tx.execute(
-                "INSERT INTO chunks_fts (chunks_fts, rowid, content) VALUES ('delete', ?1, ?2)",
-                params![fts_rowid, content],
-            )?;
-            tx.execute(
-                "DELETE FROM chunks_rowid_map WHERE chunk_id = ?1",
-                params![chunk_id],
-            )?;
-            #[cfg(feature = "hnsw")]
-            db::queue_pending_index_op(
-                tx,
-                &format!("chunk:{}", chunk_id),
-                "chunk",
-                IndexOpKind::Delete,
-            )?;
-            db::invalidate_derived_vector_artifact(tx, &format!("chunk:{chunk_id}"))?;
-        }
-
-        tx.execute(
-            "DELETE FROM chunks WHERE document_id = ?1",
-            params![document_id],
-        )?;
+        let chunk_ids = remove_chunks(tx, document_id)?;
         let affected = tx.execute("DELETE FROM documents WHERE id = ?1", params![document_id])?;
         if affected == 0 {
             return Err(MemoryError::DocumentNotFound(document_id.to_string()));
@@ -219,6 +167,137 @@ pub fn delete_document_with_chunks(
 
         Ok(chunk_ids)
     })
+}
+
+/// Take a document's parts out of their table and out of every index.
+fn remove_chunks(
+    tx: &rusqlite::Transaction<'_>,
+    document_id: &str,
+) -> Result<Vec<String>, MemoryError> {
+    let mut stmt = tx.prepare(
+        "SELECT c.id, c.content, cm.rowid
+         FROM chunks c
+         JOIN chunks_rowid_map cm ON cm.chunk_id = c.id
+         WHERE c.document_id = ?1",
+    )?;
+    let chunk_rows: Vec<(String, String, i64)> = stmt
+        .query_map(params![document_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let chunk_ids: Vec<String> = chunk_rows.iter().map(|(id, _, _)| id.clone()).collect();
+
+    for (chunk_id, content, fts_rowid) in &chunk_rows {
+        tx.execute(
+            "INSERT INTO chunks_fts (chunks_fts, rowid, content) VALUES ('delete', ?1, ?2)",
+            params![fts_rowid, content],
+        )?;
+        tx.execute(
+            "DELETE FROM chunks_rowid_map WHERE chunk_id = ?1",
+            params![chunk_id],
+        )?;
+        #[cfg(feature = "hnsw")]
+        db::queue_pending_index_op(
+            tx,
+            &format!("chunk:{}", chunk_id),
+            "chunk",
+            IndexOpKind::Delete,
+        )?;
+        db::invalidate_derived_vector_artifact(tx, &format!("chunk:{chunk_id}"))?;
+    }
+
+    tx.execute(
+        "DELETE FROM chunks WHERE document_id = ?1",
+        params![document_id],
+    )?;
+    Ok(chunk_ids)
+}
+
+/// What is already stored for a document that is being saved.
+enum StoredVersion {
+    Same(String),
+    Older(String),
+}
+
+/// Look for the same document: same namespace, title and source path. Its text
+/// is compared part by part, so no digest has to be stored. Without a path, an
+/// edit can't be told from another document that has the same title, so then
+/// only the same text counts.
+fn find_stored_version(
+    conn: &Connection,
+    title: &str,
+    namespace: &str,
+    source_path: Option<&str>,
+    chunks: &[String],
+) -> Result<Option<StoredVersion>, MemoryError> {
+    let ids = conn
+        .prepare(
+            "SELECT id FROM documents
+             WHERE title = ?1 AND namespace = ?2 AND source_path IS ?3
+             ORDER BY created_at DESC, rowid DESC",
+        )?
+        .query_map(params![title, namespace, source_path], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    let mut stored =
+        conn.prepare("SELECT content FROM chunks WHERE document_id = ?1 ORDER BY chunk_index")?;
+    for id in &ids {
+        let stored = stored
+            .query_map(params![id], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        if stored == chunks {
+            return Ok(Some(StoredVersion::Same(id.clone())));
+        }
+    }
+    Ok(match (source_path, ids.into_iter().next()) {
+        (Some(_), Some(id)) => Some(StoredVersion::Older(id)),
+        _ => None,
+    })
+}
+
+/// Save a document unless it is already there, and return its id. A new version
+/// of a file takes the place of the old one under the same id, so episodes that
+/// belong to the document, and callers that kept the id, still find it.
+#[allow(clippy::too_many_arguments)]
+fn save_document_version(
+    conn: &Connection,
+    doc_id: &str,
+    title: &str,
+    namespace: &str,
+    source_path: Option<&str>,
+    metadata: Option<&serde_json::Value>,
+    chunks: &[ChunkRow],
+    chunk_texts: &[String],
+) -> Result<String, MemoryError> {
+    // The write lock comes before the lookup, so two callers can't both miss it.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let chunk_ids: Vec<String> = chunks
+        .iter()
+        .map(|_| uuid::Uuid::new_v4().to_string())
+        .collect();
+    let metadata = metadata.map(|value| value.to_string());
+    let id = match find_stored_version(&tx, title, namespace, source_path, chunk_texts)? {
+        Some(StoredVersion::Same(id)) => return Ok(id),
+        Some(StoredVersion::Older(id)) => {
+            remove_chunks(&tx, &id)?;
+            tx.execute(
+                "UPDATE documents SET metadata = COALESCE(?2, metadata) WHERE id = ?1",
+                params![id, metadata],
+            )?;
+            id
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO documents (id, title, source_path, namespace, metadata)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![doc_id, title, source_path, namespace, metadata],
+            )?;
+            doc_id.to_string()
+        }
+    };
+    store_chunks(&tx, &id, chunks, &chunk_ids)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 pub fn count_chunks_for_document(
@@ -339,6 +418,11 @@ fn document_scope_keys_for_ids(
 
 impl MemoryStore {
     /// Ingest a document: chunk, embed all chunks, store everything.
+    ///
+    /// Saving the same text again under the same title and `source_path` stores
+    /// nothing and returns the id of the stored document. With a `source_path`,
+    /// changed text replaces the stored text under the same id. Without one, it
+    /// is stored as another document.
     pub async fn ingest_document(
         &self,
         title: &str,
@@ -363,28 +447,6 @@ impl MemoryStore {
     ) -> Result<String, MemoryError> {
         self.validate_content("document.content", content)?;
 
-        // Dedup: check if a document with the same title already exists
-        // in the same namespace. Return the existing document ID instead
-        // of creating a duplicate.
-        let title_check = title.to_string();
-        let ns_check = namespace.to_string();
-        let existing_id = self
-            .with_read_conn(move |conn| {
-                let result: Option<String> = conn
-                    .query_row(
-                        "SELECT id FROM documents WHERE title = ?1 AND namespace = ?2 LIMIT 1",
-                        rusqlite::params![&title_check, &ns_check],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .ok();
-                Ok(result)
-            })
-            .await?;
-
-        if let Some(id) = existing_id {
-            return Ok(id);
-        }
-
         let text_chunks = chunker::chunk_text(
             content,
             &self.inner.config.chunking,
@@ -400,8 +462,27 @@ impl MemoryStore {
         }
 
         let chunk_texts: Vec<String> = text_chunks.iter().map(|c| c.content.clone()).collect();
+
+        // Looked up here to spare the embedding of a document that is already
+        // stored. The write below decides.
+        let (t, ns, texts) = (
+            title.to_string(),
+            namespace.to_string(),
+            chunk_texts.clone(),
+        );
+        let sp = source_path.map(|s| s.to_string());
+        let stored = self
+            .with_read_conn(move |conn| find_stored_version(conn, &t, &ns, sp.as_deref(), &texts))
+            .await?;
+        if let Some(StoredVersion::Same(id)) = stored {
+            return Ok(id);
+        }
+
         let embeddings = self
-            .embed_batch_with_sparse_internal(chunk_texts, crate::EmbeddingPurpose::Document)
+            .embed_batch_with_sparse_internal(
+                chunk_texts.clone(),
+                crate::EmbeddingPurpose::Document,
+            )
             .await?;
 
         let quantizer = Quantizer::new(self.inner.config.embedding.dimensions);
@@ -425,18 +506,26 @@ impl MemoryStore {
             })
             .collect();
 
-        let doc_id = uuid::Uuid::new_v4().to_string();
-
-        let did = doc_id.clone();
+        let new_id = uuid::Uuid::new_v4().to_string();
         let t = title.to_string();
         let ns = namespace.to_string();
         let sp = source_path.map(|s| s.to_string());
         let meta = merge_trace_ctx(metadata, trace_ctx);
 
-        self.with_write_conn(move |conn| {
-            insert_document_with_chunks(conn, &did, &t, &ns, sp.as_deref(), meta.as_ref(), &chunks)
-        })
-        .await?;
+        let doc_id = self
+            .with_write_conn(move |conn| {
+                save_document_version(
+                    conn,
+                    &new_id,
+                    &t,
+                    &ns,
+                    sp.as_deref(),
+                    meta.as_ref(),
+                    &chunks,
+                    &chunk_texts,
+                )
+            })
+            .await?;
 
         #[cfg(feature = "hnsw")]
         self.sync_pending_hnsw_ops_best_effort("ingest_document")

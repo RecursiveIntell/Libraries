@@ -777,6 +777,7 @@ impl MemoryStore {
                         None,
                         Some(&[SearchSourceType::Messages]),
                         sids_slice,
+                        &crate::StateView::Current,
                     )
                 } else {
                     search::hybrid_search_with_hnsw_detailed_with_context(
@@ -790,6 +791,7 @@ impl MemoryStore {
                         None,
                         Some(&[SearchSourceType::Messages]),
                         sids_slice,
+                        &crate::StateView::Current,
                         &hnsw_hits_owned,
                     )
                 }?;
@@ -812,6 +814,7 @@ impl MemoryStore {
                     None,
                     Some(&[SearchSourceType::Messages]),
                     sids_slice,
+                    &crate::StateView::Current,
                 )?;
                 Ok(execution
                     .results

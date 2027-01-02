@@ -253,6 +253,7 @@ pub mod projection_import;
 mod projection_lane;
 mod projection_legacy_compat;
 pub(crate) mod projection_storage;
+mod projection_versions;
 /// Phase 2: semiring provenance (Boolean/Tropical/Probability/Confidence).
 #[cfg(feature = "provenance")]
 pub mod provenance;
@@ -295,6 +296,7 @@ pub mod vector_backend;
 pub mod vector_codec;
 pub mod vector_snapshot;
 pub mod whole_path_receipt;
+mod word_ranking;
 
 // Re-export primary public types.
 pub use config::{
@@ -731,7 +733,8 @@ const EMBEDDING_NORMALIZATION_PROFILE: &str = "provider-output-v1";
 #[derive(Clone)]
 struct CachedSearchResult {
     results: Vec<types::SearchResult>,
-    retrieval_epoch: RetrievalEpoch,
+    /// [`pool::SqlitePool::data_version`] from before the search ran.
+    data_version: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -926,6 +929,13 @@ impl MemoryStore {
         })
         .await
         .map_err(|e| MemoryError::Other(format!("Blocking task panicked: {}", e)))?
+    }
+
+    async fn data_version(&self) -> Result<i64, MemoryError> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || inner.pool.data_version())
+            .await
+            .map_err(|e| MemoryError::Other(format!("Blocking task panicked: {}", e)))?
     }
 
     pub(crate) fn clear_search_cache(&self) {

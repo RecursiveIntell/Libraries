@@ -1,12 +1,16 @@
 use crate::error::RuntimeError;
 use crate::ids::{EntityId, Scope, ScopeKey};
 use crate::obs::trace::{RuntimeQueryProvenanceV1, RuntimeView};
+use chrono::{DateTime, Utc};
 use semantic_memory::{
     ExplainedResult, MemoryStore, ProjectionClaimVersion, ProjectionEntityAlias, ProjectionEpisode,
     ProjectionEvidenceRef, ProjectionImportLogEntry, ProjectionQuery, ProjectionRelationVersion,
     SearchResult, SearchSource, SearchSourceType,
 };
 use stack_ids::{ClaimId, ClaimVersionId, TraceCtx};
+
+/// How many matching rows a question about a period reads before it picks by time.
+const PERIOD_SCAN: usize = 1_000;
 
 /// Read-only adapter over a `semantic_memory::MemoryStore`.
 ///
@@ -277,6 +281,53 @@ impl SemanticMemoryAdapter {
             .await
     }
 
+    /// Query what was known by the end of a period, with what was recorded in
+    /// that period first. Claims that held at no moment of it are left out.
+    pub async fn search_projection_period(
+        &self,
+        query: &str,
+        scope: &Scope,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, RuntimeError> {
+        let mut projection_query = ProjectionQuery::new(scope.key());
+        projection_query.text_query = Some(query.to_string());
+        projection_query.recorded_at_or_before = Some(to.to_rfc3339());
+        // More than asked for, because the period decides which of them stay.
+        projection_query.limit = limit.saturating_mul(8).max(PERIOD_SCAN);
+
+        let mut claims = self
+            .store
+            .query_claim_versions(projection_query.clone())
+            .await
+            .map_err(RuntimeError::Memory)?;
+        let mut relations = self
+            .store
+            .query_relation_versions(projection_query.clone())
+            .await
+            .map_err(RuntimeError::Memory)?;
+        let mut episodes = self
+            .store
+            .query_episodes(projection_query)
+            .await
+            .map_err(RuntimeError::Memory)?;
+
+        let held = |valid_from: Option<&str>, valid_to: Option<&str>| {
+            !valid_from.and_then(parse_time).is_some_and(|t| t > to)
+                && !valid_to.and_then(parse_time).is_some_and(|t| t <= from)
+        };
+        claims.retain(|row| held(row.valid_from.as_deref(), row.valid_to.as_deref()));
+        relations.retain(|row| held(row.valid_from.as_deref(), row.valid_to.as_deref()));
+        // Stable sorts: inside each half the best match stays first.
+        let before = |recorded_at: &str| parse_time(recorded_at).is_some_and(|t| t < from);
+        claims.sort_by_key(|row| before(&row.recorded_at));
+        relations.sort_by_key(|row| before(&row.recorded_at));
+        episodes.sort_by_key(|row| before(&row.recorded_at));
+
+        Ok(merge_projection_results(claims, relations, episodes, limit))
+    }
+
     /// Query imported claim/relation rows for a bounded set of entity candidates.
     pub async fn search_projection_by_entity_ids(
         &self,
@@ -363,23 +414,8 @@ impl SemanticMemoryAdapter {
         scope: &Scope,
         limit: usize,
     ) -> Result<Vec<ProjectionEntityAlias>, RuntimeError> {
-        let mut projection_query = ProjectionQuery::new(scope.key());
-        projection_query.limit = limit.max(8).saturating_mul(8).min(64);
-
-        let mut aliases = self
-            .store
-            .query_entity_aliases(projection_query)
+        self.alias_candidates(ProjectionQuery::new(scope.key()), mention, limit)
             .await
-            .map_err(RuntimeError::Memory)?;
-        aliases.sort_by(|a, b| {
-            alias_candidate_score(mention, b)
-                .cmp(&alias_candidate_score(mention, a))
-                .then_with(|| b.is_human_confirmed_final.cmp(&a.is_human_confirmed_final))
-                .then_with(|| b.recorded_at.cmp(&a.recorded_at))
-        });
-        aliases.retain(|alias| alias_candidate_score(mention, alias) > 0);
-        aliases.truncate(limit);
-        Ok(aliases)
     }
 
     /// Query bounded alias candidates from imported projection rows with explicit
@@ -395,13 +431,41 @@ impl SemanticMemoryAdapter {
         let mut projection_query = ProjectionQuery::new(scope.key());
         projection_query.valid_at = Some(valid_at.to_string());
         projection_query.recorded_at_or_before = Some(recorded_at_or_before.to_string());
-        projection_query.limit = limit.max(8).saturating_mul(8).min(64);
+        self.alias_candidates(projection_query, mention, limit)
+            .await
+    }
 
+    /// Aliases that contain the name are looked up by it, however many newer
+    /// ones there are. The newest ones are also read, to find a misspelled name.
+    async fn alias_candidates(
+        &self,
+        mut projection_query: ProjectionQuery,
+        mention: &str,
+        limit: usize,
+    ) -> Result<Vec<ProjectionEntityAlias>, RuntimeError> {
+        projection_query.limit = limit.max(8).saturating_mul(8).min(64);
+        let newest = self
+            .store
+            .query_entity_aliases(projection_query.clone())
+            .await
+            .map_err(RuntimeError::Memory)?;
+        projection_query.text_query = Some(mention.to_string());
         let mut aliases = self
             .store
             .query_entity_aliases(projection_query)
             .await
             .map_err(RuntimeError::Memory)?;
+        for alias in newest {
+            let known = aliases.iter().any(|known| {
+                known.canonical_entity_id == alias.canonical_entity_id
+                    && known.alias_text == alias.alias_text
+                    && known.recorded_at == alias.recorded_at
+            });
+            if !known {
+                aliases.push(alias);
+            }
+        }
+
         aliases.sort_by(|a, b| {
             alias_candidate_score(mention, b)
                 .cmp(&alias_candidate_score(mention, a))
@@ -486,6 +550,12 @@ impl SemanticMemoryAdapter {
             .await
             .map_err(RuntimeError::Memory)
     }
+}
+
+fn parse_time(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
 }
 
 fn filterable_search_source_types(

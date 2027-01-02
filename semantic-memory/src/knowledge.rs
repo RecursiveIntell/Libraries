@@ -14,7 +14,7 @@ use crate::types::Fact;
 #[cfg(feature = "admin-ops")]
 use crate::types::NamespaceDeleteReport;
 use crate::{merge_trace_ctx, MemoryStore};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
 use stack_ids::TraceCtx;
 
 /// Insert a fact and its FTS entry in a transaction.
@@ -744,54 +744,74 @@ pub enum StateView {
     IncludeSuperseded,
 }
 
+/// The one rule for which facts a view shows, as SQL for any query on `facts`.
+pub(crate) struct FactVisibility {
+    cutoff: Option<String>,
+    include_superseded: bool,
+}
+
+impl FactVisibility {
+    pub(crate) fn new(view: &StateView) -> Result<Self, MemoryError> {
+        let cutoff = match view {
+            StateView::HistoricalAt(value) | StateView::RecordedAsOf(value) => {
+                let parsed = chrono::DateTime::parse_from_rfc3339(value).map_err(|e| {
+                    MemoryError::Other(format!("invalid StateView timestamp '{value}': {e}"))
+                })?;
+                Some(
+                    parsed
+                        .with_timezone(&chrono::Utc)
+                        .format("%Y-%m-%d %H:%M:%S%.6f")
+                        .to_string(),
+                )
+            }
+            StateView::Current | StateView::IncludeSuperseded => None,
+        };
+        Ok(Self {
+            cutoff,
+            include_superseded: matches!(view, StateView::IncludeSuperseded),
+        })
+    }
+
+    /// `AND ...` conditions on the `facts` row called `facts`, and the values
+    /// for the two parameters they use, numbered from `first_param`.
+    pub(crate) fn clause(&self, facts: &str, first_param: usize) -> (String, [SqlValue; 2]) {
+        let cutoff = first_param;
+        let include_superseded = first_param + 1;
+        let sql = format!(
+            "AND NOT EXISTS (SELECT 1 FROM forgotten_facts ff WHERE ff.fact_id = {facts}.id)
+             AND (?{cutoff} IS NULL OR {facts}.created_at <= ?{cutoff})
+             AND (?{include_superseded} = 1 OR NOT EXISTS (
+                 SELECT 1 FROM graph_edges ge
+                 WHERE ge.target = 'fact:' || {facts}.id
+                   AND ge.is_invalidated = 0
+                   AND COALESCE(
+                       json_extract(ge.edge_type, '$.relation'),
+                       json_extract(ge.edge_type, '$.entity.relation')
+                   ) IN ('supersedes', 'redacts')
+                   AND (?{cutoff} IS NULL OR COALESCE(ge.recorded_time, ge.recorded_at) <= ?{cutoff})
+             ))"
+        );
+        let values = [
+            self.cutoff.clone().map_or(SqlValue::Null, SqlValue::Text),
+            SqlValue::Integer(i64::from(self.include_superseded)),
+        ];
+        (sql, values)
+    }
+}
+
 pub(crate) fn fact_is_visible_with_view(
     conn: &Connection,
     fact_id: &str,
     view: &StateView,
 ) -> Result<bool, MemoryError> {
-    let forgotten: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM forgotten_facts WHERE fact_id = ?1)",
-        params![fact_id],
-        |row| row.get(0),
-    )?;
-    if forgotten {
-        return Ok(false);
-    }
-    let cutoff = match view {
-        StateView::HistoricalAt(value) | StateView::RecordedAsOf(value) => {
-            let parsed = chrono::DateTime::parse_from_rfc3339(value).map_err(|e| {
-                MemoryError::Other(format!("invalid StateView timestamp '{value}': {e}"))
-            })?;
-            Some(
-                parsed
-                    .with_timezone(&chrono::Utc)
-                    .format("%Y-%m-%d %H:%M:%S%.6f")
-                    .to_string(),
-            )
-        }
-        _ => None,
-    };
-    let include_superseded = matches!(view, StateView::IncludeSuperseded);
-    let visible: i64 = conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM facts f
-             WHERE f.id = ?1
-               AND (?2 IS NULL OR f.created_at <= ?2)
-               AND (?3 = 1 OR NOT EXISTS (
-                   SELECT 1 FROM graph_edges ge
-                   WHERE ge.target = 'fact:' || f.id
-                     AND ge.is_invalidated = 0
-                     AND COALESCE(
-                         json_extract(ge.edge_type, '$.relation'),
-                         json_extract(ge.edge_type, '$.entity.relation')
-                     ) IN ('supersedes', 'redacts')
-                     AND (?2 IS NULL OR COALESCE(ge.recorded_time, ge.recorded_at) <= ?2)
-               ))
-         )",
-        params![fact_id, cutoff, include_superseded],
-        |row| row.get(0),
-    )?;
-    Ok(visible != 0)
+    let (clause, [cutoff, include_superseded]) = FactVisibility::new(view)?.clause("f", 2);
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM facts f WHERE f.id = ?1 {clause})"
+        ))?
+        .query_row(params![fact_id, cutoff, include_superseded], |row| {
+            row.get(0)
+        })?)
 }
 
 /// List facts under an explicit authority-state view. Inconsistent lineage is rejected.
@@ -802,20 +822,7 @@ pub fn list_facts_with_view(
     offset: usize,
     view: &StateView,
 ) -> Result<Vec<Fact>, MemoryError> {
-    let cutoff = match view {
-        StateView::HistoricalAt(value) | StateView::RecordedAsOf(value) => {
-            let parsed = chrono::DateTime::parse_from_rfc3339(value).map_err(|e| {
-                MemoryError::Other(format!("invalid StateView timestamp '{value}': {e}"))
-            })?;
-            Some(
-                parsed
-                    .with_timezone(&chrono::Utc)
-                    .format("%Y-%m-%d %H:%M:%S%.6f")
-                    .to_string(),
-            )
-        }
-        _ => None,
-    };
+    let visibility = FactVisibility::new(view)?;
     // Ambiguous visibility fails closed for the affected namespace. For
     // historical reads, use the graph cutoff rather than today's head.
     let inconsistent: i64 = conn.query_row(
@@ -840,7 +847,7 @@ pub fn list_facts_with_view(
                 OR COALESCE(MAX(CASE WHEN av.is_active = 1 THEN av.fact_id END), '')
                    != COALESCE(MAX(al.active_head_id), '')
          )",
-        params![namespace, cutoff.as_deref()],
+        params![namespace, visibility.cutoff],
         |row| row.get(0),
     )?;
     if inconsistent != 0 {
@@ -848,28 +855,14 @@ pub fn list_facts_with_view(
             "inconsistent fact lineage: multiple active heads".into(),
         ));
     }
-    let include_superseded = matches!(view, StateView::IncludeSuperseded);
-    let mut stmt = conn.prepare(
+    let (visible_clause, [cutoff, include_superseded]) = visibility.clause("facts", 4);
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, namespace, content, source, created_at, updated_at, metadata
          FROM facts
-         WHERE namespace = ?1
-           AND NOT EXISTS (
-               SELECT 1 FROM forgotten_facts ff WHERE ff.fact_id = facts.id
-           )
-           AND (?4 IS NULL OR created_at <= ?4)
-           AND (?5 = 1 OR NOT EXISTS (
-               SELECT 1 FROM graph_edges ge
-               WHERE ge.target = 'fact:' || facts.id
-                 AND ge.is_invalidated = 0
-                 AND COALESCE(
-                     json_extract(ge.edge_type, '$.relation'),
-                     json_extract(ge.edge_type, '$.entity.relation')
-                 ) IN ('supersedes', 'redacts')
-                 AND (?4 IS NULL OR COALESCE(ge.recorded_time, ge.recorded_at) <= ?4)
-           ))
+         WHERE namespace = ?1 {visible_clause}
          ORDER BY updated_at DESC
-         LIMIT ?2 OFFSET ?3",
-    )?;
+         LIMIT ?2 OFFSET ?3"
+    ))?;
 
     let facts = stmt
         .query_map(

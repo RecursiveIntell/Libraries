@@ -121,23 +121,19 @@ impl MemoryStore {
         } else {
             None
         };
-        let cache_epoch = if cache_key.is_some() {
-            Some(self.authority().current_retrieval_epoch().await?)
+        // Read before the search starts. An answer that was computed while
+        // something was being saved, here or in another process, carries the old
+        // number and is not used again.
+        let data_version = if cache_key.is_some() {
+            Some(self.data_version().await?)
         } else {
             None
         };
-        if let Some(ref key) = cache_key {
+        if let (Some(key), Some(data_version)) = (&cache_key, data_version) {
             match self.inner.search_cache.lock() {
                 Ok(mut cache) => {
                     if let Some(cached) = cache.get(key) {
-                        if let Some(retrieval_epoch) = &cache_epoch {
-                            if *retrieval_epoch == cached.retrieval_epoch {
-                                return Ok(SearchResponse {
-                                    results: cached.results.clone(),
-                                    receipt: None,
-                                });
-                            }
-                        } else {
+                        if cached.data_version == data_version {
                             return Ok(SearchResponse {
                                 results: cached.results.clone(),
                                 receipt: None,
@@ -187,6 +183,7 @@ impl MemoryStore {
         let ns_owned = to_owned_string_vec(namespaces);
         let st_owned: Option<Vec<SearchSourceType>> = source_types.map(|s| s.to_vec());
         let context_owned = context.clone();
+        let view_owned = view.clone();
 
         #[cfg(feature = "hnsw")]
         let hnsw_hits_owned = hnsw_hits;
@@ -217,6 +214,7 @@ impl MemoryStore {
                             ns_slice,
                             st_slice,
                             None,
+                            &view_owned,
                         )
                     } else {
                         search::hybrid_search_with_hnsw_detailed_with_context(
@@ -230,6 +228,7 @@ impl MemoryStore {
                             ns_slice,
                             st_slice,
                             None,
+                            &view_owned,
                             &hnsw_hits_owned,
                         )
                     }?;
@@ -264,6 +263,7 @@ impl MemoryStore {
                         ns_slice,
                         st_slice,
                         None,
+                        &view_owned,
                     )?;
                     Ok(SearchResponse {
                         results: dedup_by_content(
@@ -279,9 +279,7 @@ impl MemoryStore {
             })
             .await?;
         let raw_results = std::mem::take(&mut response.results);
-        response.results = self
-            .filter_search_results(raw_results, view.clone())
-            .await?;
+        response.results = self.filter_search_results(raw_results, view).await?;
         response.results.truncate(k);
         if let Some(receipt) = &response.receipt {
             self.persist_search_receipt(
@@ -293,14 +291,14 @@ impl MemoryStore {
             )
             .await?;
         }
-        if let (Some(ref key), Some(retrieval_epoch)) = (cache_key.as_ref(), cache_epoch) {
+        if let (Some(key), Some(data_version)) = (cache_key, data_version) {
             match self.inner.search_cache.lock() {
                 Ok(mut cache) => {
                     cache.put(
-                        key.to_string(),
+                        key,
                         CachedSearchResult {
                             results: response.results.clone(),
-                            retrieval_epoch,
+                            data_version,
                         },
                     );
                 }
@@ -318,45 +316,13 @@ impl MemoryStore {
         view: StateView,
     ) -> Result<Vec<SearchResult>, MemoryError> {
         self.with_read_conn(move |conn| {
-            results
-                .into_iter()
-                .filter_map(|result| match &result.source {
-                    SearchSource::Fact { fact_id, .. } => {
-                        match knowledge::fact_is_visible_with_view(conn, fact_id, &view) {
-                            Ok(true) => Some(Ok(result)),
-                            Ok(false) => None,
-                            Err(error) => Some(Err(error)),
-                        }
-                    }
-                    SearchSource::Episode { episode_id, .. } => {
-                        let invalidated = conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM forgetting_artifact_invalidations
-                             WHERE surface_kind = 'episode' AND artifact_id = ?1)",
-                            rusqlite::params![episode_id],
-                            |row| row.get::<_, bool>(0),
-                        );
-                        match invalidated {
-                            Ok(false) => Some(Ok(result)),
-                            Ok(true) => None,
-                            Err(error) => Some(Err(MemoryError::from(error))),
-                        }
-                    }
-                    SearchSource::Projection { projection_id, .. } => {
-                        let invalidated = conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM forgetting_artifact_invalidations
-                             WHERE surface_kind = 'projection' AND artifact_id = ?1)",
-                            rusqlite::params![projection_id],
-                            |row| row.get::<_, bool>(0),
-                        );
-                        match invalidated {
-                            Ok(false) => Some(Ok(result)),
-                            Ok(true) => None,
-                            Err(error) => Some(Err(MemoryError::from(error))),
-                        }
-                    }
-                    _ => Some(Ok(result)),
-                })
-                .collect()
+            let mut visible = Vec::with_capacity(results.len());
+            for result in results {
+                if search::source_is_visible(conn, &result.source, &view)? {
+                    visible.push(result);
+                }
+            }
+            Ok(visible)
         })
         .await
     }
@@ -417,6 +383,7 @@ impl MemoryStore {
                     ns_refs.as_deref(),
                     st_owned.as_deref(),
                     None,
+                    &StateView::Current,
                 )?;
                 Ok(SearchResponse {
                     results: execution
@@ -529,6 +496,7 @@ impl MemoryStore {
                             ns_slice,
                             st_slice,
                             None,
+                            &StateView::Current,
                         )
                     } else {
                         search::vector_only_search_with_hnsw_detailed_with_context(
@@ -540,6 +508,7 @@ impl MemoryStore {
                             ns_slice,
                             st_slice,
                             None,
+                            &StateView::Current,
                             &hnsw_hits_owned,
                         )
                     }?;
@@ -570,6 +539,7 @@ impl MemoryStore {
                         ns_slice,
                         st_slice,
                         None,
+                        &StateView::Current,
                     )?;
                     Ok(SearchResponse {
                         results: execution
@@ -689,6 +659,7 @@ impl MemoryStore {
                             ns_slice,
                             st_slice,
                             None,
+                            &StateView::Current,
                         )
                     } else {
                         search::hybrid_search_with_hnsw_detailed_with_context(
@@ -702,6 +673,7 @@ impl MemoryStore {
                             ns_slice,
                             st_slice,
                             None,
+                            &StateView::Current,
                             &hnsw_hits_owned,
                         )
                     }?;
@@ -730,6 +702,7 @@ impl MemoryStore {
                         ns_slice,
                         st_slice,
                         None,
+                        &StateView::Current,
                     )?;
                     Ok(types::ExplainedSearchResponse {
                         results: execution.results,
