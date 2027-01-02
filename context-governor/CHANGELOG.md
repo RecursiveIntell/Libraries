@@ -39,9 +39,31 @@
 
 ### Changed
 
+- Recent messages win over old ones. What is left of the budget goes to the
+  newest messages instead of the oldest, and `protect_last_n` is the most that
+  stays: the protected messages take at most half of the target, except for the
+  newest step, which the agent hasn't read yet.
+- A long job keeps as many of its recent steps as there is room for. Short tool
+  results, and those that name a file, were counted before any other message, so
+  the old ones used up the room and were then dropped together with their calls.
+- V2 receipts are always planned to fit their target, in every budget mode,
+  because they can't be finalized over it. When a chat is over its target, kept
+  messages are let go, oldest first, and listed in the summary. The protected
+  beginning and the user's own rules go last.
+- There is only ever one summary. A new one takes over what the earlier ones
+  listed, instead of keeping each of them word for word.
+- Messages stay in the order of the chat. The latest request used to be moved
+  behind the work already done for it, which reads like a new request. Steps
+  that were summarized for the current request have a list of their own.
+- A kept tool step is always whole: its call and all of its results.
+- Item lines in the summary name who the text comes from, in place of the
+  internal item type and policy.
+- `compact-v2`, `prepare-v2` and `activate-v2` read each receipt of the chat
+  once instead of two or three times.
 - A summary that is over its character or token limit now drops its oldest
   summarized items and says how many, instead of cutting the text at the end,
-  which removed the most recent ones.
+  which removed the most recent ones. What the user wrote outlives the
+  assistant's text, and both outlive tool output.
 - Mixed receipt stores now discriminate on `receipt.schema`; V2 cannot be
   silently deserialized and rewritten as V1.
 - Existing V1 receipts remain unchanged and require an explicit parent locator
@@ -53,6 +75,35 @@
 - Summary text now includes structured anchors before lossy previews.
 - Receipt-only omitted items can still contribute content-kind-aware previews to the recovery summary while exact fallback remains authoritative.
 - Hard budget behavior can now refuse rather than silently overflowing.
+
+### Fixed
+
+- The summary always stays a message of its own. Hosts merge a message into the
+  one before it when both have the same role. The next pass then no longer knew
+  the summary, kept it with the message it was in, and added another one.
+- The prompt for a model-written summary contains the earlier summary in full.
+  It was cut after 500 characters, so each new one forgot the one before.
+- A chat can always be shortened again. Messages that name files, errors or
+  rules were kept for ever, and so was every earlier summary, until they alone
+  were over the target and each further pass was refused.
+- The arguments of tool calls count towards every budget.
+- Decisions, acceptance gates and open questions in the summary never come from
+  tool output, and those of the assistant say so.
+- One line that reads like an instruction no longer empties the whole summary.
+  Only that line is withheld, and the receipt's warnings say how many were.
+- Shortening two chats at the same moment no longer fails with
+  `lineage_index_rebuild_required` for one of them.
+- Messages inside `protect_last_n` are never dropped as duplicates. Two
+  assistant turns that only call tools have the same empty text, so all but the
+  first used to disappear from the recent messages.
+- A tool call is never a duplicate of another, whatever text they share.
+- Tool calls and their results are kept or summarized together. A result whose
+  call was dropped used to be planned as kept, so the loss was not listed.
+- Dropped tool calls appear in the summary as the tool and its path, command or
+  query, and their arguments are covered by `context_search` and
+  `context_expand`. Arguments also count towards the cost of keeping a call.
+- An item id that several compactions stored with the same text opens the newest
+  copy instead of failing as ambiguous.
 
 ### Claim boundary
 
