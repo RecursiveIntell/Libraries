@@ -92,7 +92,7 @@ impl Mcp {
         self.input.flush().unwrap();
         loop {
             let mut line = String::new();
-            self.output.read_line(&mut line).unwrap();
+            assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "server ended");
             if line.trim().is_empty() {
                 continue;
             }
@@ -167,6 +167,8 @@ fn test_integrity_key() -> &'static std::path::Path {
 impl Drop for Mcp {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        // The data directory stays locked until the process is gone.
+        let _ = self.child.wait();
     }
 }
 

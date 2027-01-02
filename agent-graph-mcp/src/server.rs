@@ -90,10 +90,14 @@ fn check_idempotency(
     if stored_digest.as_deref() == Some(request_digest) {
         return structured_from_value(cached).map(Some);
     }
-    Ok(Some(error_output(
+    Ok(Some(idempotency_conflict()))
+}
+
+fn idempotency_conflict() -> Json<StructuredOutput> {
+    error_output(
         "idempotency key is already bound to different request material",
         "IDEMPOTENCY_CONFLICT",
-    )))
+    )
 }
 
 fn persist_idempotency(
@@ -193,13 +197,28 @@ struct RegisteredGraph {
     warnings: Vec<String>,
 }
 
+struct WaitingCall {
+    request_digest: String,
+    run_id: String,
+}
+
+/// What a `graph_execute` call came to without waiting.
+enum Started {
+    Run(String),
+    Answer(Json<StructuredOutput>),
+}
+
 pub struct AgentGraphServer {
     tool_router: ToolRouter<Self>,
     base_url: String,
     default_model: String,
     api_key: Option<String>,
     graphs: Mutex<HashMap<String, RegisteredGraph>>,
-    runs: Mutex<RunManager>,
+    runs: RunManager,
+    /// The `graph_execute` calls that wait for their run, by idempotency key.
+    /// Locked while any run is started, so that two calls with one key can't both
+    /// start it, but never while waiting for a run.
+    waiting: Mutex<HashMap<String, WaitingCall>>,
     store: Option<PersistentStore>,
     #[cfg(feature = "observability")]
     _monitor_handle: Option<stack_monitor::UnixMonitorClientHandle>,
@@ -298,7 +317,8 @@ impl AgentGraphServer {
             default_model,
             api_key,
             graphs: Mutex::new(HashMap::new()),
-            runs: Mutex::new(run_manager),
+            runs: run_manager,
+            waiting: Mutex::new(HashMap::new()),
             store,
             #[cfg(feature = "observability")]
             _monitor_handle: monitor_handle,
@@ -413,6 +433,102 @@ impl AgentGraphServer {
                 runs.mark_persistence(&record.run_id, "volatile_persistence_failed", Some(error));
             }
         }
+    }
+
+    /// Start a run for `graph_execute`, or find the run or answer that an
+    /// earlier call with the same idempotency key has.
+    #[allow(clippy::too_many_arguments)]
+    fn start_execution(
+        &self,
+        graph_id: &str,
+        graph: &RegisteredGraph,
+        input: &Value,
+        thread_id: Option<String>,
+        is_async: bool,
+        idempotency_key: Option<&str>,
+        request_digest: &str,
+    ) -> Result<Started, ErrorData> {
+        let runs = &self.runs;
+        let mut waiting = self
+            .waiting
+            .lock()
+            .map_err(|e| internal_error(e.to_string()))?;
+        if let Some(cached) =
+            check_idempotency(self.store.as_ref(), idempotency_key, request_digest)?
+        {
+            return Ok(Started::Answer(cached));
+        }
+        if let Some(call) = idempotency_key.and_then(|idem| waiting.get(idem)) {
+            if call.request_digest != request_digest {
+                return Ok(Started::Answer(idempotency_conflict()));
+            }
+            if runs.get(&call.run_id).is_some() {
+                return Ok(Started::Run(call.run_id.clone()));
+            }
+        }
+
+        let run_id = runs
+            .allocate(graph_id, &graph.version, input.clone())
+            .map_err(internal_error)?;
+
+        if let Err(e) = runs.admit_async(&run_id) {
+            runs.remove(&run_id);
+            return Ok(Started::Answer(error_output(e, "RUN_CAPACITY")));
+        }
+        if let Some(ref store) = self.store {
+            let _ = store.save_execution(
+                &run_id,
+                graph_id,
+                &graph.version,
+                "running",
+                &input.to_string(),
+            );
+        }
+
+        let terminal_store = self.store.clone();
+        let completion_runs = runs.clone();
+        runs.start_with_completion_with_store(
+            run_id.clone(),
+            graph.spec.clone(),
+            self.base_url.clone(),
+            self.default_model.clone(),
+            self.api_key.clone(),
+            self.store.clone(),
+            move |record| Self::persist_terminal_and_mark(completion_runs, terminal_store, record),
+        );
+
+        let store_and_key = self.store.as_ref().zip(idempotency_key);
+        if !is_async {
+            if let Some((_, idem)) = store_and_key {
+                waiting.insert(
+                    idem.to_owned(),
+                    WaitingCall {
+                        request_digest: request_digest.to_owned(),
+                        run_id: run_id.clone(),
+                    },
+                );
+            }
+            return Ok(Started::Run(run_id));
+        }
+
+        let output = output_with_meta(
+            serde_json::json!({
+                "run_id": run_id,
+                "status": "accepted",
+                "thread_id": thread_id,
+                "storage_class": "volatile",
+                "cancellation": "provider_future_best_effort_drop; underlying_request_may_continue"
+            }),
+            Some(graph_id),
+            Some(&graph.version),
+            Some(&run_id),
+        );
+        if let Some((store, idem)) = store_and_key {
+            if let Some(cached) = persist_idempotency(store, idem, request_digest, &output)? {
+                return Ok(Started::Answer(cached));
+            }
+        }
+        Ok(Started::Answer(output))
     }
 
     fn stored_run(&self, run_id: &str) -> Result<Option<Value>, ErrorData> {
@@ -667,7 +783,7 @@ mod tests {
         };
         let direct_checkpoint = checkpoint(&server);
         {
-            let runs = server.runs.lock().expect("runs");
+            let runs = &server.runs;
             for index in 0..8 {
                 let run_id = runs
                     .allocate("capacity", "v1", serde_json::json!({"index":index}))
@@ -946,7 +1062,7 @@ impl AgentGraphServer {
     #[tool(
         description = "Execute a registered graph. Sync mode blocks until completion; async mode returns immediately with a run_id."
     )]
-    fn graph_execute(
+    async fn graph_execute(
         &self,
         Parameters(GraphExecuteParams {
             graph_id,
@@ -979,87 +1095,21 @@ impl AgentGraphServer {
             "thread_id": thread_id,
         }));
 
-        let runs = self
-            .runs
-            .lock()
-            .map_err(|e| internal_error(e.to_string()))?;
-        if let Some(idem) = idempotency_key.as_deref() {
-            if let Some(cached) =
-                check_idempotency(self.store.as_ref(), Some(idem), &request_digest)?
-            {
-                return Ok(cached);
-            }
-        }
-
-        let run_id = runs
-            .allocate(&graph_id, &graph.version, input.clone())
-            .map_err(internal_error)?;
-
-        if let Err(e) = runs.admit_async(&run_id) {
-            runs.remove(&run_id);
-            return Ok(error_output(e, "RUN_CAPACITY"));
-        }
-        if let Some(ref store) = self.store {
-            let _ = store.save_execution(
-                &run_id,
-                &graph_id,
-                &graph.version,
-                "running",
-                &input.to_string(),
-            );
-        }
-
         let is_async = mode.as_deref() == Some("async");
-        if is_async {
-            let terminal_store = self.store.clone();
-            let completion_runs = runs.clone();
-            runs.start_with_completion_with_store(
-                run_id.clone(),
-                graph.spec,
-                self.base_url.clone(),
-                self.default_model.clone(),
-                self.api_key.clone(),
-                self.store.clone(),
-                move |record| {
-                    Self::persist_terminal_and_mark(completion_runs, terminal_store, record)
-                },
-            );
-            let output = output_with_meta(
-                serde_json::json!({
-                    "run_id": run_id,
-                    "status": "accepted",
-                    "thread_id": thread_id,
-                    "storage_class": "volatile",
-                    "cancellation": "provider_future_best_effort_drop; underlying_request_may_continue"
-                }),
-                Some(&graph_id),
-                Some(&graph.version),
-                Some(&run_id),
-            );
-            if let Some(ref store) = self.store {
-                if let Some(idem) = idempotency_key {
-                    if let Some(cached) =
-                        persist_idempotency(store, &idem, &request_digest, &output)?
-                    {
-                        return Ok(cached);
-                    }
-                }
-            }
-            return Ok(output);
-        }
+        let run_id = match self.start_execution(
+            &graph_id,
+            &graph,
+            &input,
+            thread_id,
+            is_async,
+            idempotency_key.as_deref(),
+            &request_digest,
+        )? {
+            Started::Run(run_id) => run_id,
+            Started::Answer(output) => return Ok(output),
+        };
 
-        let terminal_store = self.store.clone();
-        let completion_runs = runs.clone();
-        runs.start_with_completion_with_store(
-            run_id.clone(),
-            graph.spec,
-            self.base_url.clone(),
-            self.default_model.clone(),
-            self.api_key.clone(),
-            self.store.clone(),
-            move |record| Self::persist_terminal_and_mark(completion_runs, terminal_store, record),
-        );
-
+        let runs = &self.runs;
         let deadline = Instant::now() + Duration::from_millis(300_000);
         let output = loop {
             let r = runs
@@ -1072,7 +1122,7 @@ impl AgentGraphServer {
                         Err(error) if error == "INTEGRITY_KEY_REQUIRED" => {}
                         Ok(None) => {
                             if Instant::now() < deadline {
-                                std::thread::sleep(Duration::from_millis(10));
+                                tokio::time::sleep(Duration::from_millis(10)).await;
                                 continue;
                             }
                         }
@@ -1116,7 +1166,7 @@ impl AgentGraphServer {
                     Some(&run_id),
                 );
             }
-            std::thread::sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(100)).await;
         };
 
         if let Some(ref store) = self.store {
@@ -1146,7 +1196,17 @@ impl AgentGraphServer {
 
         if let Some(ref store) = self.store {
             if let Some(idem) = idempotency_key {
-                if let Some(cached) = persist_idempotency(store, &idem, &request_digest, &output)? {
+                let saved = persist_idempotency(store, &idem, &request_digest, &output);
+                // From here on, the saved answer is found instead.
+                let mut waiting = self
+                    .waiting
+                    .lock()
+                    .map_err(|e| internal_error(e.to_string()))?;
+                if waiting.get(&idem).is_some_and(|call| call.run_id == run_id) {
+                    waiting.remove(&idem);
+                }
+                drop(waiting);
+                if let Some(cached) = saved? {
                     return Ok(cached);
                 }
             }
@@ -1261,10 +1321,7 @@ impl AgentGraphServer {
                 .lock()
                 .map_err(|e| internal_error(e.to_string()))?;
             let graph_names: Vec<&String> = graphs.keys().collect();
-            let runs = self
-                .runs
-                .lock()
-                .map_err(|e| internal_error(e.to_string()))?;
+            let runs = &self.runs;
             let run_ids = runs.list();
             let durable_integrity = self
                 .store
@@ -1345,10 +1402,7 @@ impl AgentGraphServer {
             }
 
             "run" => {
-                let runs = self
-                    .runs
-                    .lock()
-                    .map_err(|e| internal_error(e.to_string()))?;
+                let runs = &self.runs;
                 if run_id.is_none() {
                     // List all runs
                     return Ok(structured_output(serde_json::json!({
@@ -1366,10 +1420,7 @@ impl AgentGraphServer {
                 let id = run_id
                     .as_deref()
                     .ok_or_else(|| invalid_params("missing run_id for events"))?;
-                let runs = self
-                    .runs
-                    .lock()
-                    .map_err(|e| internal_error(e.to_string()))?;
+                let runs = &self.runs;
                 let cursor_val = cursor.unwrap_or(0);
                 let limit_val = limit.unwrap_or(100) as usize;
                 let result = runs
@@ -1382,10 +1433,7 @@ impl AgentGraphServer {
                 let id = run_id
                     .as_deref()
                     .ok_or_else(|| invalid_params("missing run_id for receipt"))?;
-                let runs = self
-                    .runs
-                    .lock()
-                    .map_err(|e| internal_error(e.to_string()))?;
+                let runs = &self.runs;
                 let r = runs
                     .get(id)
                     .ok_or_else(|| invalid_params(format!("run '{id}' not found")))?;
@@ -1396,10 +1444,7 @@ impl AgentGraphServer {
                 let id = run_id
                     .as_deref()
                     .ok_or_else(|| invalid_params("missing run_id for bundle"))?;
-                let runs = self
-                    .runs
-                    .lock()
-                    .map_err(|e| internal_error(e.to_string()))?;
+                let runs = &self.runs;
                 let r = runs
                     .get(id)
                     .ok_or_else(|| invalid_params(format!("run '{id}' not found")))?;
@@ -1623,10 +1668,7 @@ impl AgentGraphServer {
         budgets: Option<RunBudgets>,
         approval: Option<Value>,
     ) -> Result<Json<StructuredOutput>, ErrorData> {
-        let runs = self
-            .runs
-            .lock()
-            .map_err(|e| internal_error(e.to_string()))?;
+        let runs = &self.runs;
         if runs.get(&checkpoint.run_id).is_some() {
             let _ = runs.remove(&checkpoint.run_id);
         }
@@ -1871,14 +1913,9 @@ impl AgentGraphServer {
                 return Ok(error_output(message, code));
             }
         }
-        let reserved_runs = self
-            .runs
-            .lock()
-            .map_err(|e| internal_error(e.to_string()))?;
-        if let Err(error) = reserved_runs.reserve_async_slot() {
+        if let Err(error) = self.runs.reserve_async_slot() {
             return Ok(error_output(error, "RUN_CAPACITY"));
         }
-        drop(reserved_runs);
         let decided = match store.decide_checkpoint_approval(
             &approval_id,
             &decision,
@@ -1887,16 +1924,12 @@ impl AgentGraphServer {
         ) {
             Ok(value) => value,
             Err(error) => {
-                if let Ok(runs) = self.runs.lock() {
-                    runs.release_async_slot();
-                }
+                self.runs.release_async_slot();
                 return Ok(approval_error_output(error));
             }
         };
         if decision == "reject" {
-            if let Ok(runs) = self.runs.lock() {
-                runs.release_async_slot();
-            }
+            self.runs.release_async_slot();
             return Ok(output_with_meta(
                 serde_json::json!({"approval": approval_value(&decided.approval), "status":"rejected"}),
                 Some(&decided.approval.graph_id),
@@ -1908,9 +1941,7 @@ impl AgentGraphServer {
             match self.validate_resume_checkpoint(store, &decided.checkpoint) {
                 Ok(value) => value,
                 Err((message, code)) => {
-                    if let Ok(runs) = self.runs.lock() {
-                        runs.release_async_slot();
-                    }
+                    self.runs.release_async_slot();
                     return Ok(error_output(message, code));
                 }
             };
@@ -1986,11 +2017,15 @@ impl AgentGraphServer {
             "checkpoint": checkpoint_requested,
         }));
 
-        let runs = self
-            .runs
+        let waiting = self
+            .waiting
             .lock()
             .map_err(|e| internal_error(e.to_string()))?;
+        let runs = &self.runs;
         if let Some(idem) = idempotency_key.as_deref() {
+            if waiting.contains_key(idem) {
+                return Ok(idempotency_conflict());
+            }
             if let Some(cached) =
                 check_idempotency(self.store.as_ref(), Some(idem), &request_digest)?
             {
@@ -2262,20 +2297,13 @@ impl AgentGraphServer {
             Ok(budgets) => budgets,
             Err(_) => return Ok(checkpoint_error_output(CheckpointError::Integrity)),
         };
-        let reserved_runs = self
-            .runs
-            .lock()
-            .map_err(|e| internal_error(e.to_string()))?;
-        if let Err(error) = reserved_runs.reserve_async_slot() {
+        if let Err(error) = self.runs.reserve_async_slot() {
             return Ok(error_output(error, "RUN_CAPACITY"));
         }
-        drop(reserved_runs);
         let consumed = match store.consume_resume_checkpoint(&checkpoint.checkpoint_id) {
             Ok(record) => record,
             Err(error) => {
-                if let Ok(runs) = self.runs.lock() {
-                    runs.release_async_slot();
-                }
+                self.runs.release_async_slot();
                 return Ok(checkpoint_error_output(error));
             }
         };
@@ -2283,21 +2311,17 @@ impl AgentGraphServer {
     }
 
     #[tool(description = "Wait for an async run to complete, with optional timeout.")]
-    fn graph_run_wait(
+    async fn graph_run_wait(
         &self,
         Parameters(RunWaitParams { run_id, timeout_ms }): Parameters<RunWaitParams>,
     ) -> Result<Json<StructuredOutput>, ErrorData> {
         let timeout = Duration::from_millis(timeout_ms.unwrap_or(300_000));
         let deadline = Instant::now() + timeout;
         loop {
-            let r = {
-                let runs = self
-                    .runs
-                    .lock()
-                    .map_err(|e| internal_error(e.to_string()))?;
-                runs.get(&run_id)
-                    .ok_or_else(|| invalid_params(format!("run '{run_id}' not found")))?
-            };
+            let r = self
+                .runs
+                .get(&run_id)
+                .ok_or_else(|| invalid_params(format!("run '{run_id}' not found")))?;
             if matches!(r.status.as_str(), "completed" | "failed" | "cancelled") {
                 // Completion is not durability. The single async completion
                 // callback owns terminal persistence and acknowledgement.
@@ -2305,7 +2329,7 @@ impl AgentGraphServer {
                 // replace a signed terminal record with a stale projection.
                 if self.store.is_some() && r.persistence_status == "pending" {
                     if Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(10));
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                         continue;
                     }
                     return Ok(output_with_meta(
@@ -2354,7 +2378,7 @@ impl AgentGraphServer {
                     Some(&run_id),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -2363,10 +2387,7 @@ impl AgentGraphServer {
         &self,
         Parameters(RunCancelParams { run_id, reason: _ }): Parameters<RunCancelParams>,
     ) -> Result<Json<StructuredOutput>, ErrorData> {
-        let runs = self
-            .runs
-            .lock()
-            .map_err(|e| internal_error(e.to_string()))?;
+        let runs = &self.runs;
         match runs.cancel(&run_id) {
             Ok(_) => {}
             Err(error) if error == "RUN_NOT_CANCELLABLE" => {
@@ -2376,7 +2397,6 @@ impl AgentGraphServer {
                 ));
             }
             Err(error) if error == "run not found" => {
-                drop(runs);
                 if self
                     .store
                     .as_ref()
@@ -2416,14 +2436,10 @@ impl AgentGraphServer {
         &self,
         Parameters(RunGetParams { run_id }): Parameters<RunGetParams>,
     ) -> Result<Json<StructuredOutput>, ErrorData> {
-        let runs = self
-            .runs
-            .lock()
-            .map_err(|e| internal_error(e.to_string()))?;
+        let runs = &self.runs;
         if let Some(r) = runs.get(&run_id) {
             return Ok(output_with_meta(r.public(), None, None, Some(&run_id)));
         }
-        drop(runs);
         if let Some(record) = self.stored_run(&run_id)? {
             return Ok(output_with_meta(record, None, None, Some(&run_id)));
         }
@@ -2441,10 +2457,7 @@ impl AgentGraphServer {
             json_pointer,
         }): Parameters<RunStateParams>,
     ) -> Result<Json<StructuredOutput>, ErrorData> {
-        let runs = self
-            .runs
-            .lock()
-            .map_err(|e| internal_error(e.to_string()))?;
+        let runs = &self.runs;
         let r = runs
             .get(&run_id)
             .ok_or_else(|| invalid_params(format!("run '{run_id}' not found")))?;
@@ -2480,10 +2493,7 @@ impl AgentGraphServer {
             limit,
         }): Parameters<RunEventsParams>,
     ) -> Result<Json<StructuredOutput>, ErrorData> {
-        let runs = self
-            .runs
-            .lock()
-            .map_err(|e| internal_error(e.to_string()))?;
+        let runs = &self.runs;
         let result = runs
             .events(
                 self.store.as_ref(),
@@ -2524,12 +2534,7 @@ impl AgentGraphServer {
                 Err(error) => return Err(internal_error(error)),
             }
         }
-        if let Some(r) = self
-            .runs
-            .lock()
-            .map_err(|e| internal_error(e.to_string()))?
-            .get(&run_id)
-        {
+        if let Some(r) = self.runs.get(&run_id) {
             // A volatile in-flight receipt has neither a durable bundle nor
             // a signed terminal outcome; Ares will refuse it as incomplete.
             return Ok(output_with_meta(
